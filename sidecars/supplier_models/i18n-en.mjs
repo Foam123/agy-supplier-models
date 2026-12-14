@@ -153,6 +153,23 @@ export const EN = {
   "暂无输出内容": "No output yet",
   "不限": "Unlimited",
   "不限工具调用轮次（内置防死循环保护）": "Unlimited tool rounds (with repeat-loop guard)",
+  "注意：部分非图片或超大附件已跳过，已附带 {0} 张图片发送。": "Note: Some non-image or oversized attachments were skipped; sending with {0} image(s).",
+  "SSH 远端 ({0})：设置保存在本机，请在右侧控制台一键同步": "SSH remote ({0}): settings are saved locally; sync in the right console",
+  "设置归属": "Settings Scope",
+  "本机": "Local",
+  "远端主机": "Remote Host",
+  "本机（SSH 远端：{0}）": "Local (SSH remote: {0})",
+  "当前为 SSH 远端工作区（{0}）：设置与模型默认仅保存在本机（已按主机归档），远端会话/MCP 不会自动生效。": "SSH remote workspace ({0}): settings and models are saved locally (archived per host) and do not auto-apply to remote sessions/MCP.",
+  "SSH 主机别名，例如 ubuntu-dev": "SSH host alias, e.g. ubuntu-dev",
+  "正在同步到 {0}…": "Syncing to {0}…",
+  "已同步设置与 {0} 个模型到远端 {1}": "Synced settings & {0} models to {1}",
+  "已同步开关设置到远端 {0}": "Synced mix settings to {0}",
+  "同步失败": "Sync failed",
+  "同步失败：": "Sync failed: ",
+  "同步到远端": "Push to Remote",
+  "推送混合开关与当前生效模型清单到远端主机": "Push mix switches and active supplier models to the remote host",
+  "仅推开关": "Switches Only",
+  "仅推送 mix-settings.json 与执行规则到远端主机": "Push only mix-settings.json and executor rules to the remote host",
 }
 
 export const EN_DIAGNOSTICS = {

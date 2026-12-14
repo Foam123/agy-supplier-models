@@ -153,6 +153,23 @@ export const VI = {
   "暂无输出内容": "Chưa có kết quả",
   "不限": "Không giới hạn",
   "不限工具调用轮次（内置防死循环保护）": "Không giới hạn lượt gọi công cụ (có chống lặp vô hạn)",
+  "注意：部分非图片或超大附件已跳过，已附带 {0} 张图片发送。": "Lưu ý: Đã bỏ qua một số tệp không phải ảnh hoặc quá lớn; đang gửi kèm {0} ảnh.",
+  "SSH 远端 ({0})：设置保存在本机，请在右侧控制台一键同步": "SSH từ xa ({0}): cài đặt chỉ lưu cục bộ, hãy đồng bộ ở bảng bên phải",
+  "设置归属": "Phạm vi cài đặt",
+  "本机": "Máy cục bộ",
+  "远端主机": "Máy chủ từ xa",
+  "本机（SSH 远端：{0}）": "Cục bộ (SSH từ xa: {0})",
+  "当前为 SSH 远端工作区（{0}）：设置与模型默认仅保存在本机（已按主机归档），远端会话/MCP 不会自动生效。": "Đang ở workspace SSH từ xa ({0}): cài đặt và mô hình mặc định chỉ lưu cục bộ (đã lưu theo từng host), phiên/MCP từ xa sẽ không tự đồng bộ.",
+  "SSH 主机别名，例如 ubuntu-dev": "Tên máy chủ SSH, ví dụ ubuntu-dev",
+  "正在同步到 {0}…": "Đang đồng bộ tới {0}…",
+  "已同步设置与 {0} 个模型到远端 {1}": "Đã đồng bộ cài đặt & {0} mô hình tới {1}",
+  "已同步开关设置到远端 {0}": "Đã đồng bộ công tắc tới {0}",
+  "同步失败": "Đồng bộ thất bại",
+  "同步失败：": "Đồng bộ thất bại: ",
+  "同步到远端": "Đẩy lên từ xa",
+  "推送混合开关与当前生效模型清单到远端主机": "Đẩy công tắc phối hợp và danh sách mô hình lên máy chủ từ xa",
+  "仅推开关": "Chỉ đẩy công tắc",
+  "仅推送 mix-settings.json 与执行规则到远端主机": "Chỉ đẩy mix-settings.json và quy tắc thực thi lên máy chủ từ xa",
 }
 
 export const VI_DIAGNOSTICS = {

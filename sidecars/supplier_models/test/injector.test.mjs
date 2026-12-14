@@ -5,7 +5,7 @@ import http from 'node:http'
 import os from 'node:os'
 import path from 'node:path'
 import { after, before, describe, it } from 'node:test'
-import { compactProtocolToolOutputs, createSupplierInjector, openLocalLink, parseWorkspacePath, resolveLocalLinkTarget, resolveMaxChatToolTurns } from '../injector.mjs'
+import { compactProtocolToolOutputs, createSupplierInjector, openLocalLink, parseWorkspacePath, readLocalImageDataUrl, resolveLocalLinkTarget, resolveMaxChatToolTurns } from '../injector.mjs'
 import { loadConversationHistory, loadUiState, saveConversationHistory, saveUiState } from '../history_store.mjs'
 import { SIDE_PANEL_HTML, snapshotCoreFiles } from '../main.mjs'
 
@@ -796,5 +796,77 @@ describe('injector.mjs CDP orchestration and main.mjs Web UI safety', () => {
     const doneEv = evalLog.find(x => x.kind === 'complete' && x.expr.includes('"r_think_len"'))
     assert.ok(doneEv, 'should recover after thinking-only length truncation')
     assert.ok(doneEv.expr.includes('Recovered effort=low'))
+  })
+
+  it('loads local file:// imageUris securely (Issue #16) and tracks SSH remoteContext with per-host archive (Issue #15)', async () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-img-ssh-'))
+    const pngPath = path.join(tmp, 'sample.png')
+    const txtPath = path.join(tmp, 'note.txt')
+    const pngBytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d])
+    fs.writeFileSync(pngPath, pngBytes)
+    fs.writeFileSync(txtPath, 'plain text')
+    try {
+      const dataUrl = readLocalImageDataUrl(`file:///${pngPath.replace(/\\/g, '/')}`)
+      assert.ok(dataUrl.startsWith('data:image/png;base64,'))
+      assert.equal(readLocalImageDataUrl(`file:///${txtPath.replace(/\\/g, '/')}`), '')
+      assert.equal(readLocalImageDataUrl('file:///C:/Users/dev/.ssh/id_rsa.png'), '')
+
+      // Bridge complete with imageUris only (no inline data URL) should forward image to upstream
+      evalLog.length = 0
+      wsClient.send({
+        method: 'Runtime.bindingCalled',
+        params: {
+          name: '__agySupplierBridge',
+          payload: JSON.stringify({
+            type: 'complete', requestId: 'r_img_uri', conversationId: 'convImgUri',
+            ref: 'p1::m1', toolsMode: 'web_readonly',
+            imageUris: [`file:///${pngPath.replace(/\\/g, '/')}`],
+            messages: [{ role: 'user', content: 'vision-ok' }],
+          }),
+        },
+      })
+      for (let i = 0; i < 100 && !evalLog.some(x => x.kind === 'complete' && x.expr.includes('"r_img_uri"')); i++) {
+        await new Promise(resolve => setTimeout(resolve, 15))
+      }
+      const okEv = evalLog.find(x => x.kind === 'complete' && x.expr.includes('"r_img_uri"'))
+      assert.ok(okEv && okEv.expr.includes('vision:true'))
+
+      // Bridge setWorkspace with SSH remote URI + setMixConfig archives per host
+      wsClient.send({
+        method: 'Runtime.bindingCalled',
+        params: {
+          name: '__agySupplierBridge',
+          payload: JSON.stringify({
+            type: 'setWorkspace',
+            cwd: '',
+            workspaceUri: 'vscode-remote://ssh-remote+ubuntu-dev/home/dev/project',
+            isRemote: true,
+          }),
+        },
+      })
+      wsClient.send({
+        method: 'Runtime.bindingCalled',
+        params: {
+          name: '__agySupplierBridge',
+          payload: JSON.stringify({
+            type: 'setMixConfig',
+            blindReviewMix: true,
+            swarmMix: false,
+            chatToolsMode: 'full',
+          }),
+        },
+      })
+      await new Promise(resolve => setTimeout(resolve, 50))
+      const st = injector.status()
+      assert.equal(st.remoteContext.isRemoteWindow, true)
+      assert.equal(st.remoteContext.remoteHost, 'ubuntu-dev')
+      assert.equal(st.remoteContext.remotePath, '/home/dev/project')
+      assert.ok(st.remoteContext.hostMixStore && fs.existsSync(st.remoteContext.hostMixStore))
+      const hostSaved = JSON.parse(fs.readFileSync(st.remoteContext.hostMixStore, 'utf8'))
+      assert.equal(hostSaved.blindReviewMix, true)
+    } finally {
+      injector.setWorkspace('', { clear: true })
+      fs.rmSync(tmp, { recursive: true, force: true })
+    }
   })
 })

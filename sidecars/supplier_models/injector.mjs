@@ -14,14 +14,17 @@ import {
   DEFAULT_MAX_CHAT_TOOL_TURNS,
   UNLIMITED_CHAT_TOOL_TURNS,
   clampChatToolTurns,
+  hostMixStorePath,
   loadActiveWorkspace,
   loadMixConfig,
   pickMixConfigPatch,
   resolveEffectivePermissions,
   saveActiveWorkspace,
+  saveHostMixConfig,
   saveMixConfig,
 } from './mix_settings.mjs'
 import { cleanImages, formatProtocolMessages, loadCatalog, publicCatalog, resolveModelRef, streamCompletion, streamTurnWithTools } from './provider.mjs'
+import { parseSshRemoteUri, resolveSshRemoteContext, tryValidateSshHost } from './ssh_sync.mjs'
 
 import { createLocale, defaultLocalConfigPath, normalizePreferredLocale, renderSupplierRuntime, runtimeSourceHash } from './i18n.mjs'
 
@@ -74,6 +77,46 @@ export function parseWorkspacePath(uriOrPath) {
   try {
     return existsSync(candidate) && statSync(candidate).isDirectory() ? candidate : ''
   } catch { return '' }
+}
+
+const IMAGE_EXT_MIME = {
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.webp': 'image/webp',
+  '.gif': 'image/gif',
+}
+const SENSITIVE_IMAGE_PATH_RE = /(?:^|[\\/])\.(?:ssh|aws|gnupg|kube|npmrc|netrc)(?:[\\/]|$)|[\\/]plugin_data[\\/]agy-powertools[\\/]/i
+const MAX_LOCAL_IMAGE_BYTES = 4 * 1024 * 1024
+
+export function readLocalImageDataUrl(rawUri) {
+  const raw = String(rawUri || '').trim()
+  if (!raw) return ''
+  let localPath = ''
+  if (/^file:\/\//i.test(raw)) {
+    try {
+      const normalized = raw.replace(/^file:\/\/\/([a-zA-Z])%3A/i, 'file:///$1:')
+      const u = new URL(normalized)
+      u.hash = ''
+      u.search = ''
+      localPath = fileURLToPath(u)
+    } catch { return '' }
+  } else if (/^[a-zA-Z]:[\\/]/.test(raw) || raw.startsWith('/')) {
+    localPath = raw
+  } else {
+    return ''
+  }
+  if (!localPath || SENSITIVE_IMAGE_PATH_RE.test(localPath)) return ''
+  const mime = IMAGE_EXT_MIME[extname(localPath).toLowerCase()]
+  if (!mime) return ''
+  try {
+    const st = statSync(localPath)
+    if (!st.isFile() || st.size <= 0 || st.size > MAX_LOCAL_IMAGE_BYTES) return ''
+    const buf = readFileSync(localPath)
+    return `data:${mime};base64,${buf.toString('base64')}`
+  } catch {
+    return ''
+  }
 }
 
 export function resolveMaxChatToolTurns({
@@ -371,6 +414,27 @@ export function createSupplierInjector({
   let installedPages = 0
   let catalogPushRevision = 0
   let activeWorkspace = loadActiveWorkspace(activeWorkspaceStore)
+  let activeRemoteHost = ''
+  let activeRemotePath = ''
+
+  const currentRemoteContext = () => {
+    let title = ''
+    for (const entry of sockets.values()) {
+      if (entry.title) {
+        const ctx = resolveSshRemoteContext({ title: entry.title })
+        if (ctx.isRemoteWindow) { title = entry.title; break }
+      }
+    }
+    const base = resolveSshRemoteContext({
+      title,
+      explicitHost: activeRemoteHost,
+      explicitPath: activeRemotePath,
+    })
+    return {
+      ...base,
+      hostMixStore: base.remoteHost ? hostMixStorePath(base.remoteHost, mixStore) : '',
+    }
+  }
 
   const note = message => {
     const text = String(message || '')
@@ -456,13 +520,24 @@ export function createSupplierInjector({
   async function handleRequest(entry, payload) {
     if (!payload) return
     if (payload.type === 'setMixConfig') {
-      saveMixConfig(pickMixConfigPatch(payload), mixStore)
+      const saved = saveMixConfig(pickMixConfigPatch(payload), mixStore)
+      const rc = currentRemoteContext()
+      if (rc.remoteHost) saveHostMixConfig(rc.remoteHost, saved, mixStore)
       for (const targetEntry of sockets.values()) {
         await pushMixConfig(targetEntry, true).catch(() => {})
       }
       return
     }
     if (payload.type === 'setWorkspace') {
+      const remoteFromUri = parseSshRemoteUri(payload.workspaceUri || payload.cwd)
+      const explicitHost = tryValidateSshHost(payload.remoteHost || remoteFromUri?.host || '')
+      if (explicitHost) {
+        activeRemoteHost = explicitHost
+        activeRemotePath = String(payload.remotePath || remoteFromUri?.remotePath || '').trim()
+      } else if (payload.isRemote === false) {
+        activeRemoteHost = ''
+        activeRemotePath = ''
+      }
       const resolved = parseWorkspacePath(payload.cwd)
       if (resolved) {
         activeWorkspace = resolved
@@ -514,7 +589,11 @@ export function createSupplierInjector({
     if (payload.type !== 'complete') return
     const convId = String(payload.conversationId || '').slice(0, 120)
     const ref = String(payload.ref || '')
-    const topImages = cleanImages(payload.images)
+    const rawTopImages = [
+      ...(Array.isArray(payload.images) ? payload.images : []),
+      ...(Array.isArray(payload.imageUris) ? payload.imageUris.slice(0, 4).map(readLocalImageDataUrl).filter(Boolean) : []),
+    ]
+    const topImages = cleanImages(rawTopImages)
     const messages = Array.isArray(payload.messages) ? payload.messages.slice(-MAX_MESSAGES).map(m => {
       const imgs = cleanImages(m?.images)
       return {
@@ -523,9 +602,13 @@ export function createSupplierInjector({
         ...(imgs.length ? { images: imgs } : {}),
       }
     }).filter(m => m.content || m.images?.length) : []
-    if (topImages.length && messages.length) {
-      const last = messages[messages.length - 1]
-      if (last.role === 'user' && !last.images?.length) last.images = topImages
+    if (topImages.length) {
+      if (messages.length) {
+        const last = messages[messages.length - 1]
+        if (last.role === 'user' && !last.images?.length) last.images = topImages
+      } else {
+        messages.push({ role: 'user', content: '', images: topImages })
+      }
     }
     const hasImages = messages.some(m => m.images?.length)
     const textOnlyMessages = () => messages
@@ -1031,10 +1114,23 @@ export function createSupplierInjector({
       for (const entry of sockets.values()) count += entry.aborts.size
       return count
     },
-    setWorkspace(dir) {
+    setWorkspace(dir, remote = null) {
       activeWorkspace = String(dir || '').trim()
       saveActiveWorkspace(activeWorkspace, activeWorkspaceStore)
+      if (remote && typeof remote === 'object') {
+        const h = tryValidateSshHost(remote.host || '')
+        if (h) {
+          activeRemoteHost = h
+          activeRemotePath = String(remote.remotePath || '').trim()
+        } else if (remote.clear === true) {
+          activeRemoteHost = ''
+          activeRemotePath = ''
+        }
+      }
       return activeWorkspace
+    },
+    remoteContext() {
+      return currentRemoteContext()
     },
     syncMixConfig() {
       for (const entry of sockets.values()) {
@@ -1063,11 +1159,13 @@ export function createSupplierInjector({
       const pub = publicCatalog(getCatalog())
       const mix = loadMixConfig(mixStore)
       const effectivePermissions = resolveEffectivePermissions(mix, { hostConfigPath })
+      const remoteContext = currentRemoteContext()
       return {
         version: VERSION,
         cdpState,
         installedPages,
         activeWorkspace: activeWorkspace || mix.defaultWorkspace || '',
+        remoteContext,
         pages: [...sockets.values()].map(entry => ({ id: entry.id, title: entry.title, injected: entry.injected })),
         models: pub.reduce((count, p) => count + p.models.length, 0),
         providers: pub.map(p => ({ id: p.id, name: p.name, protocol: p.protocol, models: p.models.length })),

@@ -60,6 +60,26 @@ export function defaultMixStore() {
     || join(homedir(), '.gemini', 'antigravity', 'plugin_data', 'agy-supplier-models', 'mix-settings.json')
 }
 
+export function hostMixStorePath(host, baseMixStore = defaultMixStore()) {
+  const clean = String(host || '').trim()
+  if (!clean || clean.startsWith('-') || clean.includes('..') || !/^[A-Za-z0-9][A-Za-z0-9._@-]{0,127}$/.test(clean)) {
+    return ''
+  }
+  return join(dirname(baseMixStore), 'hosts', clean, 'mix-settings.json')
+}
+
+export function loadHostMixConfig(host, baseMixStore = defaultMixStore()) {
+  const storePath = hostMixStorePath(host, baseMixStore)
+  if (!storePath || !existsSync(storePath)) return null
+  return loadMixConfig(storePath)
+}
+
+export function saveHostMixConfig(host, patch = {}, baseMixStore = defaultMixStore()) {
+  const storePath = hostMixStorePath(host, baseMixStore)
+  if (!storePath) return null
+  return saveMixConfig(patch, storePath, { skipRuleSync: true })
+}
+
 export function defaultHostConfigPath() {
   return process.env.AGY_HOST_CONFIG_PATH
     || join(homedir(), '.gemini', 'config', 'config.json')
@@ -203,7 +223,7 @@ export function loadMixConfig(storePath = defaultMixStore()) {
   }
 }
 
-export function saveMixConfig(patch = {}, storePath = defaultMixStore(), { rulePath } = {}) {
+export function saveMixConfig(patch = {}, storePath = defaultMixStore(), { rulePath, skipRuleSync = false } = {}) {
   const prev = loadMixConfig(storePath)
   const next = normalizeMixConfig({
     ...prev,
@@ -221,7 +241,7 @@ export function saveMixConfig(patch = {}, storePath = defaultMixStore(), { ruleP
     try { unlinkSync(tmp) } catch {}
     writeFileSync(storePath, payload, 'utf8')
   }
-  if (rulePath || storePath === defaultMixStore()) {
+  if (!skipRuleSync && (rulePath || storePath === defaultMixStore())) {
     try { syncExecutorRuleFile(next, rulePath || defaultExecutorRulePath()) } catch {}
   }
   return next

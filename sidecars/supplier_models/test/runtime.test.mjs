@@ -1583,4 +1583,43 @@ describe('runtime.js DOM, routing, streaming, context, and UX fixes', () => {
       env.cleanup()
     }
   })
+
+  it('extracts Antigravity protobuf Uint8Array & file:// media attachments (Issue #16) and syncs SSH remote context (Issue #15)', async () => {
+    const env = createHarness({ preferredLocale: 'zh-CN' })
+    try {
+      pickFirstSupplierModel(env)
+      // 1. Protobuf oneof payload: { case: 'inlineData', value: Uint8Array } with PNG header, no text prompt
+      const pngBytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d])
+      let mediaList = [
+        { mimeType: 'image/png', payload: { case: 'inlineData', value: pngBytes } },
+        { mimeType: 'image/png', uri: 'file:///C:/Users/dev/shot.png' },
+      ]
+      let cleared = false
+      env.composer.__reactFiber$test.memoizedProps.value.inputBoxRef = {
+        current: {
+          getMediaAttachments: () => mediaList,
+          setMediaAttachments: next => { mediaList = next; cleared = true },
+        },
+      }
+      await env.sendText('')
+      const req = env.bridgeCalls.find(c => c.type === 'complete')
+      assert.ok(req, 'image-only protobuf upload should dispatch request')
+      assert.equal(req.images.length, 1)
+      assert.ok(req.images[0].startsWith('data:image/png;base64,'))
+      assert.deepEqual(req.imageUris, ['file:///C:/Users/dev/shot.png'])
+      assert.equal(cleared, true)
+
+      // 2. SSH remote window title triggers SSH menu notice and syncs remoteHost to sidecar
+      env.doc.title = 'my-project (SSH: ubuntu-24) - Antigravity'
+      env.sandbox.__agySupplier.setCatalog([
+        { id: 'p1', name: 'workbuddy', models: [{ ref: 'p1::glm-5.3', label: 'workbuddy / glm-5.3', provider: 'workbuddy', model: 'glm-5.3' }] },
+      ])
+      env.sandbox.__agySupplier.ping()
+      const sshNote = env.panel.querySelector('[data-agy-supplier-ssh-note]')
+      assert.ok(sshNote)
+      assert.match(sshNote.textContent, /ubuntu-24/)
+    } finally {
+      env.cleanup()
+    }
+  })
 })

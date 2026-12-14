@@ -290,6 +290,73 @@
     return ''
   }
 
+  function parseSshRemoteUri(raw) {
+    const s = String(raw || '').trim()
+    if (!s) return null
+    const vs = s.match(/^vscode-remote:\/\/ssh-remote\+([^/?#]+)(\/[^?#]*)?/i)
+    if (vs) {
+      let host = vs[1]
+      let remotePath = vs[2] || ''
+      try { host = decodeURIComponent(host) } catch {}
+      try { remotePath = decodeURIComponent(remotePath) } catch {}
+      return host ? { host: host.trim(), remotePath } : null
+    }
+    const sh = s.match(/^ssh:\/\/([^/?#:]+)(?::\d+)?(\/[^?#]*)?/i)
+    if (sh) {
+      let host = sh[1]
+      let remotePath = sh[2] || ''
+      try { host = decodeURIComponent(host) } catch {}
+      try { remotePath = decodeURIComponent(remotePath) } catch {}
+      return host ? { host: host.trim(), remotePath } : null
+    }
+    return null
+  }
+
+  function detectRemoteSshContext(anchor) {
+    const candidates = []
+    try {
+      const agent = nativeAgentState()
+      candidates.push(
+        agent?.trajectory?.metadata?.workspaces?.[0]?.workspaceFolderAbsoluteUri,
+        agent?.workspaces?.[0]?.workspaceFolderAbsoluteUri,
+        agent?.workspaceUris?.[0],
+        agent?.metadata?.workspaceUris?.[0],
+      )
+    } catch {}
+    try {
+      const store = fiberValue(anchor || findComposer(), v => typeof v?.store?.getState === 'function')?.store
+      const st = store?.getState?.()
+      const cid = conversationId()
+      if (cid && cid !== '/') {
+        candidates.push(
+          st?.cascades?.[cid]?.workspaceUris?.[0],
+          st?.trajectory?.cascades?.[cid]?.workspaceUris?.[0],
+          st?.newConvoWorkspace?.workspaceUrisByCascadeId?.[cid]?.[0],
+          st?.trajectorySummaries?.summaries?.[cid]?.workspaces?.[0]?.workspaceFolderAbsoluteUri,
+        )
+      }
+      const projects = Array.isArray(st?.sidebarProjects?.projects) ? st.sidebarProjects.projects : []
+      const urlProject = new URLSearchParams(location.search || '').get('project')
+      if (urlProject && urlProject !== 'outside-of-project') {
+        const match = projects.find(p => p?.id === urlProject)
+        if (Array.isArray(match?.folderUris)) candidates.push(match.folderUris[0])
+      }
+    } catch {}
+    for (const cand of candidates) {
+      const parsed = parseSshRemoteUri(cand)
+      if (parsed) return { isRemote: true, remoteHost: parsed.host, remotePath: parsed.remotePath, workspaceUri: String(cand || '') }
+    }
+    if (globalThis.sshRemote?.kind === 'ssh') {
+      const host = String(globalThis.sshRemote?.host || '').trim()
+      if (host) return { isRemote: true, remoteHost: host, remotePath: '', workspaceUri: '' }
+    }
+    const titleMatch = String(document?.title || '').match(/(?:\(|\[)\s*SSH:\s*([^\])]+?)\s*(?:\)|\])/i)
+    if (titleMatch?.[1]?.trim()) {
+      return { isRemote: true, remoteHost: titleMatch[1].trim(), remotePath: '', workspaceUri: '' }
+    }
+    return { isRemote: false, remoteHost: '', remotePath: '', workspaceUri: '' }
+  }
+
   function resolveActiveWorkspaceUri(anchor) {
     try {
       const agent = nativeAgentState()
@@ -336,9 +403,21 @@
   function syncWorkspaceToSidecar(anchor) {
     if (!ensureBindings()) return
     const cwd = resolveActiveWorkspaceUri(anchor)
-    if (!cwd || cwd === state.lastSyncedWorkspace) return
-    state.lastSyncedWorkspace = cwd
-    try { globalThis.__agySupplierBridge(JSON.stringify({ type: 'setWorkspace', cwd })) } catch {}
+    const remote = detectRemoteSshContext(anchor)
+    const key = `${cwd}|${remote.isRemote ? remote.remoteHost : ''}|${remote.remotePath}`
+    if ((!cwd && !remote.isRemote && !state.lastSyncedRemoteHost) || key === state.lastSyncedWorkspace) return
+    state.lastSyncedWorkspace = key
+    state.lastSyncedRemoteHost = remote.isRemote ? remote.remoteHost : ''
+    try {
+      globalThis.__agySupplierBridge(JSON.stringify({
+        type: 'setWorkspace',
+        cwd,
+        isRemote: remote.isRemote,
+        ...(remote.remoteHost ? { remoteHost: remote.remoteHost } : {}),
+        ...(remote.remotePath ? { remotePath: remote.remotePath } : {}),
+        ...(remote.workspaceUri ? { workspaceUri: remote.workspaceUri } : {}),
+      }))
+    } catch {}
   }
 
   function selectedLandingProject(anchor) {
@@ -1312,6 +1391,15 @@
       btn.appendChild(thumb)
       row.append(copy, btn)
       mixBox.appendChild(row)
+    }
+    const remoteCtx = detectRemoteSshContext()
+    if (remoteCtx.isRemote && remoteCtx.remoteHost) {
+      const sshNote = document.createElement('div')
+      sshNote.setAttribute('data-agy-supplier-ssh-note', 'true')
+      sshNote.className = 'agy-sup-mix-note'
+      sshNote.style.padding = '2px 8px 0'
+      sshNote.textContent = t("SSH 远端 ({0})：设置保存在本机，请在右侧控制台一键同步", remoteCtx.remoteHost)
+      mixBox.appendChild(sshNote)
     }
     section.appendChild(mixBox)
   }
@@ -2478,21 +2566,152 @@
     if (wasNearBottom) scrollConversationToBottom()
   }
 
-  async function blobUrlToDataUrl(url) {
-    if (typeof fetch !== 'function' || typeof FileReader !== 'function') return ''
+  const SUPPORTED_IMG_MIME_RE = /^image\/(?:png|jpeg|jpg|webp|gif)$/i
+  const IMAGE_FILE_EXT_RE = /\.(?:png|jpe?g|webp|gif)(?:[?#].*)?$/i
+  const MAX_READ_BLOB_BYTES = 20 * 1024 * 1024
+  const MAX_DATA_URL_CHARS = 5_500_000
+
+  function normalizeImageMime(mime) {
+    const low = String(mime || '').trim().toLowerCase().split(';')[0]
+    if (low === 'image/jpg') return 'image/jpeg'
+    return SUPPORTED_IMG_MIME_RE.test(low) ? low : ''
+  }
+
+  function detectImageMimeFromBytes(bytes, fallbackMime = '') {
+    if (bytes && bytes.length >= 12) {
+      if (bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4e && bytes[3] === 0x47) return 'image/png'
+      if (bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) return 'image/jpeg'
+      if (bytes[0] === 0x47 && bytes[1] === 0x49 && bytes[2] === 0x46 && bytes[3] === 0x38) return 'image/gif'
+      if (bytes[0] === 0x52 && bytes[1] === 0x49 && bytes[2] === 0x46 && bytes[3] === 0x46 && bytes[8] === 0x57 && bytes[9] === 0x45 && bytes[10] === 0x42 && bytes[11] === 0x50) return 'image/webp'
+    }
+    return normalizeImageMime(fallbackMime)
+  }
+
+  function bytesToBase64(input) {
+    if (!input) return ''
+    let bytes = null
+    if (input instanceof Uint8Array) bytes = input
+    else if (input instanceof ArrayBuffer) bytes = new Uint8Array(input)
+    else if (ArrayBuffer.isView(input)) bytes = new Uint8Array(input.buffer, input.byteOffset, input.byteLength)
+    else if (Array.isArray(input) && input.length && typeof input[0] === 'number') bytes = Uint8Array.from(input)
+    if (!bytes || !bytes.length) return ''
+    if (typeof btoa === 'function') {
+      const CHUNK = 0x8000
+      let bin = ''
+      for (let i = 0; i < bytes.length; i += CHUNK) {
+        bin += String.fromCharCode.apply(null, bytes.subarray(i, i + CHUNK))
+      }
+      return btoa(bin)
+    }
+    if (typeof Buffer === 'function') return Buffer.from(bytes).toString('base64')
+    const alpha = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/'
+    let out = ''
+    for (let i = 0; i < bytes.length; i += 3) {
+      const a = bytes[i]
+      const b = i + 1 < bytes.length ? bytes[i + 1] : 0
+      const c = i + 2 < bytes.length ? bytes[i + 2] : 0
+      const n = (a << 16) | (b << 8) | c
+      out += alpha[(n >> 18) & 63] + alpha[(n >> 12) & 63]
+        + (i + 1 < bytes.length ? alpha[(n >> 6) & 63] : '=')
+        + (i + 2 < bytes.length ? alpha[n & 63] : '=')
+    }
+    return out
+  }
+
+  async function compressImageDataUrl(dataUrl) {
+    if (!dataUrl || dataUrl.length <= MAX_DATA_URL_CHARS) return dataUrl
+    if (typeof Image !== 'function' || typeof document?.createElement !== 'function') return ''
     try {
-      const res = await fetch(url)
-      if (!res.ok) return ''
-      const blob = await res.blob()
-      if (!blob || blob.size <= 0 || blob.size > MAX_ATTACH_IMAGE_BYTES) return ''
-      if (!/^image\/(?:png|jpeg|jpg|webp|gif)$/i.test(blob.type || '')) return ''
-      return await new Promise(resolve => {
+      const img = await new Promise((resolve, reject) => {
+        const el = new Image()
+        el.onload = () => resolve(el)
+        el.onerror = () => reject(new Error('load failed'))
+        el.src = dataUrl
+      })
+      const w0 = img.naturalWidth || img.width || 0
+      const h0 = img.naturalHeight || img.height || 0
+      if (!w0 || !h0) return ''
+      for (const [maxEdge, quality] of [[2048, 0.85], [1600, 0.78], [1280, 0.72]]) {
+        const scale = Math.min(1, maxEdge / Math.max(w0, h0))
+        const canvas = document.createElement('canvas')
+        canvas.width = Math.max(1, Math.round(w0 * scale))
+        canvas.height = Math.max(1, Math.round(h0 * scale))
+        const ctx = canvas.getContext?.('2d')
+        if (!ctx) return ''
+        ctx.drawImage(img, 0, 0, canvas.width, canvas.height)
+        const out = canvas.toDataURL('image/jpeg', quality)
+        if (out && out.length <= MAX_DATA_URL_CHARS) return out
+      }
+    } catch {}
+    return ''
+  }
+
+  async function normalizeOrCompressDataUrl(raw) {
+    const s = String(raw || '').trim().replace(/^data:image\/jpg;base64,/i, 'data:image/jpeg;base64,')
+    if (!/^data:image\/(?:png|jpeg|webp|gif);base64,/i.test(s)) return ''
+    if (s.length <= MAX_DATA_URL_CHARS) return s
+    return compressImageDataUrl(s)
+  }
+
+  async function blobToDataUrl(blob) {
+    if (!blob || blob.size <= 0 || blob.size > MAX_READ_BLOB_BYTES) return ''
+    let raw = ''
+    if (typeof FileReader === 'function') {
+      raw = await new Promise(resolve => {
         const reader = new FileReader()
         reader.onload = () => resolve(typeof reader.result === 'string' ? reader.result : '')
         reader.onerror = () => resolve('')
         reader.readAsDataURL(blob)
       })
+    } else if (typeof blob.arrayBuffer === 'function') {
+      const bytes = new Uint8Array(await blob.arrayBuffer())
+      const mime = detectImageMimeFromBytes(bytes, blob.type || '')
+      const b64 = mime ? bytesToBase64(bytes) : ''
+      if (mime && b64) raw = `data:${mime};base64,${b64}`
+    }
+    if (!raw) return ''
+    if (/^data:image\/bmp;base64,/i.test(raw)) return compressImageDataUrl(raw)
+    if (!/^data:image\/(?:png|jpeg|jpg|webp|gif);base64,/i.test(raw)) return ''
+    return normalizeOrCompressDataUrl(raw)
+  }
+
+  async function blobUrlToDataUrl(url) {
+    if (typeof fetch !== 'function') return ''
+    try {
+      const res = await fetch(url)
+      if (!res.ok) return ''
+      const blob = await res.blob()
+      return await blobToDataUrl(blob)
     } catch { return '' }
+  }
+
+  async function imgElementToDataUrl(img) {
+    if (!img) return ''
+    const src = String(img.getAttribute?.('src') || img.src || '').trim()
+    if (!src) return ''
+    if (/^data:image\//i.test(src)) return normalizeOrCompressDataUrl(src)
+    if (/^(?:blob:|https?:|plugin:|agy-)/i.test(src)) {
+      const fetched = await blobUrlToDataUrl(src)
+      if (fetched) return fetched
+    }
+    try {
+      const w = img.naturalWidth || img.width || 0
+      const h = img.naturalHeight || img.height || 0
+      if (img.complete && w >= 24 && h >= 24 && typeof document?.createElement === 'function') {
+        const canvas = document.createElement('canvas')
+        const scale = Math.min(1, 2048 / Math.max(w, h))
+        canvas.width = Math.max(1, Math.round(w * scale))
+        canvas.height = Math.max(1, Math.round(h * scale))
+        const ctx = canvas.getContext?.('2d')
+        if (ctx) {
+          ctx.drawImage(img, 0, 0, canvas.width, canvas.height)
+          const png = canvas.toDataURL('image/png')
+          const out = await normalizeOrCompressDataUrl(png)
+          if (out) return out
+        }
+      }
+    } catch {}
+    return ''
   }
 
   function nativeInputBox(composer) {
@@ -2508,69 +2727,150 @@
     } catch {}
   }
 
+  async function extractSingleMediaAttachment(item) {
+    if (!item || typeof item !== 'object') return { dataUrl: '', fileUri: '' }
+    const mimeHint = String(item.mimeType || item.mime || item.type || item.inlineData?.mimeType || item.file?.type || '').toLowerCase()
+    const pushBytes = async (rawVal, hint) => {
+      if (!rawVal) return ''
+      if (typeof rawVal === 'string') {
+        const clean = rawVal.trim()
+        if (/^data:image\//i.test(clean)) return normalizeOrCompressDataUrl(clean)
+        const m = normalizeImageMime(hint)
+        if (m && clean.length >= 4 && !/[^A-Za-z0-9+/=\s]/.test(clean)) {
+          return normalizeOrCompressDataUrl(`data:${m};base64,${clean.replace(/\s+/g, '')}`)
+        }
+        return ''
+      }
+      const bytes = rawVal instanceof Uint8Array
+        ? rawVal
+        : (rawVal instanceof ArrayBuffer ? new Uint8Array(rawVal) : (ArrayBuffer.isView(rawVal) ? new Uint8Array(rawVal.buffer, rawVal.byteOffset, rawVal.byteLength) : null))
+      if (!bytes || !bytes.length || bytes.length > MAX_READ_BLOB_BYTES) return ''
+      const mime = detectImageMimeFromBytes(bytes, hint)
+      if (!mime) return ''
+      const b64 = bytesToBase64(bytes)
+      return b64 ? normalizeOrCompressDataUrl(`data:${mime};base64,${b64}`) : ''
+    }
+
+    // 1. Antigravity protobuf oneof: item.payload = { case: 'inlineData', value: Uint8Array | string }
+    if (item.payload?.case === 'inlineData' && item.payload?.value) {
+      const out = await pushBytes(item.payload.value, mimeHint)
+      if (out) return { dataUrl: out, fileUri: '' }
+    }
+    // 2. Direct inlineData / base64 / bytes / data fields
+    for (const candidate of [item.inlineData?.data, item.base64, item.bytes, item.data]) {
+      if (!candidate) continue
+      const out = await pushBytes(candidate, mimeHint)
+      if (out) return { dataUrl: out, fileUri: '' }
+    }
+    // 3. File / Blob object
+    for (const blobCand of [item.file, item.blob]) {
+      if (blobCand && typeof blobCand === 'object' && typeof blobCand.size === 'number') {
+        const out = await blobToDataUrl(blobCand)
+        if (out) return { dataUrl: out, fileUri: '' }
+      }
+    }
+    // 4. URL / URI fields (data:, blob:, http(s):, file://)
+    for (const urlRaw of [item.dataUrl, item.url, item.previewUrl, item.src, item.uri, item.fileUri]) {
+      const u = String(urlRaw || '').trim()
+      if (!u) continue
+      if (/^data:image\//i.test(u)) {
+        const out = await normalizeOrCompressDataUrl(u)
+        if (out) return { dataUrl: out, fileUri: '' }
+      } else if (/^(?:blob:|https?:|plugin:|agy-)/i.test(u)) {
+        const out = await blobUrlToDataUrl(u)
+        if (out) return { dataUrl: out, fileUri: '' }
+      } else if (/^file:\/\//i.test(u)) {
+        const fetched = await blobUrlToDataUrl(u)
+        if (fetched) return { dataUrl: fetched, fileUri: '' }
+        if (IMAGE_FILE_EXT_RE.test(u) || normalizeImageMime(mimeHint)) {
+          return { dataUrl: '', fileUri: u }
+        }
+      }
+    }
+    // 5. Thumbnail fallback (Uint8Array or data URL)
+    if (item.thumbnail) {
+      const out = await pushBytes(item.thumbnail, mimeHint || 'image/png')
+      if (out) return { dataUrl: out, fileUri: '' }
+    }
+    return { dataUrl: '', fileUri: '' }
+  }
+
   async function extractComposerAttachments(composer) {
-    if (!composer) return { images: [], hasUnsupported: false }
+    if (!composer) return { images: [], imageUris: [], hasUnsupported: false }
     const images = []
+    const imageUris = []
     let hasUnsupported = false
+    const totalCount = () => images.length + imageUris.length
+    const pushImage = dataUrl => {
+      if (!dataUrl || images.includes(dataUrl)) return
+      if (totalCount() < MAX_ATTACH_IMAGES) images.push(dataUrl)
+      else hasUnsupported = true
+    }
+    const pushUri = uri => {
+      if (!uri || imageUris.includes(uri)) return
+      if (totalCount() < MAX_ATTACH_IMAGES) imageUris.push(uri)
+      else hasUnsupported = true
+    }
+
+    let nativeCount = 0
     try {
       const nativeMedia = nativeInputBox(composer)?.getMediaAttachments?.()
       if (Array.isArray(nativeMedia) && nativeMedia.length) {
+        nativeCount = nativeMedia.length
         for (const item of nativeMedia) {
-          const mime = String(item?.mimeType || item?.inlineData?.mimeType || '').toLowerCase()
-          const b64 = String(item?.inlineData?.data || item?.base64 || '').trim()
-          const directUrl = String(item?.dataUrl || item?.url || '').trim()
-          if (/^image\/(?:png|jpeg|jpg|webp|gif)$/.test(mime) && b64) {
-            const normMime = mime === 'image/jpg' ? 'image/jpeg' : mime
-            const dataUrl = `data:${normMime};base64,${b64}`
-            if (images.length < MAX_ATTACH_IMAGES && dataUrl.length <= 5_600_000) images.push(dataUrl)
-            else hasUnsupported = true
-          } else if (/^data:image\/(?:png|jpeg|jpg|webp|gif);base64,/i.test(directUrl)) {
-            const norm = directUrl.replace(/^data:image\/jpg;base64,/i, 'data:image/jpeg;base64,')
-            if (images.length < MAX_ATTACH_IMAGES && norm.length <= 5_600_000) images.push(norm)
-            else hasUnsupported = true
-          } else {
-            hasUnsupported = true
-          }
+          const { dataUrl, fileUri } = await extractSingleMediaAttachment(item)
+          if (dataUrl) pushImage(dataUrl)
+          else if (fileUri) pushUri(fileUri)
+          else hasUnsupported = true
         }
-        return { images, hasUnsupported }
       }
     } catch {}
-    const imgNodes = [...composer.querySelectorAll('img')]
-      .filter(img => !img.closest?.('[data-agy-ext-root], [data-agy-powertools-root]'))
-    for (const img of imgNodes) {
-      const w = Number(img.width || 0)
-      const h = Number(img.height || 0)
-      if (w > 0 && w < 24 && h > 0 && h < 24) continue
-      const src = String(img.getAttribute('src') || '').trim()
-      if (!src) continue
-      if (/^data:image\/(?:png|jpeg|jpg|webp|gif);base64,/i.test(src)) {
-        const normalizedSrc = src.replace(/^data:image\/jpg;base64,/i, 'data:image/jpeg;base64,')
-        if (images.length < MAX_ATTACH_IMAGES && normalizedSrc.length <= 5_600_000) images.push(normalizedSrc)
-        else hasUnsupported = true
-      } else if (src.startsWith('blob:')) {
-        const dataUrl = images.length < MAX_ATTACH_IMAGES ? await blobUrlToDataUrl(src) : ''
-        if (dataUrl) images.push(dataUrl.replace(/^data:image\/jpg;base64,/i, 'data:image/jpeg;base64,'))
-        else hasUnsupported = true
-      } else {
-        hasUnsupported = true
+
+    // Fallback to DOM <img> thumbnails if nativeMedia was absent or yielded fewer images than expected
+    if (nativeCount === 0 || totalCount() < nativeCount) {
+      const imgNodes = [...composer.querySelectorAll('img')]
+        .filter(img => !img.closest?.('[data-agy-ext-root], [data-agy-powertools-root]'))
+      let domExtracted = 0
+      for (const img of imgNodes) {
+        const w = Number(img.width || 0)
+        const h = Number(img.height || 0)
+        if (w > 0 && w < 24 && h > 0 && h < 24) continue
+        const src = String(img.getAttribute('src') || '').trim()
+        if (!src) continue
+        if (/^file:\/\//i.test(src) && IMAGE_FILE_EXT_RE.test(src)) {
+          const fetched = await imgElementToDataUrl(img)
+          if (fetched) { pushImage(fetched); domExtracted++ }
+          else { pushUri(src); domExtracted++ }
+          continue
+        }
+        const dataUrl = totalCount() < MAX_ATTACH_IMAGES ? await imgElementToDataUrl(img) : ''
+        if (dataUrl) { pushImage(dataUrl); domExtracted++ }
+        else if (nativeCount === 0) hasUnsupported = true
+      }
+      if (nativeCount > 0 && domExtracted > 0 && totalCount() >= nativeCount) {
+        hasUnsupported = false
       }
     }
-    const chipNodes = [...composer.querySelectorAll('[data-testid*="attachment"], [data-testid*="file-chip"]')]
-      .filter(node => !node.closest?.('[data-agy-ext-root], [data-agy-powertools-root]'))
-    for (const chip of chipNodes) {
-      const insideImg = chip.querySelector?.('img')
-      if (!insideImg) hasUnsupported = true
+    if (nativeCount === 0) {
+      const chipNodes = [...composer.querySelectorAll('[data-testid*="attachment"], [data-testid*="file-chip"]')]
+        .filter(node => !node.closest?.('[data-agy-ext-root], [data-agy-powertools-root]'))
+      for (const chip of chipNodes) {
+        const insideImg = chip.querySelector?.('img')
+        if (!insideImg) hasUnsupported = true
+      }
     }
-    return { images, hasUnsupported }
+    return { images, imageUris, hasUnsupported }
   }
 
   async function dispatchPrompt(prompt, selected, reasoning, { clearFromComposer = false, composer: explicitComposer = null, images: presetImages = null } = {}) {
     const composer = explicitComposer || findComposer()
     const extracted = Array.isArray(presetImages)
-      ? { images: presetImages, hasUnsupported: false }
-      : (clearFromComposer ? await extractComposerAttachments(composer) : { images: [], hasUnsupported: false })
+      ? { images: presetImages, imageUris: [], hasUnsupported: false }
+      : (clearFromComposer ? await extractComposerAttachments(composer) : { images: [], imageUris: [], hasUnsupported: false })
     const images = extracted.images
-    if ((!prompt && !images.length) || !selected) return
+    const imageUris = extracted.imageUris || []
+    const totalImages = images.length + imageUris.length
+    if ((!prompt && !totalImages) || !selected) return
     if (state.creating) return
     if (state.pending.size >= 2) {
       showLandingStatus(t("已有多个进行中的外接请求，请等待完成或先停止其中一个。"), true, { timeoutMs: 4000 })
@@ -2579,7 +2879,13 @@
 
     const hasAttachment = extracted.hasUnsupported
     if (hasAttachment) {
-      showLandingStatus(t("注意：供应商直连暂不支持转发图片或文件附件，仅发送文本内容。"), false, { timeoutMs: 4000 })
+      showLandingStatus(
+        totalImages > 0
+          ? t("注意：部分非图片或超大附件已跳过，已附带 {0} 张图片发送。", totalImages)
+          : t("注意：供应商直连暂不支持转发图片或文件附件，仅发送文本内容。"),
+        false,
+        { timeoutMs: 4000 },
+      )
     }
 
     const landing = !hasConversationView()
@@ -2603,7 +2909,7 @@
       if (clearFromComposer) {
         const ed = findEditor(composer) || findEditor()
         if (ed) clearEditor(ed)
-        if (images.length) clearComposerAttachments(composer)
+        if (totalImages) clearComposerAttachments(composer)
       }
       targetConvId = conversationId()
       if (landing) {
@@ -2642,6 +2948,7 @@
       id,
       prompt,
       ...(images.length ? { images } : {}),
+      ...(!images.length && imageUris.length ? { imageCount: imageUris.length } : {}),
       label: selected.label,
       ref: selected.ref,
       effort: reasoning,
@@ -2672,8 +2979,8 @@
       return
     }
     const contextMessages = await collectContext(prompt)
-    if (images.length && !prompt) {
-      contextMessages.push({ role: 'user', content: '', images })
+    if (totalImages && !prompt) {
+      contextMessages.push({ role: 'user', content: '', ...(images.length ? { images } : {}) })
     } else if (images.length && contextMessages.length) {
       contextMessages[contextMessages.length - 1] = { ...contextMessages[contextMessages.length - 1], images }
     }
@@ -2689,6 +2996,7 @@
       toolsMode: state.mixConfig?.chatToolsMode || 'web_readonly',
       messages: contextMessages,
       ...(images.length ? { images } : {}),
+      ...(imageUris.length ? { imageUris } : {}),
       system: 'You are a helpful assistant answering inside the Antigravity chat box through a custom supplier model. Be concise, accurate, and format code in Markdown fenced blocks.',
     }
     try {

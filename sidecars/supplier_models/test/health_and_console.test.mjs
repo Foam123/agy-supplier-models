@@ -121,6 +121,8 @@ describe('health.mjs circuit breaker, EWMA latency, fallback, and console UI', (
     assert.ok(SIDE_PANEL_HTML.includes('/api/probe'))
     assert.ok(SIDE_PANEL_HTML.includes('/api/health/reset'))
     assert.ok(SIDE_PANEL_HTML.includes('/api/workspace'))
+    assert.ok(SIDE_PANEL_HTML.includes('/api/ssh/push'))
+    assert.ok(SIDE_PANEL_HTML.includes('remoteContext'))
     assert.ok(SIDE_PANEL_HTML.includes('orchestratorExecutor'))
     assert.ok(SIDE_PANEL_HTML.includes('orchestratorExecutorReasoning'))
     assert.ok(SIDE_PANEL_HTML.includes('不限'))

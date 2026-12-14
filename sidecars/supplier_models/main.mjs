@@ -5,13 +5,14 @@ import { fileURLToPath } from 'node:url'
 import { getAgentSession, listAgentSessions, mergeSupplierAgentWorktree } from './agent.mjs'
 import { loadHealthStore, resetHealth } from './health.mjs'
 import { createSupplierInjector } from './injector.mjs'
-import { loadMixConfig, pickMixConfigPatch, saveMixConfig, syncExecutorRuleFile } from './mix_settings.mjs'
+import { loadMixConfig, pickMixConfigPatch, saveHostMixConfig, saveMixConfig, syncExecutorRuleFile } from './mix_settings.mjs'
 import { loadCatalog, probeModel, publicCatalog } from './provider.mjs'
+import { parseSshRemoteUri, pushConfigToRemoteHost } from './ssh_sync.mjs'
 import { localeExpression, readPreferredLocale } from './i18n.mjs'
 
 const here = dirname(fileURLToPath(import.meta.url))
 const VERSION = JSON.parse(readFileSync(new URL('./package.json', import.meta.url), 'utf8')).version
-const CORE_FILES = /^(?:main\.mjs|injector\.mjs|provider\.mjs|mix_settings\.mjs|health\.mjs|history_store\.mjs|web_tools\.mjs|agent\.mjs|agent_tools\.mjs|worktree\.mjs|runtime\.js|i18n(?:-[a-z-]+)?\.mjs|package\.json)$/i
+const CORE_FILES = /^(?:main\.mjs|injector\.mjs|provider\.mjs|mix_settings\.mjs|health\.mjs|history_store\.mjs|web_tools\.mjs|agent\.mjs|agent_tools\.mjs|worktree\.mjs|ssh_sync\.mjs|runtime\.js|i18n(?:-[a-z-]+)?\.mjs|package\.json)$/i
 
 export function snapshotCoreFiles(dir = here) {
   const out = {}
@@ -279,6 +280,58 @@ function makeWorkspaceRow(defaultWs) {
   wrap.appendChild(row)
   return wrap
 }
+let sshSyncNoteText = ''
+let sshSyncNoteErr = false
+function makeSshSyncBox(rc) {
+  const wrap = el('div', 'ws-wrap')
+  const tip = el('div', 'muted', t("当前为 SSH 远端工作区（{0}）：设置与模型默认仅保存在本机（已按主机归档），远端会话/MCP 不会自动生效。", rc.remoteHost))
+  const row = el('div', 'ws-row')
+  const inp = el('input', 'ws-input ssh-host-input')
+  inp.type = 'text'
+  inp.value = rc.remoteHost || ''
+  inp.placeholder = t("SSH 主机别名，例如 ubuntu-dev")
+  const runPush = async (includeProviders, btn) => {
+    const host = inp.value.trim()
+    if (!host) return
+    btn.disabled = true
+    sshSyncNoteErr = false
+    sshSyncNoteText = t("正在同步到 {0}…", host)
+    document.getElementById('probeNote').textContent = sshSyncNoteText
+    try {
+      const res = await postApi('/api/ssh/push', { host, includeProviders })
+      if (res?.ok) {
+        sshSyncNoteErr = false
+        sshSyncNoteText = includeProviders
+          ? t("已同步设置与 {0} 个模型到远端 {1}", res.syncedModels || 0, res.host || host)
+          : t("已同步开关设置到远端 {0}", res.host || host)
+      } else {
+        sshSyncNoteErr = true
+        sshSyncNoteText = res?.error || t("同步失败")
+      }
+      document.getElementById('probeNote').textContent = sshSyncNoteText
+      await tick(true)
+    } catch (e) {
+      sshSyncNoteErr = true
+      sshSyncNoteText = t("同步失败：") + (e?.message || e)
+      document.getElementById('probeNote').textContent = sshSyncNoteText
+      await tick(true)
+    } finally {
+      btn.disabled = false
+    }
+  }
+  const pushAllBtn = el('button', 'btn', t("同步到远端"))
+  pushAllBtn.type = 'button'
+  pushAllBtn.title = t("推送混合开关与当前生效模型清单到远端主机")
+  pushAllBtn.addEventListener('click', () => void runPush(true, pushAllBtn))
+  const pushMixBtn = el('button', 'btn', t("仅推开关"))
+  pushMixBtn.type = 'button'
+  pushMixBtn.title = t("仅推送 mix-settings.json 与执行规则到远端主机")
+  pushMixBtn.addEventListener('click', () => void runPush(false, pushMixBtn))
+  row.append(inp, pushAllBtn, pushMixBtn)
+  wrap.append(tip, row)
+  if (sshSyncNoteText) wrap.appendChild(el('div', sshSyncNoteErr ? 'err' : 'muted', sshSyncNoteText))
+  return wrap
+}
 function renderHealth(d) {
   const box = document.getElementById('healthList')
   const health = d.health || {}
@@ -469,7 +522,7 @@ async function tick(force = false) {
   try {
     const d = await (await fetch('/api/status', { cache: 'no-store' })).json()
     const nowMin = Math.floor(Date.now() / 60000)
-    const sig = JSON.stringify([d.version, d.cdpState, d.installedPages, d.activeWorkspace, d.models, d.lastRequest, d.lastError, d.mixConfig, d.effectivePermissions, d.catalog, d.health, d.sessions, nowMin])
+    const sig = JSON.stringify([d.version, d.cdpState, d.installedPages, d.activeWorkspace, d.remoteContext, d.models, d.lastRequest, d.lastError, d.mixConfig, d.effectivePermissions, d.catalog, d.health, d.sessions, sshSyncNoteText, nowMin])
     if (!force && sig === lastSig) return
     lastSig = sig
 
@@ -481,16 +534,27 @@ async function tick(force = false) {
     connBadge.className = 'conn ' + (ok ? 'ok' : 'bad')
     connBadge.textContent = statusLabel(d.cdpState || 'unknown')
 
+    const rc = d.remoteContext || {}
+    const scopeText = rc.isRemoteWindow && rc.remoteHost
+      ? t("本机（SSH 远端：{0}）", rc.remoteHost)
+      : (rc.sidecarRole === 'remote' ? t("远端主机") : t("本机"))
+    const wsDisplay = rc.isRemoteWindow && rc.remotePath
+      ? (rc.remoteHost + ':' + rc.remotePath)
+      : (d.activeWorkspace || t("未打开目录（仅联网）"))
     const mainNodes = [
       makeRow(t("连接状态"), statusLabel(d.cdpState || 'unknown'), ok ? 'ok' : 'bad'),
+      makeRow(t("设置归属"), scopeText, rc.isRemoteWindow ? 'warn' : 'ok', rc.hostMixStore || ''),
       makeRow(t("生效窗口"), d.installedPages ?? 0),
-      makeRow(t("工作目录"), d.activeWorkspace || t("未打开目录（仅联网）"), '', d.activeWorkspace || ''),
+      makeRow(t("工作目录"), wsDisplay, '', wsDisplay),
       makeRow(t("供应商 / 模型"), (d.providers?.length ?? 0) + ' / ' + (d.models ?? 0)),
       makeRow(t("最近一次"), d.lastRequest ? (statusLabel(d.lastRequest.status) + ' · ' + (d.lastRequest.ms || 0) + 'ms' + (d.lastRequest.ref ? ' (' + d.lastRequest.ref + ')' : '')) : t("暂无记录"), d.lastRequest ? (d.lastRequest.status === 'ok' ? 'ok' : 'bad') : '', d.lastRequest?.ref || ''),
     ]
     if (d.lastRequest?.error) mainNodes.push(el('div', 'err', t("最近请求错误：") + diagnostic(d.lastRequest.error)))
     if (d.lastError) mainNodes.push(el('div', 'err', diagnostic(d.lastError)))
-    document.getElementById('statusMain').replaceChildren(...mainNodes)
+    if (!document.activeElement?.classList?.contains?.('ssh-host-input')) {
+      if (rc.isRemoteWindow && rc.remoteHost) mainNodes.push(makeSshSyncBox(rc))
+      document.getElementById('statusMain').replaceChildren(...mainNodes)
+    }
 
     const mix = d.mixConfig || {}
     if (!document.activeElement?.classList?.contains?.('ws-input')) {
@@ -606,14 +670,33 @@ if (isMain) {
       app.api('/api/status', status, 'GET')
       app.api('/api/workspace', data => {
         const first = Array.isArray(data?.workspaceUris) ? data.workspaceUris[0] : data?.cwd
-        const dir = parseWorkspaceUri(first)
-        injector.setWorkspace(dir)
-        return { ok: true, activeWorkspace: dir }
+        const remote = parseSshRemoteUri(first)
+        const dir = remote ? '' : parseWorkspaceUri(first)
+        injector.setWorkspace(dir, remote ? { host: remote.host, remotePath: remote.remotePath } : { clear: Boolean(first) })
+        return { ok: true, activeWorkspace: dir, remoteContext: injector.remoteContext() }
       }, 'POST')
       app.api('/api/mix', data => {
         const mixConfig = saveMixConfig(pickMixConfigPatch(data))
+        const rc = injector.remoteContext?.()
+        if (rc?.remoteHost) saveHostMixConfig(rc.remoteHost, mixConfig)
         injector.syncMixConfig()
         return { ok: true, mixConfig }
+      }, 'POST')
+      app.api('/api/ssh/push', async data => {
+        const rc = injector.remoteContext?.()
+        const host = String(data?.host || rc?.remoteHost || '').trim()
+        const includeProviders = data?.includeProviders !== false
+        const mixConfig = loadMixConfig()
+        const providers = includeProviders ? loadCatalog() : []
+        const result = await pushConfigToRemoteHost({
+          host,
+          mixConfig,
+          providers,
+          includeProviders,
+          locale: preferredLocale,
+        })
+        if (result.ok && result.host) saveHostMixConfig(result.host, mixConfig)
+        return result
       }, 'POST')
       app.api('/api/probe', async data => {
         const providers = loadCatalog()
