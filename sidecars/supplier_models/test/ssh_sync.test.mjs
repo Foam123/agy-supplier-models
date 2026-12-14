@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import { spawn } from 'node:child_process'
 import { EventEmitter } from 'node:events'
 import fs from 'node:fs'
 import os from 'node:os'
@@ -112,7 +113,10 @@ describe('ssh_sync.mjs and per-host mix-settings storage (Issue #15)', () => {
     assert.equal(calls[0].cmd, 'ssh')
     assert.ok(calls[0].args.includes('--'))
     assert.equal(calls[0].args[calls[0].args.indexOf('--') + 1], 'ubuntu-dev')
-    const kv = Object.fromEntries(calls[0].stdinBuf.trim().split('\n').map(l => [l.slice(0, l.indexOf('=')), l.slice(l.indexOf('=') + 1)]))
+    const kv = Object.fromEntries(calls[0].stdinBuf.trim().split('\n').map(l => {
+      const sp = l.indexOf(' ')
+      return [l.slice(0, sp), l.slice(sp + 1)]
+    }))
     const decodedMix = JSON.parse(Buffer.from(kv.MIX, 'base64').toString('utf8'))
     const decodedCfg = JSON.parse(Buffer.from(kv.CFG, 'base64').toString('utf8'))
     const decodedRule = Buffer.from(kv.RULE, 'base64').toString('utf8')
@@ -128,5 +132,50 @@ describe('ssh_sync.mjs and per-host mix-settings storage (Issue #15)', () => {
     })
     assert.equal(failRes.ok, false)
     assert.match(failRes.error, /Permission denied/)
+
+    // Real POSIX sh end-to-end verification (when sh is available on this host)
+    const shCandidates = process.platform === 'win32'
+      ? ['C:\\Program Files\\Git\\bin\\sh.exe', 'C:\\Program Files\\Git\\usr\\bin\\sh.exe']
+      : ['/bin/sh']
+    const shBin = shCandidates.find(p => fs.existsSync(p))
+    if (shBin) {
+      const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-ssh-sh-'))
+      fs.mkdirSync(path.join(tmpHome, '.gemini', 'config', 'plugins', 'agy-supplier-models'), { recursive: true })
+      try {
+        const realSpawn = (_cmd, args, opts) => {
+          const remoteCmd = args[args.length - 1]
+          return spawn(shBin, ['-c', remoteCmd], {
+            ...opts,
+            env: { ...process.env, HOME: tmpHome.replace(/\\/g, '/') },
+          })
+        }
+        const realRes = await pushConfigToRemoteHost({
+          host: 'ubuntu-dev',
+          mixConfig: { blindReviewMix: true, orchestratorExecutor: 'wb::glm-5.3' },
+          providers: [{ id: 'wb', name: 'WB', protocol: 'openai', baseUrl: 'https://api.example/v1', apiKey: 'k', models: ['glm-5.3'] }],
+          includeProviders: true,
+          spawnImpl: realSpawn,
+        })
+        assert.equal(realRes.ok, true)
+        const writtenMix = JSON.parse(fs.readFileSync(path.join(tmpHome, '.gemini/antigravity/plugin_data/agy-supplier-models/mix-settings.json'), 'utf8'))
+        const writtenCfg = JSON.parse(fs.readFileSync(path.join(tmpHome, '.gemini/antigravity/plugin_data/agy-supplier-models/config.json'), 'utf8'))
+        const writtenRule = fs.readFileSync(path.join(tmpHome, '.gemini/config/plugins/agy-supplier-models/rules/AGENTS.md'), 'utf8')
+        assert.equal(writtenMix.blindReviewMix, true)
+        assert.equal(writtenCfg.providers[0].id, 'wb')
+        assert.match(writtenRule, /wb::glm-5\.3/)
+
+        // Pushing with empty orchestratorExecutor removes remote AGENTS.md cleanly
+        const clearRes = await pushConfigToRemoteHost({
+          host: 'ubuntu-dev',
+          mixConfig: { blindReviewMix: false, orchestratorExecutor: '' },
+          includeProviders: false,
+          spawnImpl: realSpawn,
+        })
+        assert.equal(clearRes.ok, true)
+        assert.equal(fs.existsSync(path.join(tmpHome, '.gemini/config/plugins/agy-supplier-models/rules/AGENTS.md')), false)
+      } finally {
+        fs.rmSync(tmpHome, { recursive: true, force: true })
+      }
+    }
   })
 })

@@ -106,7 +106,7 @@ const REMOTE_SYNC_SH = [
   '  chmod "$mode" "$tmp" 2>/dev/null || true',
   '  mv -f "$tmp" "$target"',
   '}',
-  'while IFS="=" read -r key val; do',
+  'while IFS=" " read -r key val; do',
   '  case "$key" in',
   '    MIX) write_b64 "$DIR/mix-settings.json" "$val" 600 ;;',
   '    CFG) write_b64 "$DIR/config.json" "$val" 600 ;;',
@@ -137,7 +137,7 @@ export async function pushConfigToRemoteHost({
 } = {}) {
   const validHost = validateSshHost(host)
   const mixPayload = JSON.stringify(mixConfig || {}, null, 2) + '\n'
-  const lines = [`MIX=${Buffer.from(mixPayload, 'utf8').toString('base64')}`]
+  const lines = [`MIX ${Buffer.from(mixPayload, 'utf8').toString('base64')}`]
 
   let syncedProviders = 0
   let syncedModels = 0
@@ -159,11 +159,11 @@ export async function pushConfigToRemoteHost({
       ...(locale ? { locale } : {}),
       providers: cleanProviders,
     }, null, 2) + '\n'
-    lines.push(`CFG=${Buffer.from(cfgPayload, 'utf8').toString('base64')}`)
+    lines.push(`CFG ${Buffer.from(cfgPayload, 'utf8').toString('base64')}`)
   }
 
   const ruleMd = buildExecutorRuleMarkdown(mixConfig)
-  lines.push(`RULE=${ruleMd ? Buffer.from(ruleMd, 'utf8').toString('base64') : ''}`)
+  lines.push(`RULE ${ruleMd ? Buffer.from(ruleMd, 'utf8').toString('base64') : ''}`)
   const stdinText = lines.join('\n') + '\n'
 
   return new Promise(resolve => {
