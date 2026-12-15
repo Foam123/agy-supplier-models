@@ -139,10 +139,25 @@ export function resolveMaxChatToolTurns({
   return DEFAULT_MAX_CHAT_TOOL_TURNS
 }
 
-function targetPage(target) {
+const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '[::1]'])
+const ANTIGRAVITY_HTTP_TITLE_RE = /(?:\bantigravity\b|\[(?:SSH|WSL):\s*[^\]\r\n]+\]|\((?:SSH|WSL):\s*[^)\r\n]+\))/i
+const ANTIGRAVITY_HUB_PATH_RE = /^\/(?:c\/[a-zA-Z0-9][a-zA-Z0-9_-]{0,127}|powertools|customizations|automations)(?:\/|$)/i
+const EXTENSION_VIEW_QUERY_RE = /[?&]extension(?:View|Variant)=/i
+
+export function targetPage(target) {
+  if (!target || target.type !== 'page') return false
+  if (String(target.parentId || '').trim()) return false
   try {
     const url = new URL(target.url)
-    return target.type === 'page' && url.protocol === 'https:' && ['127.0.0.1', 'localhost', '[::1]'].includes(url.hostname)
+    if (url.username || url.password) return false
+    if (!LOOPBACK_HOSTS.has(url.hostname)) return false
+    if (EXTENSION_VIEW_QUERY_RE.test(url.search)) return false
+    if (url.protocol === 'https:') return true
+    if (url.protocol === 'http:' && Number(url.port) > 0) {
+      return ANTIGRAVITY_HTTP_TITLE_RE.test(String(target.title || '').trim())
+        || ANTIGRAVITY_HUB_PATH_RE.test(url.pathname)
+    }
+    return false
   } catch { return false }
 }
 

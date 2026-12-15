@@ -4,8 +4,9 @@ import fs from 'node:fs'
 import http from 'node:http'
 import os from 'node:os'
 import path from 'node:path'
+import vm from 'node:vm'
 import { after, before, describe, it } from 'node:test'
-import { compactProtocolToolOutputs, createSupplierInjector, openLocalLink, parseWorkspacePath, readLocalImageDataUrl, resolveLocalLinkTarget, resolveMaxChatToolTurns } from '../injector.mjs'
+import { compactProtocolToolOutputs, createSupplierInjector, openLocalLink, parseWorkspacePath, readLocalImageDataUrl, resolveLocalLinkTarget, resolveMaxChatToolTurns, targetPage } from '../injector.mjs'
 import { loadConversationHistory, loadUiState, saveConversationHistory, saveUiState } from '../history_store.mjs'
 import { SIDE_PANEL_HTML, snapshotCoreFiles } from '../main.mjs'
 
@@ -866,6 +867,206 @@ describe('injector.mjs CDP orchestration and main.mjs Web UI safety', () => {
       assert.equal(hostSaved.blindReviewMix, true)
     } finally {
       injector.setWorkspace('', { clear: true })
+      fs.rmSync(tmp, { recursive: true, force: true })
+    }
+  })
+
+  it('targetPage matches legacy https and Antigravity 2.0 loopback http main windows while excluding subviews and unrelated local apps', () => {
+    // Legacy HTTPS loopback main windows
+    assert.equal(targetPage({ type: 'page', title: 'Antigravity', url: 'https://127.0.0.1:443/c/conv1' }), true)
+    assert.equal(targetPage({ type: 'page', title: 'Workspace', url: 'https://localhost:8443/' }), true)
+    assert.equal(targetPage({ type: 'page', title: '', url: 'https://[::1]:8443/c/abc' }), true)
+
+    // Antigravity 2.0 dynamic-port HTTP loopback main windows (by title or Hub route)
+    assert.equal(targetPage({ type: 'page', title: 'Antigravity', url: 'http://127.0.0.1:52341/' }), true)
+    assert.equal(targetPage({ type: 'page', title: 'my-app - Antigravity', url: 'http://localhost:52341/' }), true)
+    assert.equal(targetPage({ type: 'page', title: 'repo [SSH: prod-box]', url: 'http://127.0.0.1:52341/' }), true)
+    assert.equal(targetPage({ type: 'page', title: 'repo (SSH: prod-box)', url: 'http://127.0.0.1:52341/' }), true)
+    assert.equal(targetPage({ type: 'page', title: 'repo [WSL: Ubuntu-22.04]', url: 'http://[::1]:52341/' }), true)
+    assert.equal(targetPage({ type: 'page', title: 'repo (WSL: Ubuntu)', url: 'http://127.0.0.1:52341/' }), true)
+    assert.equal(targetPage({ type: 'page', title: 'Custom Chat Title', url: 'http://127.0.0.1:52341/c/conv_01-abc' }), true)
+    assert.equal(targetPage({ type: 'page', title: '', url: 'http://127.0.0.1:52341/powertools' }), true)
+    assert.equal(targetPage({ type: 'page', title: '', url: 'http://127.0.0.1:52341/customizations/plugins' }), true)
+    assert.equal(targetPage({ type: 'page', title: '', url: 'http://127.0.0.1:52341/automations/' }), true)
+
+    // Exclusions: subviews, extension views, non-page targets, credentials, non-loopback, no-port http, unrelated local apps
+    assert.equal(targetPage({ type: 'page', parentId: 'root-page', title: 'Antigravity', url: 'https://127.0.0.1:443/c/conv1' }), false)
+    assert.equal(targetPage({ type: 'page', parentId: 'root-page', title: 'Antigravity', url: 'http://127.0.0.1:52341/c/conv1' }), false)
+    assert.equal(targetPage({ type: 'page', title: 'Antigravity', url: 'https://127.0.0.1:443/?extensionView=sidebar' }), false)
+    assert.equal(targetPage({ type: 'page', title: 'Antigravity', url: 'http://127.0.0.1:52341/c/conv1?foo=1&extensionVariant=panel' }), false)
+    assert.equal(targetPage({ type: 'iframe', title: 'Antigravity', url: 'http://127.0.0.1:52341/c/conv1' }), false)
+    assert.equal(targetPage({ type: 'page', title: 'Antigravity', url: 'http://127.0.0.1/c/conv1' }), false)
+    assert.equal(targetPage({ type: 'page', title: 'Antigravity', url: 'https://user:pass@127.0.0.1:443/c/conv1' }), false)
+    assert.equal(targetPage({ type: 'page', title: 'Antigravity', url: 'http://192.168.1.5:52341/c/conv1' }), false)
+    assert.equal(targetPage({ type: 'page', title: 'Antigravity', url: 'https://example.com/c/conv1' }), false)
+    assert.equal(targetPage({ type: 'page', title: 'Vite + React', url: 'http://127.0.0.1:5173/' }), false)
+    assert.equal(targetPage({ type: 'page', title: 'Sign In', url: 'http://localhost:3000/login' }), false)
+    assert.equal(targetPage({ type: 'page', title: 'DevTools', url: 'devtools://devtools/bundled/inspector.html' }), false)
+    assert.equal(targetPage(null), false)
+    assert.equal(targetPage({}), false)
+  })
+
+  it('injects real runtime.js into Antigravity 2.0 loopback http page, completes a streaming request, and ignores sibling extension/local pages', async () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-sup-http-cdp-'))
+    let httpCdpServer
+    let httpInjector
+    const connectedIds = []
+    const evalErrors = []
+    let completedExpr = ''
+    let wsRef = null
+    try {
+      const fakeEl = () => ({
+        style: {},
+        classList: { add() {}, remove() {}, toggle() {}, contains: () => false },
+        setAttribute() {}, getAttribute: () => '', removeAttribute() {},
+        appendChild(c) { return c }, remove() {}, addEventListener() {}, removeEventListener() {},
+        querySelector: () => null, querySelectorAll: () => [], closest: () => null,
+        getBoundingClientRect: () => ({ top: 0, left: 0, width: 0, height: 0, bottom: 0, right: 0 }),
+        contains: () => false,
+      })
+      const sandbox = {
+        console, setTimeout, clearTimeout, setInterval, clearInterval, URL, URLSearchParams,
+        crypto: { randomUUID: () => 'http-e2e-uuid' },
+        location: {
+          protocol: 'http:', hostname: '127.0.0.1', port: '54321', origin: 'http://127.0.0.1:54321',
+          pathname: '/c/conv-http-20', search: '', href: 'http://127.0.0.1:54321/c/conv-http-20',
+        },
+        navigator: { language: 'zh-CN', clipboard: { writeText: async () => {} } },
+        document: {
+          title: 'my-project - Antigravity',
+          readyState: 'complete',
+          documentElement: fakeEl(), head: fakeEl(), body: fakeEl(),
+          createElement: () => fakeEl(), createTextNode: t => ({ nodeValue: t }),
+          getElementById: () => null, querySelector: () => null, querySelectorAll: () => [],
+          addEventListener() {}, removeEventListener() {},
+        },
+        MutationObserver: class { observe() {} disconnect() {} },
+        ResizeObserver: class { observe() {} disconnect() {} },
+        localStorage: { getItem: () => null, setItem() {}, removeItem() {} },
+        sessionStorage: { getItem: () => null, setItem() {}, removeItem() {} },
+        addEventListener() {}, removeEventListener() {},
+        requestAnimationFrame: fn => setTimeout(fn, 0),
+        cancelAnimationFrame: id => clearTimeout(id),
+        getComputedStyle: () => ({ overflowY: 'visible', color: 'rgb(255,255,255)', backgroundColor: 'rgb(0,0,0)' }),
+        __agySupplierBridge(payload) {
+          wsRef?.send({ method: 'Runtime.bindingCalled', params: { name: '__agySupplierBridge', payload } })
+        },
+      }
+      sandbox.window = sandbox
+      sandbox.globalThis = sandbox
+      sandbox.self = sandbox
+      const ctx = vm.createContext(sandbox)
+
+      let port = 0
+      httpCdpServer = http.createServer((req, res) => {
+        if (req.url === '/json/list') {
+          res.writeHead(200, { 'content-type': 'application/json' })
+          res.end(JSON.stringify([
+            {
+              id: 'http-main',
+              type: 'page',
+              title: 'my-project - Antigravity',
+              url: 'http://127.0.0.1:54321/c/conv-http-20',
+              webSocketDebuggerUrl: `ws://127.0.0.1:${port}/devtools/page/http-main`,
+            },
+            {
+              id: 'ext-panel',
+              type: 'page',
+              title: 'Antigravity',
+              url: 'http://127.0.0.1:54321/?extensionView=sidepanel',
+              webSocketDebuggerUrl: `ws://127.0.0.1:${port}/devtools/page/ext-panel`,
+            },
+            {
+              id: 'child-view',
+              type: 'page',
+              parentId: 'http-main',
+              title: 'Antigravity',
+              url: 'http://127.0.0.1:54321/c/sub',
+              webSocketDebuggerUrl: `ws://127.0.0.1:${port}/devtools/page/child-view`,
+            },
+            {
+              id: 'local-vite',
+              type: 'page',
+              title: 'Local App',
+              url: 'http://127.0.0.1:5173/',
+              webSocketDebuggerUrl: `ws://127.0.0.1:${port}/devtools/page/local-vite`,
+            },
+          ]))
+          return
+        }
+        res.writeHead(404); res.end()
+      })
+      httpCdpServer.on('upgrade', (req, socket) => {
+        const id = req.url.split('/').pop()
+        connectedIds.push(id)
+        const key = req.headers['sec-websocket-key']
+        const accept = crypto.createHash('sha1').update(key + '258EAFA5-E914-47DA-95CA-C5AB0DC85B11').digest('base64')
+        socket.write('HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ' + accept + '\r\n\r\n')
+        const ws = attachWs(socket, raw => {
+          const msg = JSON.parse(raw)
+          if (msg.method === 'Runtime.evaluate') {
+            try {
+              if (msg.params.expression.includes('__agySupplierHost?.complete')) completedExpr = msg.params.expression
+              const val = vm.runInContext(msg.params.expression, ctx)
+              ws.send({ id: msg.id, result: { result: { value: val } } })
+            } catch (err) {
+              evalErrors.push(String(err?.stack || err))
+              ws.send({ id: msg.id, result: { exceptionDetails: { text: String(err) } } })
+            }
+            return
+          }
+          ws.send({ id: msg.id, result: {} })
+        })
+        wsRef = ws
+      })
+      await new Promise(resolve => httpCdpServer.listen(0, '127.0.0.1', resolve))
+      port = httpCdpServer.address().port
+      const portFile = path.join(tmp, 'DevToolsActivePort')
+      fs.writeFileSync(portFile, `${port}\n/devtools/browser/http-test\n`)
+
+      httpInjector = createSupplierInjector({
+        portFile,
+        pollIntervalMs: 80,
+        flushIntervalMs: 15,
+        log: () => {},
+        getCatalog: () => [{
+          id: 'p1', name: 'Mock', protocol: 'openai',
+          baseUrl: `http://127.0.0.1:${provPort}/v1`,
+          apiKey: '[REDACTED:SECRET]',
+          models: ['m1'],
+        }],
+        mixStore: path.join(tmp, 'mix.json'),
+        agentsRulesFile: path.join(tmp, 'AGENTS.md'),
+        historyDir: path.join(tmp, 'history'),
+        uiStatePath: path.join(tmp, 'ui-state.json'),
+        activeWorkspaceStore: path.join(tmp, 'ws.json'),
+        hostConfigPath: path.join(tmp, 'host-config.json'),
+        healthStore: path.join(tmp, 'health.json'),
+        auditLog: path.join(tmp, 'audit.jsonl'),
+      })
+
+      for (let i = 0; i < 60 && httpInjector.status().installedPages < 1; i++) {
+        await new Promise(resolve => setTimeout(resolve, 25))
+      }
+      const st = httpInjector.status()
+      assert.equal(st.cdpState, 'ok')
+      assert.equal(st.installedPages, 1)
+      assert.deepEqual(connectedIds, ['http-main'])
+      assert.equal(evalErrors.length, 0, evalErrors.join('\n'))
+      assert.equal(sandbox.__agySupplier?.version, PKG_VERSION)
+
+      sandbox.__agySupplierBridge(JSON.stringify({
+        type: 'complete', requestId: 'req_http_e2e', conversationId: 'conv-http-20',
+        ref: 'p1::m1', toolsMode: 'none', messages: [{ role: 'user', content: 'hello' }],
+      }))
+      for (let i = 0; i < 80 && !completedExpr; i++) {
+        await new Promise(resolve => setTimeout(resolve, 25))
+      }
+      assert.ok(completedExpr.includes('T1T2'), `expected streaming response in http window, got: ${completedExpr}`)
+      assert.equal(httpInjector.status().lastRequest?.status, 'ok')
+    } finally {
+      httpInjector?.stop()
+      if (httpCdpServer) await new Promise(resolve => httpCdpServer.close(resolve))
       fs.rmSync(tmp, { recursive: true, force: true })
     }
   })
