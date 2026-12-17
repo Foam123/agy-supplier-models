@@ -55,6 +55,7 @@ export function compactTurns(turns) {
     if (turn.error) out.error = String(turn.error)
     if (typeof turn.durationMs === 'number') out.durationMs = turn.durationMs
     if (typeof turn.thinkMs === 'number') out.thinkMs = turn.thinkMs
+    if (turn.metrics && typeof turn.metrics === 'object' && !Array.isArray(turn.metrics)) out.metrics = turn.metrics
     if (Array.isArray(turn.tools) && turn.tools.length) out.tools = turn.tools.slice(0, 60)
     if (Array.isArray(turn.images) && turn.images.length) out.imageCount = turn.images.length
     else if (typeof turn.imageCount === 'number' && turn.imageCount > 0) out.imageCount = turn.imageCount

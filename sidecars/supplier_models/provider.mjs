@@ -362,7 +362,105 @@ export function normalizeMessages(messages, protocol) {
   return out
 }
 
-function bodyFor(provider, messages, system, reasoning = '') {
+export function inferContextWindow(provider, model = provider?.model) {
+  const explicit = Number(
+    provider?.meta?.contextWindow ?? provider?.meta?.context_window
+    ?? provider?.modelMeta?.[model]?.contextWindow ?? provider?.modelMeta?.[model]?.context_window
+    ?? provider?.contextWindow ?? provider?.context_window,
+  )
+  if (Number.isFinite(explicit) && explicit >= 4096) return Math.floor(explicit)
+  const m = String(model || '').trim().toLowerCase()
+  const proto = String(provider?.protocol || '').toLowerCase()
+  if (/(?:^|[\/_-])gemini[-_.]?[234]/.test(m) || proto === 'gemini') return 1_000_000
+  if (/(?:^|[\/_-])gpt-4\.1/.test(m)) return 1_000_000
+  if (/(?:^|[\/_-])gpt-5/.test(m)) return 400_000
+  if (/(?:^|[\/_-])qwen[-_.]?[34]/.test(m)) return 262_144
+  if (/(?:^|[\/_-])kimi[-_.]?k/.test(m)) return 256_000
+  if (/(?:^|[\/_-])minimax[-_.]?m[34]/.test(m)) return 204_800
+  if (/(?:^|[\/_-])glm[-_.]?(?:5|4\.5)/.test(m)) return 200_000
+  if (/(?:^|[\/_-])claude/.test(m) || proto === 'anthropic') return 200_000
+  if (/(?:^|[\/_-])o[134](?:[-_.]|$)/.test(m)) return 200_000
+  if (/(?:^|[\/_-])deepseek/.test(m)) return 131_072
+  return 128_000
+}
+
+export function extractUsage(protocol, payload) {
+  if (!payload || typeof payload !== 'object') return null
+  if (protocol === 'openai') {
+    const u = payload.usage
+    if (!u || typeof u !== 'object') return null
+    const input = Number(u.prompt_tokens ?? u.input_tokens)
+    const output = Number(u.completion_tokens ?? u.output_tokens)
+    const cached = Number(u.prompt_tokens_details?.cached_tokens ?? u.input_tokens_details?.cached_tokens ?? u.prompt_cache_hit_tokens ?? 0)
+    const reasoning = Number(u.completion_tokens_details?.reasoning_tokens ?? u.output_tokens_details?.reasoning_tokens ?? 0)
+    if (!Number.isFinite(input) && !Number.isFinite(output)) return null
+    return {
+      inputTokens: Number.isFinite(input) && input >= 0 ? Math.floor(input) : 0,
+      outputTokens: Number.isFinite(output) && output >= 0 ? Math.floor(output) : 0,
+      cachedTokens: Number.isFinite(cached) && cached >= 0 ? Math.floor(cached) : 0,
+      reasoningTokens: Number.isFinite(reasoning) && reasoning >= 0 ? Math.floor(reasoning) : 0,
+    }
+  }
+  if (protocol === 'openai-responses') {
+    const u = payload.response?.usage || payload.usage
+    if (!u || typeof u !== 'object') return null
+    const input = Number(u.input_tokens ?? u.prompt_tokens)
+    const output = Number(u.output_tokens ?? u.completion_tokens)
+    const cached = Number(u.input_tokens_details?.cached_tokens ?? u.prompt_tokens_details?.cached_tokens ?? 0)
+    const reasoning = Number(u.output_tokens_details?.reasoning_tokens ?? u.completion_tokens_details?.reasoning_tokens ?? 0)
+    if (!Number.isFinite(input) && !Number.isFinite(output)) return null
+    return {
+      inputTokens: Number.isFinite(input) && input >= 0 ? Math.floor(input) : 0,
+      outputTokens: Number.isFinite(output) && output >= 0 ? Math.floor(output) : 0,
+      cachedTokens: Number.isFinite(cached) && cached >= 0 ? Math.floor(cached) : 0,
+      reasoningTokens: Number.isFinite(reasoning) && reasoning >= 0 ? Math.floor(reasoning) : 0,
+    }
+  }
+  if (protocol === 'anthropic') {
+    const u = payload.message?.usage || payload.usage
+    if (!u || typeof u !== 'object') return null
+    const baseIn = Number(u.input_tokens)
+    const cacheRead = Number(u.cache_read_input_tokens)
+    const cacheCreate = Number(u.cache_creation_input_tokens)
+    const output = Number(u.output_tokens)
+    const hasIn = Number.isFinite(baseIn) || Number.isFinite(cacheRead) || Number.isFinite(cacheCreate)
+    if (!hasIn && !Number.isFinite(output)) return null
+    return {
+      ...(hasIn ? { inputTokens: Math.max(0, Math.floor((Number.isFinite(baseIn) ? baseIn : 0) + (Number.isFinite(cacheRead) ? cacheRead : 0) + (Number.isFinite(cacheCreate) ? cacheCreate : 0))) } : {}),
+      ...(Number.isFinite(output) ? { outputTokens: Math.max(0, Math.floor(output)) } : {}),
+      ...(Number.isFinite(cacheRead) ? { cachedTokens: Math.max(0, Math.floor(cacheRead)) } : {}),
+    }
+  }
+  const u = payload.usageMetadata
+  if (!u || typeof u !== 'object') return null
+  const input = Number(u.promptTokenCount)
+  const cand = Number(u.candidatesTokenCount)
+  const thoughts = Number(u.thoughtsTokenCount)
+  const cached = Number(u.cachedContentTokenCount)
+  if (!Number.isFinite(input) && !Number.isFinite(cand) && !Number.isFinite(thoughts)) return null
+  return {
+    inputTokens: Number.isFinite(input) && input >= 0 ? Math.floor(input) : 0,
+    outputTokens: Math.max(0, Math.floor((Number.isFinite(cand) ? cand : 0) + (Number.isFinite(thoughts) ? thoughts : 0))),
+    cachedTokens: Number.isFinite(cached) && cached >= 0 ? Math.floor(cached) : 0,
+    reasoningTokens: Number.isFinite(thoughts) && thoughts >= 0 ? Math.floor(thoughts) : 0,
+  }
+}
+
+function mergeUsage(prev, next) {
+  if (!next) return prev
+  return {
+    inputTokens: next.inputTokens !== undefined ? next.inputTokens : (prev?.inputTokens || 0),
+    outputTokens: next.outputTokens !== undefined ? next.outputTokens : (prev?.outputTokens || 0),
+    cachedTokens: next.cachedTokens !== undefined ? next.cachedTokens : (prev?.cachedTokens || 0),
+    reasoningTokens: next.reasoningTokens !== undefined ? next.reasoningTokens : (prev?.reasoningTokens || 0),
+  }
+}
+
+function isStreamOptionsUnsupportedError(status, errText) {
+  return (status === 400 || status === 422) && /stream_options|include_usage/i.test(String(errText || ''))
+}
+
+function bodyFor(provider, messages, system, reasoning = '', { includeUsage = true } = {}) {
   const effort = resolveEffortForModel(provider, reasoning)
   const budget = reasoningBudget(effort)
   const formatted = formatProtocolMessages(messages, provider.protocol)
@@ -371,6 +469,7 @@ function bodyFor(provider, messages, system, reasoning = '') {
       model: provider.model,
       messages: [...(system ? [{ role: 'system', content: system }] : []), ...formatted],
       stream: true,
+      ...(includeUsage ? { stream_options: { include_usage: true } } : {}),
       ...(provider.maxTokens ? { max_tokens: provider.maxTokens } : {}),
       ...(effort ? { reasoning_effort: effort } : {}),
     }
@@ -613,6 +712,7 @@ export async function streamCompletion({
   reasoning = '',
   onDelta,
   onReasoning,
+  onUsage,
   onActivity,
   onConnected,
   onKeepalive,
@@ -623,15 +723,28 @@ export async function streamCompletion({
   const provider = findModel(ref, providers)
   const { url, headers } = endpointFor(provider)
   const startedAt = Date.now()
-  const res = await fetch(url, {
+  let res = await fetch(url, {
     method: 'POST',
     headers,
-    body: JSON.stringify(bodyFor(provider, messages, system, reasoning)),
+    body: JSON.stringify(bodyFor(provider, messages, system, reasoning, { includeUsage: true })),
     signal,
   })
   if (!res.ok) {
     const body = await res.text().catch(() => '')
-    throw new Error(`HTTP ${res.status}: ${body.slice(0, 500)}`)
+    if (provider.protocol === 'openai' && isStreamOptionsUnsupportedError(res.status, body)) {
+      res = await fetch(url, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify(bodyFor(provider, messages, system, reasoning, { includeUsage: false })),
+        signal,
+      })
+      if (!res.ok) {
+        const retryBody = await res.text().catch(() => '')
+        throw new Error(`HTTP ${res.status}: ${retryBody.slice(0, 500)}`)
+      }
+    } else {
+      throw new Error(`HTTP ${res.status}: ${body.slice(0, 500)}`)
+    }
   }
   onConnected?.()
   const contentType = (res.headers.get('content-type') || '').toLowerCase()
@@ -639,6 +752,7 @@ export async function streamCompletion({
   let reasoningFull = ''
   let receivedPayload = false
   let keepaliveCount = 0
+  let usage = null
   const emit = text => { if (text) { receivedPayload = true; full += text; onDelta?.(text, full) } }
   const emitReasoning = text => { if (text) { receivedPayload = true; reasoningFull += text; onReasoning?.(text, reasoningFull) } }
 
@@ -649,11 +763,14 @@ export async function streamCompletion({
       const errMsg = extractError(provider, item)
       if (errMsg) throw new Error(errMsg)
       requireCompleteResponse(provider, item)
+      const u = extractUsage(provider.protocol, item)
+      if (u) usage = mergeUsage(usage, u)
     }
     for (const item of items) {
       emitReasoning(extractReasoning(provider, item))
       emit(extractDelta(provider, item, { streaming: false }))
     }
+    if (usage) onUsage?.(usage)
     if (!full && !reasoningFull) {
       throw new Error('供应商返回空内容（可能触发拦截、配额不足或接口格式不兼容）')
     }
@@ -681,6 +798,8 @@ export async function streamCompletion({
     const errMsg = extractError(provider, payload)
     if (errMsg) throw new Error(errMsg)
     requireCompleteResponse(provider, payload)
+    const u = extractUsage(provider.protocol, payload)
+    if (u) usage = mergeUsage(usage, u)
     const rText = extractReasoning(provider, payload)
     if (rText) emitReasoning(rText)
     const dText = extractDelta(provider, payload, { streaming: true })
@@ -724,6 +843,7 @@ export async function streamCompletion({
   }
   flush()
   splitter?.end()
+  if (usage) onUsage?.(usage)
 
   if (!full && !reasoningFull) {
     throw new Error('供应商返回空内容（可能触发拦截、配额不足或接口格式不兼容）')
@@ -832,7 +952,7 @@ export async function completeTurn({
   return parseTurnJson(provider, data, providers)
 }
 
-function turnBodyFor(provider, messages, system = '', reasoning = '', tools = [], stream = false) {
+function turnBodyFor(provider, messages, system = '', reasoning = '', tools = [], stream = false, { includeUsage = true } = {}) {
   const effort = resolveEffortForModel(provider, reasoning)
   const budget = reasoningBudget(effort)
   const toolDefs = Array.isArray(tools) ? tools : []
@@ -844,6 +964,7 @@ function turnBodyFor(provider, messages, system = '', reasoning = '', tools = []
       model: provider.model,
       messages: [...(system && !hasSys ? [{ role: 'system', content: system }] : []), ...list],
       stream,
+      ...(stream && includeUsage ? { stream_options: { include_usage: true } } : {}),
       ...(provider.maxTokens ? { max_tokens: provider.maxTokens } : {}),
       ...(effort ? { reasoning_effort: effort } : {}),
       ...(toolDefs.length ? {
@@ -994,6 +1115,7 @@ export async function streamTurnWithTools({
   onDelta,
   onReasoning,
   onToolDelta,
+  onUsage,
   onActivity,
   onConnected,
   onKeepalive,
@@ -1004,7 +1126,7 @@ export async function streamTurnWithTools({
 }) {
   const provider = typeof ref === 'object' && ref?.protocol ? ref : resolveModelRef(ref, providers)
   const { url, headers } = endpointFor(provider)
-  const body = turnBodyFor(provider, messages, system, reasoning, tools, true)
+  const body = turnBodyFor(provider, messages, system, reasoning, tools, true, { includeUsage: true })
   const startedAt = Date.now()
 
   const idleAc = new AbortController()
@@ -1019,7 +1141,7 @@ export async function streamTurnWithTools({
   bumpIdle()
 
   try {
-    const res = await fetch(url, {
+    let res = await fetch(url, {
       method: 'POST',
       headers,
       body: JSON.stringify(body),
@@ -1027,13 +1149,35 @@ export async function streamTurnWithTools({
     })
     if (!res.ok) {
       const errText = await res.text().catch(() => '')
-      throw new Error(redactText(`HTTP ${res.status}: ${errText.slice(0, 500)}`, providers))
+      if (provider.protocol === 'openai' && isStreamOptionsUnsupportedError(res.status, errText)) {
+        res = await fetch(url, {
+          method: 'POST',
+          headers,
+          body: JSON.stringify(turnBodyFor(provider, messages, system, reasoning, tools, true, { includeUsage: false })),
+          signal: combinedSignal,
+        })
+        if (!res.ok) {
+          const retryErr = await res.text().catch(() => '')
+          throw new Error(redactText(`HTTP ${res.status}: ${retryErr.slice(0, 500)}`, providers))
+        }
+      } else {
+        throw new Error(redactText(`HTTP ${res.status}: ${errText.slice(0, 500)}`, providers))
+      }
     }
     onConnected?.()
     const contentType = (res.headers.get('content-type') || '').toLowerCase()
     if (!contentType.includes('text/event-stream')) {
       const data = await res.json()
       const parsed = parseTurnJson(provider, data, providers)
+      let nonStreamUsage = null
+      for (const item of (Array.isArray(data) ? data : [data])) {
+        const u = extractUsage(provider.protocol, item)
+        if (u) nonStreamUsage = mergeUsage(nonStreamUsage, u)
+      }
+      if (nonStreamUsage) {
+        parsed.usage = nonStreamUsage
+        onUsage?.(nonStreamUsage)
+      }
       if (parsed.reasoning) onReasoning?.(parsed.reasoning, parsed.reasoning)
       if (parsed.text) onDelta?.(parsed.text, parsed.text)
       return parsed
@@ -1043,6 +1187,7 @@ export async function streamTurnWithTools({
     let reasoningFull = ''
     let receivedPayload = false
     let keepaliveCount = 0
+    let usage = null
     const emit = text => { if (text) { receivedPayload = true; full += text; onDelta?.(text, full) } }
     const emitReasoning = text => { if (text) { receivedPayload = true; reasoningFull += text; onReasoning?.(text, reasoningFull) } }
     const splitter = provider.protocol === 'openai' ? createThinkSplitter(emitReasoning, emit) : null
@@ -1069,6 +1214,8 @@ export async function streamTurnWithTools({
       try { payload = JSON.parse(raw) } catch { return }
       const errMsg = extractError(provider, payload)
       if (errMsg) throw new Error(redactText(errMsg, providers))
+      const u = extractUsage(provider.protocol, payload)
+      if (u) usage = mergeUsage(usage, u)
 
       if (provider.protocol === 'openai') {
         const fr = payload?.choices?.[0]?.finish_reason
@@ -1208,6 +1355,7 @@ export async function streamTurnWithTools({
     }
     flush()
     splitter?.end()
+    if (usage) onUsage?.(usage)
 
     if (provider.protocol === 'openai') {
       const toolCalls = [...oaiToolMap.entries()]
@@ -1237,6 +1385,7 @@ export async function streamTurnWithTools({
         toolCalls: toolCalls.map(({ _rawArgs, ...rest }) => rest),
         rawAssistant,
         finishReason,
+        ...(usage ? { usage } : {}),
       }
     }
 
@@ -1251,7 +1400,7 @@ export async function streamTurnWithTools({
           name: item.name,
           arguments: safeParseArgs(item.arguments),
         }))
-      return { protocol: 'openai-responses', text: full, reasoning: reasoningFull, toolCalls, rawOutput, finishReason }
+      return { protocol: 'openai-responses', text: full, reasoning: reasoningFull, toolCalls, rawOutput, finishReason, ...(usage ? { usage } : {}) }
     }
 
     if (provider.protocol === 'anthropic') {
@@ -1269,7 +1418,7 @@ export async function streamTurnWithTools({
           name: b.name,
           arguments: safeParseArgs(b.input),
         }))
-      return { protocol: 'anthropic', text: full, reasoning: reasoningFull, toolCalls, rawContent, finishReason }
+      return { protocol: 'anthropic', text: full, reasoning: reasoningFull, toolCalls, rawContent, finishReason, ...(usage ? { usage } : {}) }
     }
 
     const toolCalls = gemParts
@@ -1279,7 +1428,7 @@ export async function streamTurnWithTools({
         name: p.functionCall.name,
         arguments: safeParseArgs(p.functionCall.args),
       }))
-    return { protocol: 'gemini', text: full, reasoning: reasoningFull, toolCalls, rawParts: gemParts, finishReason }
+    return { protocol: 'gemini', text: full, reasoning: reasoningFull, toolCalls, rawParts: gemParts, finishReason, ...(usage ? { usage } : {}) }
   } finally {
     if (idleTimer) clearTimeout(idleTimer)
   }

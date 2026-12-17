@@ -1836,6 +1836,42 @@
       stopped.textContent = t("· 已停止")
       meta.appendChild(stopped)
     }
+    const fmtTok = n => {
+      const v = Number(n) || 0
+      if (v >= 1_000_000) return `${(v / 1_000_000).toFixed(v % 1_000_000 === 0 ? 0 : 1)}M`
+      if (v >= 1000) return `${(v / 1000).toFixed(v >= 100_000 ? 0 : 1)}k`
+      return String(Math.round(v))
+    }
+    const m = turn.metrics && typeof turn.metrics === 'object' ? turn.metrics : null
+    if (!turn.pending && m) {
+      if (m.tokPerSec > 0) {
+        const spd = document.createElement('span')
+        spd.className = 'agy-supplier-effort-note'
+        spd.textContent = `· ${m.tokPerSec} tok/s`
+        const detail = m.reasoningTokens > 0
+          ? `输出 ${fmtTok(m.outputTokens)} tok（含思考 ${fmtTok(m.reasoningTokens)}）`
+          : `输出 ${fmtTok(m.outputTokens)} tok`
+        spd.title = detail
+        meta.appendChild(spd)
+      }
+      if (m.inputTokens > 0 && typeof m.cacheHitPct === 'number') {
+        const cache = document.createElement('span')
+        cache.className = 'agy-supplier-effort-note'
+        cache.textContent = `· 缓存 ${m.cacheHitPct}%`
+        cache.title = `缓存命中 ${fmtTok(m.cachedTokens)} / 输入 ${fmtTok(m.inputTokens)} tok`
+        if (m.cacheHitPct >= 50) cache.style.color = '#4ade80'
+        meta.appendChild(cache)
+      }
+      if (m.contextTokens > 0 && m.contextWindow > 0) {
+        const ctx = document.createElement('span')
+        ctx.className = 'agy-supplier-effort-note'
+        ctx.textContent = `· 上下文 ${fmtTok(m.contextTokens)}/${fmtTok(m.contextWindow)} (${m.contextPct}%)`
+        ctx.title = `当前上下文占用 ${m.contextTokens.toLocaleString()} / ${m.contextWindow.toLocaleString()} tokens`
+        if (m.contextPct >= 90) ctx.style.color = '#f87171'
+        else if (m.contextPct >= 75) ctx.style.color = '#fbbf24'
+        meta.appendChild(ctx)
+      }
+    }
     let details = null
     if (turn.trace && String(turn.trace).trim()) {
       details = document.createElement('details')
@@ -3305,7 +3341,7 @@
       }
       return true
     },
-    complete(requestId, text, convId, trace) {
+    complete(requestId, text, convId, trace, metrics) {
       const targetConvId = convId || state.requestConversations.get(requestId) || conversationId()
       const live = state.liveTurns.get(requestId)
       if (!state.pending.has(requestId) && !live) return false
@@ -3319,12 +3355,13 @@
       else if (live?.turn?.trace) patch.trace = live.turn.trace
       if (live?.turn?.thinkMs) patch.thinkMs = live.turn.thinkMs
       else if (live?.thinkStartAt) patch.thinkMs = Math.max(1, now - live.thinkStartAt)
+      if (metrics && typeof metrics === 'object') patch.metrics = metrics
       updateTurn(requestId, patch, targetConvId)
       state.liveTurns.delete(requestId)
       syncComposerGenerating()
       return true
     },
-    stopped(requestId, convId) {
+    stopped(requestId, convId, metrics) {
       const targetConvId = convId || state.requestConversations.get(requestId) || conversationId()
       const live = state.liveTurns.get(requestId)
       if (!state.pending.has(requestId) && !live) return false
@@ -3338,6 +3375,7 @@
       if (live?.turn?.trace) patch.trace = live.turn.trace
       if (live?.turn?.thinkMs) patch.thinkMs = live.turn.thinkMs
       else if (live?.thinkStartAt) patch.thinkMs = Math.max(1, now - live.thinkStartAt)
+      if (metrics && typeof metrics === 'object') patch.metrics = metrics
       updateTurn(requestId, patch, targetConvId)
       state.liveTurns.delete(requestId)
       syncComposerGenerating()

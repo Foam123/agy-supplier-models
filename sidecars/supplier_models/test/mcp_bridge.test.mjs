@@ -4,8 +4,10 @@ import os from 'node:os'
 import path from 'node:path'
 import test from 'node:test'
 import { createToolExecutor } from '../agent_tools.mjs'
+import { compactTurns } from '../history_store.mjs'
 import { createMcpBridge, discoverMcpServers, resolveMcpServerList } from '../mcp_bridge.mjs'
 import { loadMixConfig, saveMixConfig } from '../mix_settings.mjs'
+import { extractUsage, inferContextWindow } from '../provider.mjs'
 
 function makeTempDir() {
   return mkdtempSync(path.join(os.tmpdir(), 'agy-supplier-mcp-bridge-'))
@@ -222,4 +224,36 @@ test('mcp.mjs exposes global + aux_pane MCP App console resource and app-only to
     try { child.stdin.end() } catch {}
     try { child.kill() } catch {}
   }
+})
+
+test('provider.mjs extracts usage across 4 protocols, infers context windows, and history_store preserves metrics', () => {
+  const oai = extractUsage('openai', {
+    usage: { prompt_tokens: 1200, completion_tokens: 300, prompt_tokens_details: { cached_tokens: 900 }, completion_tokens_details: { reasoning_tokens: 180 } },
+  })
+  assert.deepEqual(oai, { inputTokens: 1200, outputTokens: 300, cachedTokens: 900, reasoningTokens: 180 })
+
+  const resp = extractUsage('openai-responses', {
+    response: { usage: { input_tokens: 2000, output_tokens: 400, input_tokens_details: { cached_tokens: 1000 } } },
+  })
+  assert.equal(resp.inputTokens, 2000)
+  assert.equal(resp.cachedTokens, 1000)
+
+  const anth = extractUsage('anthropic', {
+    message: { usage: { input_tokens: 500, cache_read_input_tokens: 1500, cache_creation_input_tokens: 100, output_tokens: 50 } },
+  })
+  assert.equal(anth.inputTokens, 2100)
+  assert.equal(anth.cachedTokens, 1500)
+
+  const gem = extractUsage('gemini', {
+    usageMetadata: { promptTokenCount: 4000, candidatesTokenCount: 200, thoughtsTokenCount: 300, cachedContentTokenCount: 2500 },
+  })
+  assert.deepEqual(gem, { inputTokens: 4000, outputTokens: 500, cachedTokens: 2500, reasoningTokens: 300 })
+
+  assert.equal(inferContextWindow({ protocol: 'openai', model: 'group/deepseek-v4-flash' }), 131_072)
+  assert.equal(inferContextWindow({ protocol: 'gemini', model: 'gemini-4-hydrogen' }), 1_000_000)
+  assert.equal(inferContextWindow({ protocol: 'openai', model: 'raccoon/sn-minimax-m4' }), 204_800)
+
+  const compacted = compactTurns([{ id: 't1', prompt: 'hi', answer: 'ok', metrics: { tokPerSec: 52.3, cacheHitPct: 75, contextTokens: 1500, contextWindow: 131072, contextPct: 1.1 } }])
+  assert.equal(compacted[0].metrics.tokPerSec, 52.3)
+  assert.equal(compacted[0].metrics.cacheHitPct, 75)
 })

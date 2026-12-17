@@ -24,7 +24,7 @@ import {
   saveHostMixConfig,
   saveMixConfig,
 } from './mix_settings.mjs'
-import { cleanImages, formatProtocolMessages, loadCatalog, publicCatalog, resolveModelRef, streamCompletion, streamTurnWithTools } from './provider.mjs'
+import { cleanImages, formatProtocolMessages, inferContextWindow, loadCatalog, publicCatalog, resolveModelRef, streamCompletion, streamTurnWithTools } from './provider.mjs'
 import { parseSshRemoteUri, resolveSshRemoteContext, tryValidateSshHost } from './ssh_sync.mjs'
 
 import { createLocale, defaultLocalConfigPath, normalizePreferredLocale, renderSupplierRuntime, runtimeSourceHash } from './i18n.mjs'
@@ -712,6 +712,74 @@ export function createSupplierInjector({
     let flushTimer = null
     let flushChain = Promise.resolve()
     let finished = false
+    let sumInputTokens = 0
+    let sumOutputTokens = 0
+    let sumCachedTokens = 0
+    let sumReasoningTokens = 0
+    let lastInputTokens = 0
+    let lastOutputTokens = 0
+    let totalGenMs = 0
+    let hasUsage = false
+    let turnCallStartAt = 0
+    let turnFirstTokenAt = 0
+    let resolvedProviderForMetrics = null
+
+    const beginModelCall = () => {
+      turnCallStartAt = Date.now()
+      turnFirstTokenAt = 0
+    }
+    const markFirstToken = () => {
+      if (turnCallStartAt && !turnFirstTokenAt) turnFirstTokenAt = Date.now()
+    }
+    const endModelCall = () => {
+      if (turnCallStartAt) {
+        const base = turnFirstTokenAt || turnCallStartAt
+        totalGenMs += Math.max(1, Date.now() - base)
+        turnCallStartAt = 0
+        turnFirstTokenAt = 0
+      }
+    }
+    const recordUsage = u => {
+      if (!u || typeof u !== 'object') return
+      hasUsage = true
+      const inp = Number(u.inputTokens) || 0
+      const out = Number(u.outputTokens) || 0
+      const cached = Number(u.cachedTokens) || 0
+      const reas = Number(u.reasoningTokens) || 0
+      sumInputTokens += inp
+      sumOutputTokens += out
+      sumCachedTokens += cached
+      sumReasoningTokens += reas
+      if (inp > 0) lastInputTokens = inp
+      if (out > 0) lastOutputTokens = out
+    }
+    const buildMetrics = () => {
+      if (!hasUsage) return null
+      const contextWindow = inferContextWindow(resolvedProviderForMetrics, resolvedProviderForMetrics?.model || ref.split('::').slice(1).join('::'))
+      const contextTokens = lastInputTokens + lastOutputTokens
+      const contextPct = contextWindow > 0 && contextTokens > 0
+        ? Math.round((contextTokens / contextWindow) * 1000) / 10
+        : 0
+      const cacheHitPct = sumInputTokens > 0
+        ? Math.min(100, Math.round((sumCachedTokens / sumInputTokens) * 1000) / 10)
+        : null
+      const elapsedSec = Math.max(0.05, (totalGenMs || Math.max(1, Date.now() - reqState.startedAt)) / 1000)
+      const tokPerSec = sumOutputTokens > 0
+        ? Math.round((sumOutputTokens / elapsedSec) * 10) / 10
+        : 0
+      return {
+        inputTokens: sumInputTokens,
+        outputTokens: sumOutputTokens,
+        cachedTokens: sumCachedTokens,
+        reasoningTokens: sumReasoningTokens,
+        contextTokens,
+        contextWindow,
+        contextPct,
+        cacheHitPct,
+        tokPerSec,
+        genMs: totalGenMs || Math.max(1, Date.now() - reqState.startedAt),
+      }
+    }
 
     const flushChunks = () => {
       flushTimer = null
@@ -738,12 +806,14 @@ export function createSupplierInjector({
 
     const pushDelta = delta => {
       if (!delta) return
+      markFirstToken()
       answer += delta
       pendingDelta += delta
       scheduleFlush()
     }
     const pushReasoning = delta => {
       if (!delta) return
+      markFirstToken()
       reasoningFull += delta
       reqState.reasoningChars = reasoningFull.length
       pendingReasoning += delta
@@ -764,6 +834,10 @@ export function createSupplierInjector({
 
       if (toolsMode === 'off') {
         try {
+          resolvedProviderForMetrics = resolveModelRef(ref, providers)
+        } catch {}
+        try {
+          beginModelCall()
           await streamCompletion({
             ref,
             messages,
@@ -773,12 +847,16 @@ export function createSupplierInjector({
             providers,
             onDelta: pushDelta,
             onReasoning: pushReasoning,
+            onUsage: recordUsage,
             onConnected,
             onKeepalive,
           })
+          endModelCall()
         } catch (err) {
+          endModelCall()
           if (hasImages && !answer && isImagesUnsupportedError(err?.message || err)) {
             pushDelta(`> ${noticeText('当前模型不支持图片输入，已自动回退为纯文本回答。')}\n\n`)
+            beginModelCall()
             await streamCompletion({
               ref,
               messages: textOnlyMessages(),
@@ -788,9 +866,11 @@ export function createSupplierInjector({
               providers,
               onDelta: pushDelta,
               onReasoning: pushReasoning,
+              onUsage: recordUsage,
               onConnected,
               onKeepalive,
             })
+            endModelCall()
           } else {
             throw err
           }
@@ -841,6 +921,7 @@ export function createSupplierInjector({
         }
 
         const provider = resolveModelRef(ref, providers)
+        resolvedProviderForMetrics = provider
         let protocolMessages = formatProtocolMessages(messages, provider.protocol)
         let imagesStripped = false
         const systemPrompt = buildChatSystem(baseSystem, executor)
@@ -882,6 +963,7 @@ export function createSupplierInjector({
 
           let res
           try {
+            beginModelCall()
             res = await streamTurnWithTools({
               ref: provider,
               messages: protocolMessages,
@@ -894,11 +976,14 @@ export function createSupplierInjector({
               providers,
               onDelta: onTurnDelta,
               onReasoning: pushReasoning,
+              onUsage: recordUsage,
               onToolDelta,
               onConnected,
               onKeepalive,
             })
+            endModelCall()
           } catch (err) {
+            endModelCall()
             if (turn === 1 && !answer && hasImages && !imagesStripped && isImagesUnsupportedError(err?.message || err)) {
               imagesStripped = true
               protocolMessages = formatProtocolMessages(textOnlyMessages(), provider.protocol)
@@ -908,6 +993,7 @@ export function createSupplierInjector({
             }
             if (turn === 1 && !answer && isToolsUnsupportedError(err?.message || err)) {
               const fallbackMsgs = imagesStripped ? textOnlyMessages() : messages
+              beginModelCall()
               await streamCompletion({
                 ref,
                 messages: fallbackMsgs,
@@ -917,7 +1003,9 @@ export function createSupplierInjector({
                 providers,
                 onDelta: pushDelta,
                 onReasoning: pushReasoning,
+                onUsage: recordUsage,
               })
+              endModelCall()
               break
             }
             throw err
@@ -990,6 +1078,7 @@ export function createSupplierInjector({
           let wrapSepAdded = false
           const needWrapSep = answer.length > 0
           try {
+            beginModelCall()
             await streamTurnWithTools({
               ref: provider,
               messages: protocolMessages,
@@ -1006,10 +1095,13 @@ export function createSupplierInjector({
                 pushDelta(d)
               },
               onReasoning: pushReasoning,
+              onUsage: recordUsage,
               onConnected,
               onKeepalive,
             })
+            endModelCall()
           } catch (wrapErr) {
+            endModelCall()
             if (controller.signal.aborted) throw wrapErr
           }
           const notice = loopStoppedNotice || `已达到本轮工具调用上限（${maxChatToolTurns} 轮），可回复「继续」接着执行。`
@@ -1026,8 +1118,9 @@ export function createSupplierInjector({
       pendingReasoning = ''
       await flushChain.catch(() => {})
       recordSuccess(ref, Date.now() - reqState.startedAt, healthStore)
-      await evaluate(entry, `globalThis.__agySupplierHost?.complete(${JSON.stringify(id)}, ${JSON.stringify(answer)}, ${JSON.stringify(convId)}, ${JSON.stringify(reasoningFull)}) ? 1 : 0`).catch(() => {})
-      lastRequest = { ...reqState, ms: Date.now() - reqState.startedAt, status: 'ok', chars: answer.length }
+      const metrics = buildMetrics()
+      await evaluate(entry, `globalThis.__agySupplierHost?.complete(${JSON.stringify(id)}, ${JSON.stringify(answer)}, ${JSON.stringify(convId)}, ${JSON.stringify(reasoningFull)}, ${JSON.stringify(metrics)}) ? 1 : 0`).catch(() => {})
+      lastRequest = { ...reqState, ms: Date.now() - reqState.startedAt, status: 'ok', chars: answer.length, ...(metrics ? { metrics } : {}) }
     } catch (error) {
       finished = true
       if (flushTimer) { clearTimeout(flushTimer); flushTimer = null }
@@ -1037,7 +1130,8 @@ export function createSupplierInjector({
       const reasonMsg = controller.signal.reason?.message || ''
       const userStopped = controller.signal.aborted && reasonMsg === '用户停止生成'
       if (userStopped) {
-        await evaluate(entry, `globalThis.__agySupplierHost?.stopped(${JSON.stringify(id)}, ${JSON.stringify(convId)}) ? 1 : 0`).catch(() => {})
+        const metrics = buildMetrics()
+        await evaluate(entry, `globalThis.__agySupplierHost?.stopped(${JSON.stringify(id)}, ${JSON.stringify(convId)}, ${JSON.stringify(metrics)}) ? 1 : 0`).catch(() => {})
         lastRequest = { ...reqState, ms: Date.now() - reqState.startedAt, status: 'stopped', chars: answer.length }
       } else {
         const rawErr = error?.name === 'AbortError' ? (reasonMsg || error.message || '请求已取消或超时') : (error?.message || error)
