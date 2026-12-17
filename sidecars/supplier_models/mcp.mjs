@@ -9,14 +9,36 @@ import {
   startSupplierAgent,
   waitSupplierAgents,
 } from './agent.mjs'
-import { defaultHealthStore, isCoolingDown, loadHealthStore, pickFallbackModel, recordFailure, recordSuccess } from './health.mjs'
-import { loadActiveWorkspace, loadMixConfig, resolveEffectivePermissions } from './mix_settings.mjs'
-import { loadCatalog, publicCatalog, redactText, resolveModelRef, streamCompletion } from './provider.mjs'
+import { CONSOLE_APP_URI, renderConsoleAppHtml } from './console_app.mjs'
+import { defaultHealthStore, isCoolingDown, loadHealthStore, pickFallbackModel, recordFailure, recordSuccess, resetHealth } from './health.mjs'
+import { defaultMcpBridge, discoverMcpServers, publicMcpCatalog } from './mcp_bridge.mjs'
+import { loadActiveWorkspace, loadMixConfig, pickMixConfigPatch, resolveEffectivePermissions, saveMixConfig } from './mix_settings.mjs'
+import { loadCatalog, probeModel, publicCatalog, redactText, resolveModelRef, streamCompletion } from './provider.mjs'
 
 const VERSION = JSON.parse(readFileSync(new URL('./package.json', import.meta.url), 'utf8')).version
 const DEFAULT_CALL_TIMEOUT_MS = 60_000
+const APP_ONLY_META = { ui: { visibility: ['app'] } }
+const CONSOLE_PANEL_META = {
+  ui: { resourceUri: CONSOLE_APP_URI },
+  'com.google.antigravity/ui': {
+    entrypoints: [
+      { type: 'global', title: '供应商模型' },
+      { type: 'aux_pane', title: '供应商模型控制台' },
+    ],
+  },
+}
 
 const TOOLS = [
+  {
+    name: 'supplier_open_console',
+    title: '供应商模型控制台',
+    description: '打开供应商模型控制台面板（管理外接模型测速、MCP 工具桥接开关、混合协作开关、工作区与子 Agent 记录）。',
+    inputSchema: {
+      type: 'object',
+      properties: {},
+    },
+    _meta: CONSOLE_PANEL_META,
+  },
   {
     name: 'supplier_list_models',
     description: '列出当前已配置的第三方供应商与模型列表（含健康度/延迟/冷却状态与混合开关状态，不含密钥）。',
@@ -62,7 +84,7 @@ const TOOLS = [
   },
   {
     name: 'supplier_agent_run',
-    description: '启动带工具循环的第三方子 Agent（支持联网搜索 web_search/web_fetch，及工作区 list_dir/find_files/search_files/read_file/write_file/edit_file/delete_file/run_command）。',
+    description: '启动带工具循环的第三方子 Agent（支持联网搜索 web_search/web_fetch、工作区文件/命令工具，以及通过 mcpServers 桥接调用 Antigravity 已安装的外部 MCP 服务如 labview/mnemon）。',
     inputSchema: {
       type: 'object',
       properties: {
@@ -73,10 +95,11 @@ const TOOLS = [
         allowCommands: { type: 'boolean', description: '是否在 workspace_write 模式下允许执行 run_command（默认 false）。' },
         allowWeb: { type: 'boolean', description: '是否启用联网工具 web_search 与 web_fetch（默认 true）。' },
         allowExternalPaths: { type: 'boolean', description: '是否允许跨工作区读写全盘文件（省略时自动跟随主会话 Turbo/跨目录权限）。' },
+        mcpServers: { type: 'array', items: { type: 'string' }, description: '可选：挂载给该子 Agent 的外部 MCP 服务名或别名列表（如 ["labview"]、["labview","mnemon"] 或 ["*"]；传 [] 禁用；省略时继承控制台默认配置）。' },
         reasoning: { type: 'string', enum: ['', 'off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'], description: '可选推理强度。' },
         system: { type: 'string', description: '可选覆盖默认系统提示词。' },
         maxTurns: { type: 'integer', description: '最大工具调用轮次（1-100，默认 30）。' },
-        timeoutMs: { type: 'integer', description: '总超时毫秒数（5000-1200000，默认 300000）。' },
+        timeoutMs: { type: 'integer', description: '总超时毫秒数（5000-3600000，默认 300000）。' },
         includeReasoning: { type: 'boolean', description: '是否返回完整思考流（默认 false）。' },
       },
       required: ['ref', 'task'],
@@ -84,14 +107,14 @@ const TOOLS = [
   },
   {
     name: 'supplier_agent_continue',
-    description: '基于已有 sessionId 续接第三方子 Agent 会话（支持跨进程恢复持久化的历史会话）。',
+    description: '基于已有 sessionId 续接第三方子 Agent 会话（支持跨进程恢复持久化的历史会话与已挂载 MCP）。',
     inputSchema: {
       type: 'object',
       properties: {
         sessionId: { type: 'string', description: 'supplier_agent_run 返回的 sessionId。' },
         prompt: { type: 'string', description: '追加指令或返工要求。' },
         maxTurns: { type: 'integer', description: '本轮最大工具轮次（1-100，默认 30）。' },
-        timeoutMs: { type: 'integer', description: '本轮超时毫秒数（5000-1200000，默认 300000）。' },
+        timeoutMs: { type: 'integer', description: '本轮超时毫秒数（5000-3600000，默认 300000）。' },
         includeReasoning: { type: 'boolean', description: '是否返回完整思考流（默认 false）。' },
       },
       required: ['sessionId', 'prompt'],
@@ -121,12 +144,13 @@ const TOOLS = [
         allowCommands: { type: 'boolean', description: '是否在 workspace_write 模式下允许执行 run_command（默认 false）。' },
         allowWeb: { type: 'boolean', description: '是否启用联网工具 web_search 与 web_fetch（默认 true）。' },
         allowExternalPaths: { type: 'boolean', description: '是否允许跨工作区读写全盘文件（省略时自动跟随主会话 Turbo/跨目录权限；开启 isolateWorktree 时自动关闭以保证隔离）。' },
+        mcpServers: { type: 'array', items: { type: 'string' }, description: '可选：挂载给该子 Agent 的外部 MCP 服务名或别名列表（如 ["labview"]、["*"]；传 [] 禁用；省略时继承控制台默认配置）。' },
         isolateWorktree: { type: 'boolean', description: '是否为该工人创建独立 git worktree 隔离写操作（多工人并发改代码时建议开启，默认 false）。' },
         autoFallback: { type: 'boolean', description: '所选模型处于冷却期时是否自动降级到健康备选模型（默认 true）。' },
         reasoning: { type: 'string', enum: ['', 'off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'], description: '可选推理强度。' },
         system: { type: 'string', description: '可选覆盖默认系统提示词。' },
         maxTurns: { type: 'integer', description: '最大工具调用轮次（1-100，默认 30）。' },
-        timeoutMs: { type: 'integer', description: '总超时毫秒数（5000-1200000，默认 300000）。' },
+        timeoutMs: { type: 'integer', description: '总超时毫秒数（5000-3600000，默认 300000）。' },
         includeReasoning: { type: 'boolean', description: '是否返回完整思考流（默认 false）。' },
       },
       required: ['ref', 'task'],
@@ -140,7 +164,7 @@ const TOOLS = [
       properties: {
         sessionIds: { type: 'array', items: { type: 'string' }, description: '要等待的 sessionId 列表（1-12 个）。' },
         waitAll: { type: 'boolean', description: 'true 等待全部完成（默认），false 任一完成即返回。' },
-        timeoutMs: { type: 'integer', description: '最长等待毫秒数（1000-1200000，默认 300000）。' },
+        timeoutMs: { type: 'integer', description: '最长等待毫秒数（1000-3600000，默认 300000）。' },
       },
       required: ['sessionIds'],
     },
@@ -170,6 +194,49 @@ const TOOLS = [
       },
       required: ['sessionId'],
     },
+  },
+  // App-only tools for the MCP App Console UI (hidden from models)
+  {
+    name: 'supplier_app_status',
+    description: 'Internal console status snapshot.',
+    inputSchema: { type: 'object', properties: {} },
+    _meta: APP_ONLY_META,
+  },
+  {
+    name: 'supplier_app_mix',
+    description: 'Internal console mix-settings update.',
+    inputSchema: { type: 'object', properties: {} },
+    _meta: APP_ONLY_META,
+  },
+  {
+    name: 'supplier_app_probe',
+    description: 'Internal console model probe.',
+    inputSchema: { type: 'object', properties: { ref: { type: 'string' } } },
+    _meta: APP_ONLY_META,
+  },
+  {
+    name: 'supplier_app_health_reset',
+    description: 'Internal console health reset.',
+    inputSchema: { type: 'object', properties: { ref: { type: 'string' } } },
+    _meta: APP_ONLY_META,
+  },
+  {
+    name: 'supplier_app_session_detail',
+    description: 'Internal console session detail.',
+    inputSchema: { type: 'object', properties: { sessionId: { type: 'string' } }, required: ['sessionId'] },
+    _meta: APP_ONLY_META,
+  },
+  {
+    name: 'supplier_app_session_merge',
+    description: 'Internal console worktree merge.',
+    inputSchema: { type: 'object', properties: { sessionId: { type: 'string' }, dryRun: { type: 'boolean' }, cleanup: { type: 'boolean' } }, required: ['sessionId'] },
+    _meta: APP_ONLY_META,
+  },
+  {
+    name: 'supplier_app_session_discard',
+    description: 'Internal console worktree discard.',
+    inputSchema: { type: 'object', properties: { sessionId: { type: 'string' } }, required: ['sessionId'] },
+    _meta: APP_ONLY_META,
   },
 ]
 
@@ -261,9 +328,73 @@ async function askSingleWithFallback({
   }
 }
 
+async function probeAllCatalog(providers) {
+  const targets = publicCatalog(providers).flatMap(p => p.models.map(m => m.ref))
+  const results = new Array(targets.length)
+  let cursor = 0
+  const workers = Array.from({ length: Math.min(4, Math.max(1, targets.length)) }, async () => {
+    while (cursor < targets.length) {
+      const idx = cursor++
+      results[idx] = await probeModel(targets[idx], { providers })
+    }
+  })
+  await Promise.all(workers)
+  return results
+}
+
+function buildConsoleSnapshot(providers, healthStore) {
+  const health = loadHealthStore(healthStore)
+  const pub = publicCatalog(providers)
+  const mixConfig = loadMixConfig()
+  const effectivePermissions = resolveEffectivePermissions(mixConfig)
+  return {
+    version: VERSION,
+    providers: pub.length,
+    models: pub.reduce((sum, p) => sum + p.models.length, 0),
+    activeWorkspace: loadActiveWorkspace() || mixConfig.defaultWorkspace || '',
+    mixConfig,
+    effectivePermissions,
+    availableMcpServers: publicMcpCatalog(discoverMcpServers()),
+    catalog: pub,
+    health,
+    sessions: listAgentSessions({ limit: 10 }),
+  }
+}
+
 async function callTool(name, args = {}, { onProgress } = {}) {
   const providers = loadCatalog()
   const healthStore = defaultHealthStore()
+  if (name === 'supplier_open_console' || name === 'supplier_app_status') {
+    return buildConsoleSnapshot(providers, healthStore)
+  }
+  if (name === 'supplier_app_mix') {
+    const mixConfig = saveMixConfig(pickMixConfigPatch(args))
+    return { ok: true, mixConfig }
+  }
+  if (name === 'supplier_app_probe') {
+    if (args.ref) {
+      const single = await probeModel(String(args.ref), { providers })
+      return { ok: true, results: [single], health: loadHealthStore(healthStore) }
+    }
+    const results = await probeAllCatalog(providers)
+    return { ok: true, results, health: loadHealthStore(healthStore) }
+  }
+  if (name === 'supplier_app_health_reset') {
+    return { ok: true, health: resetHealth(String(args.ref || ''), healthStore) }
+  }
+  if (name === 'supplier_app_session_detail') {
+    const session = getAgentSession(String(args.sessionId || ''))
+    return { ok: Boolean(session), session }
+  }
+  if (name === 'supplier_app_session_merge') {
+    return mergeSupplierAgentWorktree(String(args.sessionId || ''), {
+      dryRun: Boolean(args.dryRun),
+      cleanup: args.cleanup !== false,
+    })
+  }
+  if (name === 'supplier_app_session_discard') {
+    return mergeSupplierAgentWorktree(String(args.sessionId || ''), { discard: true })
+  }
   if (name === 'supplier_list_models') {
     const healthMap = loadHealthStore(healthStore)
     const now = Date.now()
@@ -283,12 +414,14 @@ async function callTool(name, args = {}, { onProgress } = {}) {
       }),
     }))
     const mixConfig = loadMixConfig()
+    const effectivePermissions = resolveEffectivePermissions(mixConfig)
     return {
       providers: catalog.length,
       models: catalog.reduce((sum, p) => sum + p.models.length, 0),
       activeWorkspace: loadActiveWorkspace() || mixConfig.defaultWorkspace || '',
       mixConfig,
-      effectivePermissions: resolveEffectivePermissions(mixConfig),
+      effectivePermissions,
+      availableMcpServers: publicMcpCatalog(discoverMcpServers()),
       catalog,
     }
   }
@@ -443,8 +576,52 @@ async function handleRequest(msg, framing) {
         id: msg.id,
         result: {
           protocolVersion: msg.params?.protocolVersion || '2024-11-05',
-          capabilities: { tools: {} },
+          capabilities: { tools: {}, resources: {} },
           serverInfo: { name: 'agy-supplier-models', version: VERSION },
+        },
+      }, framing)
+      return
+    }
+    if (method === 'resources/list') {
+      sendMessage({
+        jsonrpc: '2.0',
+        id: msg.id,
+        result: {
+          resources: [
+            {
+              uri: CONSOLE_APP_URI,
+              name: 'supplier-models-console',
+              title: '供应商模型控制台',
+              description: '供应商模型与外部 MCP 工具桥接交互式控制台',
+              mimeType: 'text/html;profile=mcp-app',
+              _meta: { ui: { prefersBorder: false } },
+            },
+          ],
+        },
+      }, framing)
+      return
+    }
+    if (method === 'resources/read') {
+      const uri = String(msg.params?.uri || '')
+      if (uri !== CONSOLE_APP_URI) {
+        sendMessage({
+          jsonrpc: '2.0',
+          id: msg.id,
+          error: { code: -32602, message: `Resource not found: ${uri}` },
+        }, framing)
+        return
+      }
+      sendMessage({
+        jsonrpc: '2.0',
+        id: msg.id,
+        result: {
+          contents: [
+            {
+              uri: CONSOLE_APP_URI,
+              mimeType: 'text/html;profile=mcp-app',
+              text: renderConsoleAppHtml(VERSION),
+            },
+          ],
         },
       }, framing)
       return
@@ -481,6 +658,7 @@ async function handleRequest(msg, framing) {
           id: msg.id,
           result: {
             content: [{ type: 'text', text: JSON.stringify(result, null, 2) }],
+            ...(result && typeof result === 'object' ? { structuredContent: result } : {}),
             isError: false,
           },
         }, framing)
@@ -563,6 +741,7 @@ export function startMcpServer() {
     drain()
   })
   process.stdin.on('end', () => {
+    defaultMcpBridge.closeAll()
     process.exit(0)
   })
 }

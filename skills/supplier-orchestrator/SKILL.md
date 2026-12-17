@@ -16,7 +16,8 @@ description: 混合 Orchestrator 编排工作流：由 Antigravity 原生主力�
   - 省略 `cwd`（或传 `activeWorkspace`）时自动跟随主会话当前工作区；主会话开启 Turbo（`allowExternalPaths: true`）时，非 worktree 工人默认继承全盘读写（敏感凭据路径仍受保护）。
 - 将需求拆分为互不重叠的子任务：
   - **只读调研/审计**：`mode: "read_only"`（无需 `isolateWorktree`）；
-  - **并行代码改动/单测**：`mode: "workspace_write"` + **`isolateWorktree: true`**（按需 `allowCommands: true`；开启 `isolateWorktree` 时会自动锁定在工作树内防串写），并给每个工人明确划定只允许修改的文件范围，从根源避免合入冲突。
+  - **并行代码改动/单测**：`mode: "workspace_write"` + **`isolateWorktree: true`**（按需 `allowCommands: true`；开启 `isolateWorktree` 时会自动锁定在工作树内防串写），并给每个工人明确划定只允许修改的文件范围，从根源避免合入冲突；
+  - **LabVIEW / 外部 MCP 子任务**：可通过 `mcpServers: ["labview"]`（或省略以继承控制台默认配置）让子智能体直接调用 `labview-mcp`（内置 `mcp_list_tools` / `mcp_tool_schema` / `mcp_call_tool` 懒加载桥接，单次 MCP 调用最长 15 分钟，任务总超时最高 60 分钟）；涉及同一 LabVIEW IDE 实例的写操作建议串行派发以避免 ActiveX 争抢。
 
 ### 2. 同轮并发派单（`supplier_agent_start`）
 - 在同一轮工具调用中并发发起多个 `supplier_agent_start`，为每个工人指定清晰的 `role`（例如 `"API Worker"`、`"Test Worker"`、`"Security Auditor"`），便于在右侧控制台实时跟踪轮次和状态：

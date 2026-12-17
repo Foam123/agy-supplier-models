@@ -644,6 +644,7 @@
         blindReviewMix: Boolean(parsed?.blindReviewMix),
         swarmMix: Boolean(parsed?.swarmMix),
         chatToolsMode: mode,
+        ...(parsed?.hideMenuControls ? { hideMenuControls: true } : {}),
         ...(exec ? { orchestratorExecutor: exec } : {}),
         ...(execEffort ? { orchestratorExecutorReasoning: execEffort } : {}),
       }
@@ -659,10 +660,14 @@
     const execEffort = typeof cfg?.orchestratorExecutorReasoning === 'string'
       ? cleanExecutorEffort(cfg.orchestratorExecutorReasoning)
       : cleanExecutorEffort(state.mixConfig?.orchestratorExecutorReasoning)
+    const hideMenuControls = typeof cfg?.hideMenuControls === 'boolean'
+      ? cfg.hideMenuControls
+      : Boolean(state.mixConfig?.hideMenuControls)
     const next = {
       blindReviewMix: Boolean(cfg?.blindReviewMix),
       swarmMix: Boolean(cfg?.swarmMix),
       chatToolsMode: mode,
+      ...(hideMenuControls ? { hideMenuControls: true } : {}),
       ...(exec ? { orchestratorExecutor: exec } : {}),
       ...(execEffort ? { orchestratorExecutorReasoning: execEffort } : {}),
     }
@@ -1307,6 +1312,7 @@
       }
     }
 
+    if (!state.mixConfig?.hideMenuControls) {
     const execBtn = document.createElement('button')
     execBtn.type = 'button'
     execBtn.setAttribute('role', 'menuitem')
@@ -1402,6 +1408,7 @@
       mixBox.appendChild(sshNote)
     }
     section.appendChild(mixBox)
+    }
   }
 
   function closeMenu() {
@@ -3357,6 +3364,7 @@
     setMixConfig(cfg) {
       saveMixConfigLocal({
         ...(cfg || {}),
+        hideMenuControls: Boolean(cfg?.hideMenuControls),
         orchestratorExecutor: typeof cfg?.orchestratorExecutor === 'string' ? cfg.orchestratorExecutor : '',
         orchestratorExecutorReasoning: typeof cfg?.orchestratorExecutorReasoning === 'string' ? cfg.orchestratorExecutorReasoning : '',
       })

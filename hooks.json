@@ -1,6 +1,6 @@
 {
   "agy-supplier-mix-policy": {
-    "enabled": false,
+    "enabled": true,
     "PreInvocation": [
       {
         "type": "command",

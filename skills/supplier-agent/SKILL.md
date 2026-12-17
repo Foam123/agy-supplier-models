@@ -28,15 +28,27 @@ description: 通过 supplier_models MCP 工具让 Gemini 原生模型（主代�
 | `supplier_list_models` | 列出可用供应商、`ref`、健康状态与混合开关 | 查看当前模型目录、冷却与开关 |
 | `supplier_ask` | 单轮直答（无工具） | 让第三方模型给建议、翻译、总结或审查片段 |
 | `supplier_parallel` | 多模型并发同题作答 | 方案对比、多模型交叉 Code Review、盲评表决（支持 `quorum` 早停） |
-| `supplier_agent_run` | **带联网+文件/命令工具循环的子 Agent** | 联网检索/抓网页 + 读写工作区代码/跑命令验证（默认 30 轮 / 300 秒） |
-| `supplier_agent_start` | **异步并发启动**第三方子 Agent 工人 | 立即返回 `sessionId`，支持 `role` 与 `isolateWorktree: true` 隔离工作树 |
+| `supplier_agent_run` | **带联网+文件/命令+外部 MCP 桥接工具循环的子 Agent** | 联网检索/抓网页 + 读写工作区代码/跑命令 + 调用 `labview` 等外部 MCP（默认 30 轮 / 300 秒，最长 60 分钟） |
+| `supplier_agent_start` | **异步并发启动**第三方子 Agent 工人 | 立即返回 `sessionId`，支持 `role`、`mcpServers` 与 `isolateWorktree: true` 隔离工作树 |
 | `supplier_agent_wait` | 批量等待多个异步子 Agent 完成 | 配合 `supplier_agent_start` 并行编排（支持 `waitAll` 全部/任一返回） |
 | `supplier_agent_merge` | 预检/合入/丢弃隔离 worktree 改动 | 支持 `dryRun: true` 冲突预检、`cleanup: true` 合入清理与 `discard: true` 丢弃 |
 | `supplier_agent_cancel` | 中止正在运行的异步子 Agent | 及时止损跑偏或超时工人，可选清理其隔离 worktree |
-| `supplier_agent_continue` | 续接已有子 Agent 会话 | 基于 `sessionId` 追问或要求子 Agent 修复问题 |
+| `supplier_agent_continue` | 续接已有子 Agent 会话 | 基于 `sessionId` 追问或要求子 Agent 修复问题（自动保留已挂载的 `mcpServers`） |
 | `supplier_agent_status` | 查询会话轨迹、Diff 或列出会话 | 查看工具调用记录、`fileDiffs` 与状态 |
 
+## 外部 MCP 工具桥接（如 LabVIEW MCP）
+
+- 子 Agent（`supplier_agent_run` / `supplier_agent_start`）和聊天框直连支持通过内置懒加载 MCP 桥接（`mcp_list_servers` / `mcp_list_tools` / `mcp_tool_schema` / `mcp_call_tool`）调用 Antigravity 已安装的外部 MCP 服务（例如 `labview` / `labview-mcp_labview`、`mnemon` 等），按需拉取工具 Schema、不膨胀上下文，并自动屏蔽自身与外部 Agent 递归调用。
+- 省略 `mcpServers` 参数时，自动继承右侧/左侧控制台「MCP 工具桥接」的默认勾选项（例如 `labview-mcp_labview`）；也可按次显式传 `mcpServers: ["labview"]`、`["labview", "mnemon"]`、`["*"]` 或 `[]`（禁用）。
+- 派发 LabVIEW 生成/测试等长任务时，可按需提高 `timeoutMs`（最高支持 3600000 ms = 60 分钟；单次 `mcp_call_tool` 最高支持 900000 ms = 15 分钟）。
+
 > 若需采用「原生主力总指挥 + 第三方并发工人池 + git worktree 隔离」的混合 Orchestrator 编排工作流，可一并参阅 `supplier-orchestrator` 技能。
+
+## Jev 思考强度定档（与 `jev-model-router` 联动）
+
+- 派发非平凡任务给 `supplier_ask` / `supplier_parallel` / `supplier_agent_run` / `supplier_agent_start` 前，先调用 `jev` 的 `jev_decide` 评估所需思考强度（简单 ping 或单句问答可直接 `reasoning: "low"`，跳过 Jev）。
+- 候选档位必须严格取自 `supplier_list_models` 返回的 `reasoningEfforts`（如 DeepSeek / GLM：`minimal/low/medium/high/max`；MiniMax / SenseNova：`low/medium/high/xhigh`；Gemini：`minimal/low/medium/high`；`supplier_parallel` 混用多家族模型时取交集或拆开调用）。
+- 按 Jev 推荐档位传入 `reasoning`，并在最终回复中附带「Jev 推荐 vs 实际执行」对照表；无需将 `jev` 桥接进子 Agent 内部。
 
 ## 写边界与安全规范
 

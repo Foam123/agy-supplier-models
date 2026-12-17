@@ -1,0 +1,589 @@
+export const CONSOLE_APP_URI = 'ui://agy-supplier-models/console.html'
+
+export function renderConsoleAppHtml(version = '1.7.6') {
+  return `<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>供应商模型控制台</title>
+<style>
+:root{
+  color-scheme:light dark;
+  --bg:var(--color-background-primary,var(--background,#f8fafc));
+  --card:var(--color-background-secondary,var(--card,#ffffff));
+  --fg:var(--color-text-primary,var(--foreground,#0f172a));
+  --muted:var(--color-text-secondary,var(--muted-foreground,#64748b));
+  --border:var(--color-border-primary,var(--border,color-mix(in srgb,var(--fg) 12%,transparent)));
+  --surface:color-mix(in srgb,var(--fg) 4%,transparent);
+  --surface-hover:color-mix(in srgb,var(--fg) 8%,transparent);
+  --ok:#16a34a;--ok-fg:#15803d;
+  --warn:#d97706;--warn-fg:#b45309;
+  --bad:#dc2626;--bad-fg:#dc2626;
+}
+@media (prefers-color-scheme: dark){
+  :root{
+    --bg:var(--color-background-primary,var(--background,#111318));
+    --card:var(--color-background-secondary,var(--card,#181b22));
+    --fg:var(--color-text-primary,var(--foreground,#f1f5f9));
+    --muted:var(--color-text-secondary,var(--muted-foreground,#94a3b8));
+    --ok-fg:#4ade80;--warn-fg:#fbbf24;--bad-fg:#f87171;
+  }
+}
+:root[data-theme="light"]{
+  --bg:var(--color-background-primary,#f8fafc);
+  --card:var(--color-background-secondary,#ffffff);
+  --fg:var(--color-text-primary,#0f172a);
+  --muted:var(--color-text-secondary,#64748b);
+  --ok-fg:#15803d;--warn-fg:#b45309;--bad-fg:#dc2626;
+}
+:root[data-theme="dark"]{
+  --bg:var(--color-background-primary,#111318);
+  --card:var(--color-background-secondary,#181b22);
+  --fg:var(--color-text-primary,#f1f5f9);
+  --muted:var(--color-text-secondary,#94a3b8);
+  --ok-fg:#4ade80;--warn-fg:#fbbf24;--bad-fg:#f87171;
+}
+*{box-sizing:border-box;margin:0;padding:0}
+body{
+  padding:16px 20px 28px;
+  background:var(--bg);
+  color:var(--fg);
+  font:400 13px/1.55 "Segoe UI","Microsoft YaHei UI",-apple-system,BlinkMacSystemFont,sans-serif;
+}
+.app{max-width:960px;margin:0 auto;display:flex;flex-direction:column;gap:14px}
+.topbar{display:flex;align-items:center;justify-content:space-between;gap:12px;padding-bottom:10px;border-bottom:1px solid var(--border)}
+.brand{display:flex;align-items:center;gap:8px;min-width:0}
+h1{font-size:15px;line-height:22px;font-weight:600}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(360px,1fr));gap:14px}
+.card{background:var(--card);border:1px solid var(--border);border-radius:10px;padding:12px 14px;display:flex;flex-direction:column;gap:8px}
+.card-wide{grid-column:1 / -1}
+.head{display:flex;align-items:center;justify-content:space-between;gap:8px;min-height:24px}
+h2{font-size:12.5px;line-height:18px;font-weight:600;color:var(--fg)}
+.muted{color:var(--muted);font-size:11.5px;line-height:16px}
+.conn{font-size:11px;line-height:18px;padding:0 8px;border-radius:999px;background:var(--surface);color:var(--muted);font-weight:500}
+.conn.ok{color:var(--ok-fg);background:color-mix(in srgb,var(--ok) 14%,transparent)}
+.conn.bad{color:var(--bad-fg);background:color-mix(in srgb,var(--bad) 14%,transparent)}
+.row{display:flex;justify-content:space-between;align-items:center;gap:12px;min-height:28px;padding:3px 0}
+.row-label{display:flex;align-items:center;gap:7px;color:var(--muted);font-size:12px;flex:none}
+.row-val{font-size:12px;color:var(--fg);text-align:right;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0;font-variant-numeric:tabular-nums}
+code.row-val{font-family:ui-monospace,Consolas,monospace;font-size:11.5px}
+.dot{width:7px;height:7px;border-radius:50%;display:inline-block;background:color-mix(in srgb,var(--muted) 60%,transparent);flex:none}
+.dot.ok{background:var(--ok)}.dot.bad{background:var(--bad)}.dot.warn{background:var(--warn)}
+.btns{display:flex;gap:6px;align-items:center;flex-wrap:wrap}
+.btn{appearance:none;border:1px solid var(--border);background:var(--surface);color:var(--fg);border-radius:6px;padding:4px 10px;font-size:11.5px;line-height:16px;cursor:pointer}
+.btn:hover{background:var(--surface-hover)}.btn[disabled]{opacity:.55;cursor:default}
+.seg{display:flex;gap:2px;padding:2px;border-radius:7px;background:var(--surface);flex:none}
+.seg-btn{appearance:none;border:0;background:transparent;color:var(--muted);border-radius:5px;padding:3px 9px;font-size:11.5px;line-height:16px;cursor:pointer;white-space:nowrap}
+.seg-btn:hover{color:var(--fg)}.seg-btn[disabled]{opacity:.55;cursor:default}
+.seg-btn.active{background:var(--card);color:var(--fg);font-weight:600;box-shadow:0 1px 2px rgba(0,0,0,.12)}
+.switch{appearance:none;border:0;background:transparent;color:inherit;width:100%;display:flex;align-items:center;justify-content:space-between;gap:12px;padding:6px;margin:0 -6px;border-radius:8px;cursor:pointer;text-align:left}
+.switch:hover{background:var(--surface)}.switch[disabled]{opacity:.55;cursor:default}
+.sw-title{font-size:12.5px;line-height:17px;font-weight:500;color:var(--fg)}
+.pill{position:relative;width:30px;height:17px;border-radius:999px;background:color-mix(in srgb,var(--fg) 22%,transparent);flex:none;transition:background-color .16s ease}
+.pill::after{content:'';position:absolute;top:2px;left:2px;width:13px;height:13px;border-radius:50%;background:#fff;box-shadow:0 1px 2px rgba(0,0,0,.22);transition:transform .16s ease}
+.switch[aria-checked="true"] .pill{background:var(--ok)}.switch[aria-checked="true"] .pill::after{transform:translateX(13px)}
+.tools-seg{display:flex;justify-content:space-between;align-items:center;gap:10px;padding:4px 0;flex-wrap:wrap}
+.ws-wrap{display:flex;flex-direction:column;gap:4px;padding:4px 0}
+.ws-row{display:flex;gap:6px;align-items:center}
+.ws-input,.sel{flex:1;min-width:0;appearance:none;background:var(--surface);border:1px solid var(--border);color:var(--fg);border-radius:6px;padding:5px 8px;font:12px/16px ui-monospace,Consolas,monospace;outline:none}
+.sel{font-family:inherit;max-width:280px}
+.prov-title{font-size:11.5px;font-weight:600;color:var(--muted);margin:6px 0 2px}
+.model-row{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:4px 0;border-bottom:1px solid color-mix(in srgb,var(--border) 60%,transparent)}
+.model-row:last-child{border-bottom:0}
+.model-name{display:flex;align-items:center;gap:8px;min-width:0;flex:1;font-size:12.5px}
+.model-name span:last-child{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.badge{font-size:11.5px;color:var(--muted);white-space:nowrap;font-variant-numeric:tabular-nums}
+.badge.ok{color:var(--ok-fg)}.badge.warn{color:var(--warn-fg)}.badge.bad{color:var(--bad-fg)}
+.err{padding:7px 10px;border-radius:8px;background:color-mix(in srgb,var(--bad) 10%,transparent);color:var(--bad-fg);white-space:pre-wrap;word-break:break-word;font-size:12px}
+.note{min-height:16px}.note:empty{display:none}
+.session-card{display:flex;flex-direction:column;gap:4px;padding:5px 0;border-bottom:1px solid color-mix(in srgb,var(--border) 60%,transparent)}
+.session-card:last-child{border-bottom:0}
+.session-detail{margin:2px 0 4px;padding:7px 9px;border-radius:6px;background:var(--surface);border:1px solid var(--border);font:11.5px/16px ui-monospace,Consolas,monospace;white-space:pre-wrap;word-break:break-word;max-height:220px;overflow:auto}
+</style>
+</head>
+<body>
+<main class="app">
+  <header class="topbar">
+    <div class="brand">
+      <span id="connDot" class="dot ok"></span>
+      <h1>供应商模型控制台</h1>
+      <span id="permBadge" class="conn">连接中…</span>
+    </div>
+    <div class="btns">
+      <span id="ver" class="muted">v${version}</span>
+      <button id="refreshBtn" type="button" class="btn">刷新</button>
+    </div>
+  </header>
+  <div id="globalNote" class="muted note"></div>
+  <div class="grid">
+    <section class="card">
+      <div class="head"><h2>运行概览</h2><span id="modelCountBadge" class="conn">…</span></div>
+      <div id="overviewBox" class="muted">读取中…</div>
+      <div id="wsBox"></div>
+    </section>
+    <section class="card">
+      <div class="head"><h2>MCP 工具桥接（子智能体与直连可用）</h2></div>
+      <div class="muted">勾选后，第三方子智能体和直连模型可直接调用这些外部 MCP 工具。</div>
+      <div id="mcpBox" class="muted">读取中…</div>
+    </section>
+    <section class="card">
+      <div class="head"><h2>界面与协作开关</h2></div>
+      <div id="mixBox" class="muted">读取中…</div>
+    </section>
+    <section class="card">
+      <div class="head"><h2>外接执行与权限</h2></div>
+      <div id="orchBox" class="muted">读取中…</div>
+    </section>
+    <section class="card card-wide">
+      <div class="head">
+        <h2>模型状态与测速</h2>
+        <div class="btns">
+          <button id="probeAllBtn" type="button" class="btn">全部测速</button>
+          <button id="resetHealthBtn" type="button" class="btn">重置状态</button>
+        </div>
+      </div>
+      <div id="healthList" class="muted">读取中…</div>
+    </section>
+    <section class="card card-wide">
+      <div class="head"><h2>子智能体协作记录</h2></div>
+      <div id="sessionList" class="muted">暂无记录</div>
+    </section>
+  </div>
+</main>
+<script>
+// Minimal zero-dependency MCP Apps (2026-01-26) postMessage client
+class McpAppBridge {
+  constructor() {
+    this.nextId = 1
+    this.pending = new Map()
+    this.connected = false
+    window.addEventListener('message', ev => this.onMessage(ev))
+  }
+  post(msg) { window.parent.postMessage(msg, '*') }
+  request(method, params = {}, timeoutMs = 120000) {
+    const id = this.nextId++
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        this.pending.delete(id)
+        reject(new Error('请求超时：' + method))
+      }, timeoutMs)
+      this.pending.set(id, { resolve, reject, timer })
+      this.post({ jsonrpc: '2.0', id, method, params })
+    })
+  }
+  notify(method, params = {}) { this.post({ jsonrpc: '2.0', method, params }) }
+  onMessage(ev) {
+    if (window.parent && ev.source && ev.source !== window.parent) return
+    const msg = ev.data
+    if (!msg || typeof msg !== 'object' || msg.jsonrpc !== '2.0') return
+    if (msg.id !== undefined && !msg.method) {
+      const entry = this.pending.get(msg.id)
+      if (!entry) return
+      clearTimeout(entry.timer)
+      this.pending.delete(msg.id)
+      if (msg.error) entry.reject(new Error(msg.error.message || JSON.stringify(msg.error)))
+      else entry.resolve(msg.result)
+      return
+    }
+    if (msg.id !== undefined && typeof msg.method === 'string') {
+      if (msg.method === 'ping' || msg.method === 'ui/resource-teardown') {
+        this.post({ jsonrpc: '2.0', id: msg.id, result: {} })
+      } else {
+        this.post({ jsonrpc: '2.0', id: msg.id, error: { code: -32601, message: 'Method not found' } })
+      }
+      return
+    }
+    if (msg.method === 'ui/notifications/host-context-changed') {
+      applyHostContext(msg.params)
+    }
+  }
+  async connect() {
+    if (this.connected) return
+    const res = await this.request('ui/initialize', {
+      protocolVersion: '2026-01-26',
+      appCapabilities: {},
+      appInfo: { name: 'agy-supplier-models-console', version: '${version}' },
+    }, 15000)
+    applyHostContext(res?.hostContext)
+    this.notify('ui/notifications/initialized', {})
+    this.connected = true
+  }
+  async callTool(name, args = {}) {
+    await this.connect()
+    const res = await this.request('tools/call', { name, arguments: args })
+    if (res?.isError) {
+      const txt = res?.content?.[0]?.text || '调用失败'
+      throw new Error(txt)
+    }
+    if (res?.structuredContent !== undefined) return res.structuredContent
+    const txt = res?.content?.[0]?.text || '{}'
+    try { return JSON.parse(txt) } catch { return { text: txt } }
+  }
+}
+
+function applyHostContext(ctx) {
+  if (!ctx || typeof ctx !== 'object') return
+  if (ctx.theme === 'light' || ctx.theme === 'dark') {
+    document.documentElement.setAttribute('data-theme', ctx.theme)
+    document.documentElement.style.colorScheme = ctx.theme
+  }
+  const vars = ctx.styles?.variables
+  if (vars && typeof vars === 'object') {
+    for (const [k, v] of Object.entries(vars)) {
+      if (v !== undefined) document.documentElement.style.setProperty(k, String(v))
+    }
+  }
+}
+
+const bridge = new McpAppBridge()
+let lastSig = ''
+let probing = false
+const expandedSessions = new Set()
+const sessionDetails = new Map()
+
+function el(tag, cls, text) {
+  const n = document.createElement(tag)
+  if (cls) n.className = cls
+  if (text !== undefined) n.textContent = String(text)
+  return n
+}
+function setNote(msg, isErr = false) {
+  const box = document.getElementById('globalNote')
+  box.className = isErr ? 'err note' : 'muted note'
+  box.textContent = msg || ''
+}
+function makeRow(label, value, dotCls, titleText) {
+  const row = el('div', 'row')
+  const left = el('span', 'row-label')
+  if (dotCls) left.appendChild(el('span', 'dot ' + dotCls))
+  left.appendChild(document.createTextNode(label))
+  const right = el('code', 'row-val', value ?? '')
+  if (titleText) right.title = titleText
+  row.append(left, right)
+  return row
+}
+function makeSwitch(title, note, checked, onToggle) {
+  const btn = el('button', 'switch')
+  btn.type = 'button'
+  btn.setAttribute('role', 'switch')
+  btn.setAttribute('aria-checked', checked ? 'true' : 'false')
+  const info = el('span')
+  info.append(el('div', 'sw-title', title), el('div', 'muted', note))
+  btn.append(info, el('span', 'pill'))
+  btn.addEventListener('click', async () => {
+    btn.disabled = true
+    try { await onToggle(!checked); await tick(true) }
+    catch (e) { setNote('更新失败：' + e.message, true) }
+    finally { btn.disabled = false }
+  })
+  return btn
+}
+
+async function patchMix(patch) {
+  await bridge.callTool('supplier_app_mix', patch)
+}
+
+function renderAll(d) {
+  document.getElementById('ver').textContent = 'v' + (d.version || '${version}')
+  const ep = d.effectivePermissions || {}
+  const host = ep.host || {}
+  const extAllowed = Boolean(ep.allowExternalPaths)
+  const permBadge = document.getElementById('permBadge')
+  permBadge.className = 'conn ' + (extAllowed ? 'ok' : '')
+  permBadge.textContent = host.isTurbo
+    ? (extAllowed ? 'Turbo 全盘' : '仅工作区')
+    : (extAllowed ? '允许全盘读写' : '仅工作区')
+  document.getElementById('modelCountBadge').textContent = (d.providers || 0) + ' 供应商 / ' + (d.models || 0) + ' 模型'
+
+  const mix = d.mixConfig || {}
+  const overview = [
+    makeRow('当前工作目录', d.activeWorkspace || '未绑定目录', d.activeWorkspace ? 'ok' : 'warn', d.activeWorkspace || ''),
+    makeRow('已挂载外部 MCP', (ep.mcpServers || []).length ? (ep.mcpServers || []).join(', ') : '未启用', (ep.mcpServers || []).length ? 'ok' : ''),
+    makeRow('下拉菜单配置项', mix.hideMenuControls ? '已隐藏（仅留模型列表）' : '显示中', mix.hideMenuControls ? 'ok' : ''),
+  ]
+  document.getElementById('overviewBox').replaceChildren(...overview)
+
+  if (!document.activeElement?.classList?.contains('ws-input')) {
+    const wsWrap = el('div', 'ws-wrap')
+    wsWrap.append(el('div', 'muted', '默认工作目录（未打开项目时用于本地读写与命令）'))
+    const wsRow = el('div', 'ws-row')
+    const inp = el('input', 'ws-input')
+    inp.type = 'text'
+    inp.value = mix.defaultWorkspace || ''
+    inp.placeholder = '例如 D:/project'
+    const saveBtn = el('button', 'btn', '保存')
+    saveBtn.type = 'button'
+    saveBtn.addEventListener('click', async () => {
+      saveBtn.disabled = true
+      try { await patchMix({ defaultWorkspace: inp.value.trim() }); setNote('已更新默认工作目录'); await tick(true) }
+      catch (e) { setNote('更新失败：' + e.message, true) }
+      finally { saveBtn.disabled = false }
+    })
+    const clearBtn = el('button', 'btn', '清除')
+    clearBtn.type = 'button'
+    clearBtn.addEventListener('click', async () => {
+      clearBtn.disabled = true
+      try { inp.value = ''; await patchMix({ defaultWorkspace: '' }); setNote('已清除默认工作目录'); await tick(true) }
+      catch (e) { setNote('更新失败：' + e.message, true) }
+      finally { clearBtn.disabled = false }
+    })
+    wsRow.append(inp, saveBtn, clearBtn)
+    wsWrap.appendChild(wsRow)
+    document.getElementById('wsBox').replaceChildren(wsWrap)
+  }
+
+  // MCP Bridge switches
+  const availMcp = Array.isArray(d.availableMcpServers) ? d.availableMcpServers : []
+  const enabledMcp = new Set(Array.isArray(mix.mcpServers) ? mix.mcpServers : [])
+  const mcpNodes = availMcp.length
+    ? availMcp.map(srv => {
+      const checked = enabledMcp.has(srv.id) || enabledMcp.has(srv.alias)
+      return makeSwitch(
+        srv.alias + (srv.id !== srv.alias ? ' (' + srv.id + ')' : ''),
+        srv.source === 'plugin' ? ('插件 MCP · ' + srv.pluginName) : '全局 MCP',
+        checked,
+        async nextOn => {
+          const next = new Set(Array.isArray(mix.mcpServers) ? mix.mcpServers : [])
+          if (nextOn) { next.add(srv.id) } else { next.delete(srv.id); next.delete(srv.alias) }
+          await patchMix({ mcpServers: [...next] })
+          setNote((nextOn ? '已挂载 MCP：' : '已取消挂载 MCP：') + srv.alias)
+        },
+      )
+    })
+    : [el('div', 'muted', '未发现其他已启用的外部 MCP 服务')]
+  document.getElementById('mcpBox').replaceChildren(...mcpNodes)
+
+  // Mix & UI switches
+  const mixNodes = [
+    makeSwitch('隐藏模型下拉菜单配置项', '在左下角模型选择器里只显示外接模型列表，隐藏外接执行/权限/协作开关', Boolean(mix.hideMenuControls), v => patchMix({ hideMenuControls: v })),
+    makeSwitch('交叉复核', '复杂任务自动找其他模型并发盲评把关', Boolean(mix.blindReviewMix), v => patchMix({ blindReviewMix: v })),
+    makeSwitch('蜂群协作', '开蜂群时自动让外接模型参与分工', Boolean(mix.swarmMix), v => patchMix({ swarmMix: v })),
+  ]
+  const toolsRow = el('div', 'tools-seg')
+  const toolsLeft = el('div')
+  toolsLeft.append(el('div', 'sw-title', '直连操作权限'), el('div', 'muted', '聊天框直选外接模型时允许的操作'))
+  const toolsSeg = el('div', 'seg')
+  for (const [val, label] of [['off', '仅聊天'], ['web_readonly', '联网只读'], ['full', '联网读写']]) {
+    const b = el('button', 'seg-btn' + ((mix.chatToolsMode || 'web_readonly') === val ? ' active' : ''), label)
+    b.type = 'button'
+    b.addEventListener('click', async () => {
+      b.disabled = true
+      try { await patchMix({ chatToolsMode: val }); await tick(true) }
+      catch (e) { setNote('更新失败：' + e.message, true) }
+      finally { b.disabled = false }
+    })
+    toolsSeg.appendChild(b)
+  }
+  toolsRow.append(toolsLeft, toolsSeg)
+  mixNodes.push(toolsRow)
+
+  const curTurns = Number(mix.maxChatToolTurns) === -1 ? -1 : (Number(mix.maxChatToolTurns) || 30)
+  const turnsRow = el('div', 'tools-seg')
+  const turnsLeft = el('div')
+  turnsLeft.append(el('div', 'sw-title', '直连工具轮次上限'), el('div', 'muted', '单次直连提问最多连续调用工具轮数'))
+  const turnsSeg = el('div', 'seg')
+  for (const n of [15, 30, 60, 100, -1]) {
+    const b = el('button', 'seg-btn' + (curTurns === n ? ' active' : ''), n === -1 ? '不限' : String(n))
+    b.type = 'button'
+    b.addEventListener('click', async () => {
+      b.disabled = true
+      try { await patchMix({ maxChatToolTurns: n }); await tick(true) }
+      catch (e) { setNote('更新失败：' + e.message, true) }
+      finally { b.disabled = false }
+    })
+    turnsSeg.appendChild(b)
+  }
+  turnsRow.append(turnsLeft, turnsSeg)
+  mixNodes.push(turnsRow)
+  document.getElementById('mixBox').replaceChildren(...mixNodes)
+
+  // Orchestrator & Permissions
+  const orchNodes = []
+  const execRow = el('div', 'tools-seg')
+  const execLeft = el('div')
+  execLeft.append(el('div', 'sw-title', '外接执行（全局自动委派）'), el('div', 'muted', '推荐保持关闭，由 Neon 大脑按需 + Jev 定档派发'))
+  const sel = el('select', 'sel')
+  const optOff = el('option', '', '关闭（手动/按需调用）')
+  optOff.value = ''
+  sel.appendChild(optOff)
+  for (const p of (d.catalog || [])) {
+    for (const m of (p.models || [])) {
+      const opt = el('option', '', p.name + ' / ' + m.model)
+      opt.value = m.ref
+      sel.appendChild(opt)
+    }
+  }
+  sel.value = mix.orchestratorExecutor || ''
+  sel.addEventListener('change', async () => {
+    sel.disabled = true
+    try { await patchMix({ orchestratorExecutor: sel.value, orchestratorExecutorReasoning: '' }); await tick(true) }
+    catch (e) { setNote('更新失败：' + e.message, true) }
+    finally { sel.disabled = false }
+  })
+  execRow.append(execLeft, sel)
+  orchNodes.push(execRow)
+  orchNodes.push(
+    makeSwitch('跟随主会话权限 (Turbo 全盘)', '主会话开启 Turbo 时允许第三方模型全盘读写（仍保护敏感凭据）', mix.followHostPermissions !== false, v => patchMix({ followHostPermissions: v })),
+    makeSwitch('并发写任务隔离 Worktree', '多工人并行改代码时自动创建独立 git worktree 避免冲突', mix.orchestratorWorktree !== false, v => patchMix({ orchestratorWorktree: v })),
+  )
+  document.getElementById('orchBox').replaceChildren(...orchNodes)
+
+  // Health list
+  const health = d.health || {}
+  const now = Date.now()
+  const hNodes = []
+  for (const p of (d.catalog || [])) {
+    hNodes.push(el('div', 'prov-title', p.name + ' [' + p.protocol + ']'))
+    for (const m of (p.models || [])) {
+      const ref = m.ref
+      const h = health[ref]
+      const cooling = h?.cooldownUntil > now
+      const dotCls = cooling ? 'warn' : (h?.status === 'ok' ? 'ok' : (h?.status === 'error' ? 'bad' : ''))
+      const statusText = cooling
+        ? ('冷却 ' + Math.max(1, Math.ceil((h.cooldownUntil - now) / 60000)) + 'm')
+        : (h?.ewmaMs ? (h.ewmaMs + 'ms') : (h?.status === 'error' ? '失败' : '未测'))
+      const row = el('div', 'model-row')
+      const left = el('div', 'model-name')
+      left.append(el('span', 'dot ' + dotCls), el('span', '', m.model))
+      if (h?.lastError) row.title = h.lastError
+      const right = el('div', 'btns')
+      right.appendChild(el('span', 'badge ' + dotCls, statusText))
+      const pBtn = el('button', 'btn', '测速')
+      pBtn.type = 'button'
+      pBtn.addEventListener('click', async () => {
+        pBtn.disabled = true
+        pBtn.textContent = '测速中'
+        try { await bridge.callTool('supplier_app_probe', { ref }); await tick(true) }
+        catch (e) { setNote('测速失败：' + e.message, true) }
+        finally { pBtn.disabled = false; pBtn.textContent = '测速' }
+      })
+      right.appendChild(pBtn)
+      row.append(left, right)
+      hNodes.push(row)
+    }
+  }
+  document.getElementById('healthList').replaceChildren(...(hNodes.length ? hNodes : [el('div', 'muted', '暂无外接模型')]))
+
+  // Sessions
+  const sessions = Array.isArray(d.sessions) ? d.sessions : []
+  if (!sessions.length) {
+    document.getElementById('sessionList').replaceChildren(el('div', 'muted', '暂无记录'))
+    return
+  }
+  const sNodes = sessions.slice(0, 10).map(s => {
+    const card = el('div', 'session-card')
+    const dotCls = s.status === 'completed' ? 'ok' : ((s.status === 'error' || s.status === 'cancelled') ? 'bad' : 'warn')
+    let desc = s.status === 'running'
+      ? ('运行中 · 第 ' + (s.currentTurn || 1) + '/' + (s.maxTurns || 30) + ' 轮' + (s.lastTool ? ' · ' + s.lastTool : ''))
+      : (s.status + ' · ' + (s.toolCalls || 0) + '步 · 改' + ((s.filesModified || []).length) + '文件')
+    if (s.isolated) desc += ' · ' + (s.worktreeStatus || 'worktree')
+    const label = (s.role ? s.role + ' · ' : '') + (s.ref || s.sessionId)
+    const row = makeRow(label, desc, dotCls, s.sessionId)
+    const actions = el('div', 'btns')
+    const detBtn = el('button', 'btn', expandedSessions.has(s.sessionId) ? '收起' : '详情')
+    detBtn.type = 'button'
+    detBtn.addEventListener('click', async () => {
+      if (expandedSessions.has(s.sessionId)) {
+        expandedSessions.delete(s.sessionId)
+        renderAll(d)
+        return
+      }
+      detBtn.disabled = true
+      try {
+        const res = await bridge.callTool('supplier_app_session_detail', { sessionId: s.sessionId })
+        if (res?.session) sessionDetails.set(s.sessionId, res.session)
+        expandedSessions.add(s.sessionId)
+        renderAll(d)
+      } catch (e) {
+        setNote('加载详情失败：' + e.message, true)
+      } finally {
+        detBtn.disabled = false
+      }
+    })
+    actions.appendChild(detBtn)
+    if (s.isolated && s.status !== 'running' && !['merged_cleaned', 'discarded'].includes(s.worktreeStatus)) {
+      if (s.status === 'completed') {
+        const mergeBtn = el('button', 'btn', '合入')
+        mergeBtn.type = 'button'
+        mergeBtn.addEventListener('click', async () => {
+          mergeBtn.disabled = true
+          try {
+            const res = await bridge.callTool('supplier_app_session_merge', { sessionId: s.sessionId })
+            setNote(res.ok ? '已合入主工作区并清理 worktree' : (res.error || '合入冲突'), !res.ok)
+            await tick(true)
+          } catch (e) { setNote('合入失败：' + e.message, true) }
+          finally { mergeBtn.disabled = false }
+        })
+        actions.appendChild(mergeBtn)
+      }
+      const discBtn = el('button', 'btn', '丢弃')
+      discBtn.type = 'button'
+      discBtn.addEventListener('click', async () => {
+        discBtn.disabled = true
+        try { await bridge.callTool('supplier_app_session_discard', { sessionId: s.sessionId }); await tick(true) }
+        catch (e) { setNote('丢弃失败：' + e.message, true) }
+        finally { discBtn.disabled = false }
+      })
+      actions.appendChild(discBtn)
+    }
+    row.appendChild(actions)
+    card.appendChild(row)
+    if (expandedSessions.has(s.sessionId)) {
+      const det = sessionDetails.get(s.sessionId)
+      const lines = []
+      if (det?.mcpServers?.length) lines.push('MCP: ' + det.mcpServers.join(', '))
+      if (det?.lastError) lines.push('Error: ' + det.lastError)
+      if (det?.filesModified?.length) lines.push('Files: ' + det.filesModified.join(', '))
+      if (det?.lastAnswer) lines.push(det.lastAnswer.slice(0, 1500))
+      if (!lines.length) lines.push('暂无输出内容')
+      card.appendChild(el('pre', 'session-detail', lines.join('\\n\\n')))
+    }
+    return card
+  })
+  document.getElementById('sessionList').replaceChildren(...sNodes)
+}
+
+async function tick(force = false) {
+  try {
+    const d = await bridge.callTool('supplier_app_status', {})
+    const sig = JSON.stringify([d.version, d.activeWorkspace, d.mixConfig, d.effectivePermissions, d.availableMcpServers, d.catalog, d.health, d.sessions])
+    if (!force && sig === lastSig) return
+    lastSig = sig
+    document.getElementById('connDot').className = 'dot ok'
+    renderAll(d)
+  } catch (e) {
+    document.getElementById('connDot').className = 'dot bad'
+    setNote('读取状态失败：' + (e?.message || e), true)
+  }
+}
+
+document.getElementById('refreshBtn').addEventListener('click', () => void tick(true))
+document.getElementById('probeAllBtn').addEventListener('click', async () => {
+  if (probing) return
+  probing = true
+  const btn = document.getElementById('probeAllBtn')
+  btn.disabled = true
+  setNote('正在全部测速…')
+  try {
+    const res = await bridge.callTool('supplier_app_probe', {})
+    const okN = (res.results || []).filter(r => r.ok).length
+    setNote('测速完成：' + okN + '/' + (res.results || []).length + ' 可用')
+    await tick(true)
+  } catch (e) { setNote('测速失败：' + e.message, true) }
+  finally { probing = false; btn.disabled = false }
+})
+document.getElementById('resetHealthBtn').addEventListener('click', async () => {
+  try {
+    await bridge.callTool('supplier_app_health_reset', {})
+    setNote('已重置全部模型状态')
+    await tick(true)
+  } catch (e) { setNote('重置失败：' + e.message, true) }
+})
+
+tick(true)
+setInterval(() => { if (!document.hidden) void tick(false) }, 4000)
+</script>
+</body>
+</html>`
+}

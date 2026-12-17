@@ -2,6 +2,7 @@ import { execFile } from 'node:child_process'
 import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import path from 'node:path'
+import { defaultMcpBridge, discoverMcpServers, resolveMcpServerList } from './mcp_bridge.mjs'
 import { webFetch, webSearch } from './web_tools.mjs'
 
 const SKIP_DIRS = new Set(['.git', 'node_modules', '.next', 'dist', 'build'])
@@ -116,10 +117,11 @@ export function resolveSafePath(rootDir, targetPath = '.', { allowExternalPaths 
   }
 }
 
-export function getToolDefinitions({ mode = 'read_only', allowCommands = false, allowWeb = true, hasWorkspace = true, allowExternalPaths = false } = {}) {
+export function getToolDefinitions({ mode = 'read_only', allowCommands = false, allowWeb = true, hasWorkspace = true, allowExternalPaths = false, mcpServers = [] } = {}) {
   const defs = []
   const hasLocalTools = hasWorkspace || allowExternalPaths
   const scopeNote = allowExternalPaths ? ' (workspace-relative or any absolute path on host)' : ' inside the workspace'
+  const attachedMcp = Array.isArray(mcpServers) ? mcpServers : []
 
   if (allowWeb) {
     defs.push(
@@ -264,6 +266,60 @@ export function getToolDefinitions({ mode = 'read_only', allowCommands = false, 
       }
     }
   }
+
+  if (attachedMcp.length > 0) {
+    const serverHint = attachedMcp.map(s => (typeof s === 'string' ? s : `${s.alias} (${s.id})`)).join(', ')
+    defs.push(
+      {
+        name: 'mcp_list_servers',
+        description: `List attached external MCP servers and connection status. Currently attached: ${serverHint}.`,
+        parameters: {
+          type: 'object',
+          properties: {},
+        },
+      },
+      {
+        name: 'mcp_list_tools',
+        description: `Discover tools on an attached MCP server (${serverHint}). Filter by space-separated keywords before calling mcp_tool_schema.`,
+        parameters: {
+          type: 'object',
+          properties: {
+            server: { type: 'string', description: `MCP server name or alias (e.g. "${attachedMcp[0]?.alias || attachedMcp[0]}").` },
+            query: { type: 'string', description: 'Optional space-separated keywords to filter tool names/descriptions.' },
+            limit: { type: 'integer', description: 'Max tools to return (1-200, default 50).' },
+          },
+          required: ['server'],
+        },
+      },
+      {
+        name: 'mcp_tool_schema',
+        description: 'Inspect the exact JSON inputSchema for 1-5 MCP tools on an attached server before invoking mcp_call_tool.',
+        parameters: {
+          type: 'object',
+          properties: {
+            server: { type: 'string', description: 'MCP server name or alias.' },
+            tool: { type: 'string', description: 'Single tool name to inspect.' },
+            tools: { type: 'array', items: { type: 'string' }, description: 'Optional list of up to 5 tool names to inspect at once.' },
+          },
+          required: ['server'],
+        },
+      },
+      {
+        name: 'mcp_call_tool',
+        description: `Invoke a tool on an attached MCP server (${serverHint}). Supports long-running operations like LabVIEW VI generation/testing.`,
+        parameters: {
+          type: 'object',
+          properties: {
+            server: { type: 'string', description: 'MCP server name or alias.' },
+            tool: { type: 'string', description: 'Exact MCP tool name.' },
+            arguments: { type: 'object', description: 'JSON object of arguments matching the tool inputSchema.' },
+            timeoutMs: { type: 'integer', description: 'Optional timeout in ms (5000-900000, default 120000).' },
+          },
+          required: ['server', 'tool'],
+        },
+      },
+    )
+  }
   return defs
 }
 
@@ -345,6 +401,8 @@ export function createToolExecutor({
   allowCommands = false,
   allowWeb = true,
   allowExternalPaths = false,
+  mcpServers = [],
+  mcpBridge = defaultMcpBridge,
   redact = s => s,
   auditLog = defaultAuditLog(),
   fetchFn,
@@ -356,7 +414,16 @@ export function createToolExecutor({
   const normalizedMode = mode === 'workspace_write' ? 'workspace_write' : 'read_only'
   const canCmd = hasLocalTools && normalizedMode === 'workspace_write' && Boolean(allowCommands)
   const canWeb = allowWeb !== false
-  const definitions = getToolDefinitions({ mode: normalizedMode, allowCommands: canCmd, allowWeb: canWeb, hasWorkspace, allowExternalPaths: extPaths })
+  const availableMcp = typeof mcpBridge?.discover === 'function' ? mcpBridge.discover() : discoverMcpServers()
+  const resolvedMcpServers = resolveMcpServerList(mcpServers, availableMcp)
+  const definitions = getToolDefinitions({
+    mode: normalizedMode,
+    allowCommands: canCmd,
+    allowWeb: canWeb,
+    hasWorkspace,
+    allowExternalPaths: extPaths,
+    mcpServers: resolvedMcpServers,
+  })
   const filesModified = new Set()
   const originalSnapshots = new Map()
   const pathOpts = { allowExternalPaths: extPaths }
@@ -386,6 +453,64 @@ export function createToolExecutor({
           ok: true,
           output: `Fetched ${res.url} (${res.status}, ${res.contentType || 'unknown'}):\n\n${res.text}`,
           summary: `${res.status} (${res.text.length}字)`,
+        }
+      }
+
+      if (name === 'mcp_list_servers') {
+        if (!resolvedMcpServers.length) return { ok: false, output: 'Permission denied: 未启用任何外部 MCP 服务。', summary: '未启用 MCP' }
+        const list = await mcpBridge.listServers(resolvedMcpServers)
+        return {
+          ok: true,
+          output: JSON.stringify(list, null, 2),
+          summary: `${list.length} 个 MCP 服务`,
+        }
+      }
+
+      if (name === 'mcp_list_tools') {
+        if (!resolvedMcpServers.length) return { ok: false, output: 'Permission denied: 未启用任何外部 MCP 服务。', summary: '未启用 MCP' }
+        const res = await mcpBridge.listTools({
+          server: args.server,
+          query: args.query,
+          limit: args.limit,
+          allowedServers: resolvedMcpServers,
+        })
+        const lines = res.tools.map(t => `- ${t.name}: ${t.description}`).join('\n')
+        const header = `MCP ${res.alias} (${res.server}) — matched ${res.matchedTools}/${res.totalTools} tools (showing ${res.tools.length}):`
+        return {
+          ok: true,
+          output: `${header}\n${lines || '(no tools matched)'}`,
+          summary: `${res.alias} ${res.matchedTools}/${res.totalTools}工具`,
+        }
+      }
+
+      if (name === 'mcp_tool_schema') {
+        if (!resolvedMcpServers.length) return { ok: false, output: 'Permission denied: 未启用任何外部 MCP 服务。', summary: '未启用 MCP' }
+        const res = await mcpBridge.getToolSchemas({
+          server: args.server,
+          tool: args.tool,
+          tools: args.tools,
+          allowedServers: resolvedMcpServers,
+        })
+        return {
+          ok: true,
+          output: JSON.stringify(res, null, 2),
+          summary: `${res.alias} ${res.schemas.length}个Schema`,
+        }
+      }
+
+      if (name === 'mcp_call_tool') {
+        if (!resolvedMcpServers.length) return { ok: false, output: 'Permission denied: 未启用任何外部 MCP 服务。', summary: '未启用 MCP' }
+        const res = await mcpBridge.callTool({
+          server: args.server,
+          tool: args.tool,
+          arguments: args.arguments,
+          timeoutMs: args.timeoutMs,
+          allowedServers: resolvedMcpServers,
+        })
+        return {
+          ok: res.ok,
+          output: redact(res.text),
+          summary: `${res.alias}.${res.tool} (${res.ok ? 'ok' : 'err'})`,
         }
       }
 
@@ -646,6 +771,7 @@ export function createToolExecutor({
     mode: normalizedMode,
     allowCommands: canCmd,
     allowWeb: canWeb,
+    mcpServers: resolvedMcpServers.map(s => ({ id: s.id, alias: s.alias })),
     definitions,
     execute,
     getModifiedFiles: () => [...filesModified],

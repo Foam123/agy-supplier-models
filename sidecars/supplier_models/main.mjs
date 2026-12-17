@@ -5,6 +5,7 @@ import { fileURLToPath } from 'node:url'
 import { getAgentSession, listAgentSessions, mergeSupplierAgentWorktree } from './agent.mjs'
 import { loadHealthStore, resetHealth } from './health.mjs'
 import { createSupplierInjector } from './injector.mjs'
+import { discoverMcpServers, publicMcpCatalog } from './mcp_bridge.mjs'
 import { loadMixConfig, pickMixConfigPatch, saveHostMixConfig, saveMixConfig, syncExecutorRuleFile } from './mix_settings.mjs'
 import { loadCatalog, probeModel, publicCatalog } from './provider.mjs'
 import { parseSshRemoteUri, pushConfigToRemoteHost } from './ssh_sync.mjs'
@@ -12,7 +13,7 @@ import { localeExpression, readPreferredLocale } from './i18n.mjs'
 
 const here = dirname(fileURLToPath(import.meta.url))
 const VERSION = JSON.parse(readFileSync(new URL('./package.json', import.meta.url), 'utf8')).version
-const CORE_FILES = /^(?:main\.mjs|injector\.mjs|provider\.mjs|mix_settings\.mjs|health\.mjs|history_store\.mjs|web_tools\.mjs|agent\.mjs|agent_tools\.mjs|worktree\.mjs|ssh_sync\.mjs|runtime\.js|i18n(?:-[a-z-]+)?\.mjs|package\.json)$/i
+const CORE_FILES = /^(?:main\.mjs|injector\.mjs|provider\.mjs|mix_settings\.mjs|health\.mjs|history_store\.mjs|web_tools\.mjs|mcp_bridge\.mjs|console_app\.mjs|agent\.mjs|agent_tools\.mjs|worktree\.mjs|ssh_sync\.mjs|runtime\.js|i18n(?:-[a-z-]+)?\.mjs|package\.json)$/i
 
 export function snapshotCoreFiles(dir = here) {
   const out = {}
@@ -432,6 +433,43 @@ function renderOrchestrator(d) {
     makeSwitch('followHostPermissions', t("跟随主会话权限 (Turbo 全盘)"), t("主会话开启 Turbo 时自动允许第三方模型全盘读写，保留密钥保护"), mix.followHostPermissions !== false),
     makeSwitch('orchestratorWorktree', t("并发写任务隔离 Worktree"), t("多工人并行改代码时自动创建独立 git worktree 避免冲突"), mix.orchestratorWorktree !== false),
   )
+  const availMcp = Array.isArray(d.availableMcpServers) ? d.availableMcpServers : []
+  if (availMcp.length) {
+    const enabledSet = new Set(Array.isArray(mix.mcpServers) ? mix.mcpServers : [])
+    children.push(el('div', 'prov-title', t("MCP 工具桥接（子智能体与直连可用）")))
+    for (const srv of availMcp) {
+      const checked = enabledSet.has(srv.id) || enabledSet.has(srv.alias)
+      const btn = el('button', 'switch')
+      btn.type = 'button'
+      btn.setAttribute('role', 'switch')
+      btn.setAttribute('aria-checked', checked ? 'true' : 'false')
+      const info = el('span')
+      info.append(
+        el('div', 'sw-title', srv.alias + (srv.id !== srv.alias ? ' (' + srv.id + ')' : '')),
+        el('div', 'muted', srv.source === 'plugin' ? (t("插件 MCP · ") + srv.pluginName) : t("全局 MCP")),
+      )
+      btn.append(info, el('span', 'pill'))
+      btn.addEventListener('click', async () => {
+        btn.disabled = true
+        try {
+          const next = new Set(Array.isArray(mix.mcpServers) ? mix.mcpServers : [])
+          if (checked) {
+            next.delete(srv.id)
+            next.delete(srv.alias)
+          } else {
+            next.add(srv.id)
+          }
+          await postApi('/api/mix', { mcpServers: [...next] })
+          await tick(true)
+        } catch (e) {
+          document.getElementById('probeNote').textContent = t("更新失败：") + e.message
+        } finally {
+          btn.disabled = false
+        }
+      })
+      children.push(btn)
+    }
+  }
   box.replaceChildren(...children)
 }
 function renderSessions(d) {
@@ -522,7 +560,7 @@ async function tick(force = false) {
   try {
     const d = await (await fetch('/api/status', { cache: 'no-store' })).json()
     const nowMin = Math.floor(Date.now() / 60000)
-    const sig = JSON.stringify([d.version, d.cdpState, d.installedPages, d.activeWorkspace, d.remoteContext, d.models, d.lastRequest, d.lastError, d.mixConfig, d.effectivePermissions, d.catalog, d.health, d.sessions, sshSyncNoteText, nowMin])
+    const sig = JSON.stringify([d.version, d.cdpState, d.installedPages, d.activeWorkspace, d.remoteContext, d.models, d.lastRequest, d.lastError, d.mixConfig, d.effectivePermissions, d.availableMcpServers, d.catalog, d.health, d.sessions, sshSyncNoteText, nowMin])
     if (!force && sig === lastSig) return
     lastSig = sig
 
@@ -559,6 +597,7 @@ async function tick(force = false) {
     const mix = d.mixConfig || {}
     if (!document.activeElement?.classList?.contains?.('ws-input')) {
       const mixNodes = [
+        makeSwitch('hideMenuControls', t("隐藏模型菜单配置项"), t("在左下角模型选择器里只留外接模型列表，隐藏配置开关"), Boolean(mix.hideMenuControls)),
         makeSwitch('blindReviewMix', t("交叉复核"), t("复杂任务自动找其他模型一起把关"), Boolean(mix.blindReviewMix)),
         makeSwitch('swarmMix', t("蜂群协作"), t("开蜂群时自动让外接模型参与分工"), Boolean(mix.swarmMix)),
         makeToolsRow(mix.chatToolsMode || 'web_readonly'),
@@ -651,6 +690,7 @@ if (isMain) {
       plugin: 'agy-supplier-models',
       ...injector.status(),
       health: loadHealthStore(),
+      availableMcpServers: publicMcpCatalog(discoverMcpServers()),
       sessions: listAgentSessions({ limit: 8 }),
       catalog: pub.map(p => ({
         id: p.id,

@@ -12,7 +12,10 @@ const MAX_SESSIONS = 30
 const sessions = new Map()
 const runningTasks = new Map()
 const sessionSummaryCache = new Map()
-const READ_ONLY_TOOLS = new Set(['web_search', 'web_fetch', 'list_dir', 'find_files', 'search_files', 'read_file'])
+const READ_ONLY_TOOLS = new Set([
+  'web_search', 'web_fetch', 'list_dir', 'find_files', 'search_files', 'read_file',
+  'mcp_list_servers', 'mcp_list_tools', 'mcp_tool_schema',
+])
 
 export function compactProtocolToolOutputs(protocol, protocolMessages, { maxTotalChars = 100_000, keepRecent = 6, maxStaleChars = 600 } = {}) {
   if (!Array.isArray(protocolMessages) || !protocolMessages.length) return 0
@@ -100,6 +103,7 @@ function persistSession(session, sessionsDir = defaultSessionsDir()) {
       allowCommands: session.allowCommands,
       allowWeb: session.allowWeb,
       allowExternalPaths: Boolean(session.allowExternalPaths),
+      mcpServers: Array.isArray(session.mcpServers) ? session.mcpServers : [],
       reasoning: session.reasoning,
       system: session.system,
       protocolMessages: session.protocolMessages,
@@ -161,6 +165,7 @@ function hydrateSession(sessionId, { sessionsDir = defaultSessionsDir(), provide
     allowCommands: raw.allowCommands,
     allowWeb: raw.allowWeb !== false,
     allowExternalPaths: Boolean(raw.allowExternalPaths),
+    mcpServers: Array.isArray(raw.mcpServers) ? raw.mcpServers : [],
     redact: s => redactText(s, providers),
     auditLog,
   })
@@ -176,6 +181,7 @@ function hydrateSession(sessionId, { sessionsDir = defaultSessionsDir(), provide
     allowCommands: executor.allowCommands,
     allowWeb: executor.allowWeb,
     allowExternalPaths: executor.allowExternalPaths,
+    mcpServers: executor.mcpServers.map(s => s.id),
     reasoning: String(raw.reasoning || ''),
     system: String(raw.system || ''),
     executor,
@@ -197,7 +203,7 @@ function hydrateSession(sessionId, { sessionsDir = defaultSessionsDir(), provide
   return session
 }
 
-function buildDefaultSystem({ cwd, hasWorkspace, mode, allowCommands, allowWeb, allowExternalPaths = false, role = '', isolated = false }) {
+function buildDefaultSystem({ cwd, hasWorkspace, mode, allowCommands, allowWeb, allowExternalPaths = false, mcpServers = [], role = '', isolated = false }) {
   const lines = []
   if (role) {
     lines.push(`Assigned role: ${role}.`)
@@ -222,6 +228,13 @@ function buildDefaultSystem({ cwd, hasWorkspace, mode, allowCommands, allowWeb, 
   }
   if (allowWeb) {
     lines.push('You have internet access via `web_search` and `web_fetch` tools—use them proactively when asked for online information, docs, or URLs.')
+  }
+  if (Array.isArray(mcpServers) && mcpServers.length > 0) {
+    const names = mcpServers.map(s => (typeof s === 'string' ? s : `${s.alias} (${s.id})`)).join(', ')
+    lines.push(`Attached external MCP servers: ${names}. Use \`mcp_list_tools\` to search tools, \`mcp_tool_schema\` to read exact JSON schemas, and \`mcp_call_tool\` to invoke them directly.`)
+    if (mode !== 'workspace_write') {
+      lines.push('Because you are in READ-ONLY mode, only call non-mutating/inspection MCP tools (e.g. status, describe, read, convert/export to text, error_list) and do NOT invoke write/generate/mutate MCP tools.')
+    }
   }
   lines.push('Use the provided tools directly instead of guessing. Never fabricate file paths, webpage contents, or command output.')
   lines.push('When finished, respond concisely with concrete findings, changes made, and verification evidence.')
@@ -330,7 +343,7 @@ async function executeLoop(session, {
 } = {}) {
   const startedAt = Date.now()
   const turnLimit = Math.max(1, Math.min(100, Math.floor(Number(maxTurns) || 30)))
-  const deadlineMs = Math.max(5000, Math.min(1_200_000, Math.floor(Number(timeoutMs) || 300_000)))
+  const deadlineMs = Math.max(5000, Math.min(3_600_000, Math.floor(Number(timeoutMs) || 300_000)))
   const controller = externalController || new AbortController()
   const timer = setTimeout(() => controller.abort(new Error(`子 Agent 运行超时（${Math.round(deadlineMs / 1000)} 秒）`)), deadlineMs)
   const reasoningParts = []
@@ -512,6 +525,8 @@ export async function createAgentSession({
   allowCommands = false,
   allowWeb = true,
   allowExternalPaths,
+  mcpServers,
+  mcpBridge,
   isolateWorktree = false,
   autoFallback = false,
   reasoning = '',
@@ -555,6 +570,10 @@ export async function createAgentSession({
     effectiveCwd = worktree.effectiveCwd
   }
 
+  const effectiveMcpServers = mcpServers === undefined
+    ? (Array.isArray(perms.mcpServers) ? perms.mcpServers : [])
+    : (Array.isArray(mcpServers) ? mcpServers : [])
+
   let executor
   try {
     executor = createToolExecutor({
@@ -563,6 +582,8 @@ export async function createAgentSession({
       allowCommands,
       allowWeb,
       allowExternalPaths: effectiveExtPaths,
+      mcpServers: effectiveMcpServers,
+      ...(mcpBridge ? { mcpBridge } : {}),
       redact: s => redactText(s, providers),
       auditLog,
     })
@@ -589,6 +610,7 @@ export async function createAgentSession({
     allowCommands: executor.allowCommands,
     allowWeb: executor.allowWeb,
     allowExternalPaths: executor.allowExternalPaths,
+    mcpServers: executor.mcpServers.map(s => s.id),
     reasoning: effectiveReasoning,
     system: String(system || '').trim() || buildDefaultSystem({ ...executor, role: cleanRole, isolated: Boolean(worktree) }),
     executor,
@@ -620,6 +642,8 @@ export async function runSupplierAgent({
   allowCommands = false,
   allowWeb = true,
   allowExternalPaths,
+  mcpServers,
+  mcpBridge,
   isolateWorktree = false,
   autoFallback = false,
   reasoning = '',
@@ -644,6 +668,8 @@ export async function runSupplierAgent({
     allowCommands,
     allowWeb,
     allowExternalPaths,
+    mcpServers,
+    mcpBridge,
     isolateWorktree,
     autoFallback,
     reasoning,
@@ -667,6 +693,8 @@ export async function startSupplierAgent({
   allowCommands = false,
   allowWeb = true,
   allowExternalPaths,
+  mcpServers,
+  mcpBridge,
   isolateWorktree = false,
   autoFallback = true,
   reasoning = '',
@@ -691,6 +719,8 @@ export async function startSupplierAgent({
     allowCommands,
     allowWeb,
     allowExternalPaths,
+    mcpServers,
+    mcpBridge,
     isolateWorktree,
     autoFallback,
     reasoning,
@@ -728,6 +758,7 @@ export async function startSupplierAgent({
     cwd: session.cwd,
     mode: session.mode,
     allowExternalPaths: session.allowExternalPaths,
+    ...(session.mcpServers?.length ? { mcpServers: session.mcpServers } : {}),
     isolated: Boolean(session.worktree),
     ...(session.worktree ? {
       worktreePath: session.worktree.worktreePath,
@@ -748,7 +779,7 @@ export async function waitSupplierAgents({
     : []
   if (!ids.length) throw new Error('sessionIds 不能为空')
 
-  const waitMs = Math.max(1000, Math.min(1_200_000, Math.floor(Number(timeoutMs) || 300_000)))
+  const waitMs = Math.max(1000, Math.min(3_600_000, Math.floor(Number(timeoutMs) || 300_000)))
   const activePromises = ids.map(id => runningTasks.get(id)?.promise).filter(Boolean)
   const hasFinishedEarly = !waitAll && ids.some(id => !runningTasks.has(id))
 
@@ -933,6 +964,7 @@ export function getAgentSession(sessionId, { sessionsDir = defaultSessionsDir() 
       mode: mem.mode,
       allowCommands: mem.allowCommands,
       allowWeb: mem.allowWeb,
+      mcpServers: Array.isArray(mem.mcpServers) ? mem.mcpServers : [],
       status: mem.status,
       currentTurn: mem.currentTurn || 0,
       maxTurns: mem.maxTurns || 30,
@@ -960,6 +992,7 @@ export function getAgentSession(sessionId, { sessionsDir = defaultSessionsDir() 
     mode: raw.mode,
     allowCommands: Boolean(raw.allowCommands),
     allowWeb: raw.allowWeb !== false,
+    mcpServers: Array.isArray(raw.mcpServers) ? raw.mcpServers : [],
     status: raw.status,
     currentTurn: Number(raw.currentTurn) || 0,
     maxTurns: Number(raw.maxTurns) || 30,

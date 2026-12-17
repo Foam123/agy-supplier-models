@@ -6,6 +6,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url'
 import { appendToolRoundToProtocol, compactProtocolToolOutputs } from './agent.mjs'
 import { createToolExecutor } from './agent_tools.mjs'
 import { defaultHealthStore, recordFailure, recordSuccess } from './health.mjs'
+import { defaultMcpBridge } from './mcp_bridge.mjs'
 import { defaultHistoryDir, defaultUiStatePath, loadConversationHistory, loadUiState, saveConversationHistory, saveUiState } from './history_store.mjs'
 import {
   defaultActiveWorkspacePath,
@@ -399,6 +400,13 @@ function buildChatSystem(baseSystem, executor) {
   if (executor.hasLocalTools) {
     parts.push('When referencing local files, folders, or generated outputs on disk in your reply, provide clickable Markdown links using `file:///` (for example `[output.mp4](file:///C:/path/to/output.mp4)`), and do NOT wrap the Markdown link itself in backticks.')
   }
+  if (Array.isArray(executor.mcpServers) && executor.mcpServers.length > 0) {
+    const names = executor.mcpServers.map(s => `${s.alias} (${s.id})`).join(', ')
+    parts.push(`Attached external MCP servers: ${names}. Use \`mcp_list_tools\`, \`mcp_tool_schema\`, and \`mcp_call_tool\` to discover and invoke their tools directly.`)
+    if (executor.mode !== 'workspace_write') {
+      parts.push('You are in read-only mode: only invoke non-mutating/inspection MCP tools.')
+    }
+  }
   parts.push('Never claim you cannot access the internet or files when these tools are provided—call the tools directly.')
   return parts.join('\n')
 }
@@ -488,7 +496,17 @@ export function createSupplierInjector({
 
   async function pushMixConfig(entry, force = false) {
     const cfg = loadMixConfig(mixStore)
-    const signature = JSON.stringify([cfg.blindReviewMix, cfg.swarmMix, cfg.chatToolsMode, cfg.maxChatToolTurns || 0, cfg.defaultWorkspace || ''])
+    const signature = JSON.stringify([
+      cfg.blindReviewMix,
+      cfg.swarmMix,
+      cfg.chatToolsMode,
+      cfg.maxChatToolTurns || 0,
+      cfg.defaultWorkspace || '',
+      Boolean(cfg.hideMenuControls),
+      cfg.orchestratorExecutor || '',
+      cfg.orchestratorExecutorReasoning || '',
+      cfg.mcpServers || [],
+    ])
     if (!force && mixSignature.get(entry.id) === signature) return
     await evaluate(entry, `globalThis.__agySupplier?.setMixConfig?.(${JSON.stringify(cfg)}) ?? null`)
     mixSignature.set(entry.id, signature)
@@ -801,11 +819,21 @@ export function createSupplierInjector({
             allowCommands: toolsMode === 'full',
             allowWeb: true,
             allowExternalPaths: perms.allowExternalPaths,
+            mcpServers: perms.mcpServers,
             redact,
             auditLog,
           })
         } catch {
-          executor = createToolExecutor({ cwd: '', mode: 'read_only', allowCommands: false, allowWeb: true, allowExternalPaths: false, redact, auditLog })
+          executor = createToolExecutor({
+            cwd: '',
+            mode: 'read_only',
+            allowCommands: false,
+            allowWeb: true,
+            allowExternalPaths: false,
+            mcpServers: perms.mcpServers,
+            redact,
+            auditLog,
+          })
         }
 
         if (toolsMode === 'full' && !executor.hasWorkspace && !executor.allowExternalPaths) {
@@ -1169,6 +1197,7 @@ export function createSupplierInjector({
       catalogSignature.clear()
       mixSignature.clear()
       installedPages = 0
+      defaultMcpBridge.closeAll()
     },
     status() {
       const pub = publicCatalog(getCatalog())
