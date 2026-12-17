@@ -3961,8 +3961,8 @@
     reasoning: (id, text, convId) => hostApi.reasoning(id, text, convId),
     toolEvent: (id, ev, convId) => hostApi.toolEvent(id, ev, convId),
     heartbeat: (id, convId, statusText) => hostApi.heartbeat(id, convId, statusText),
-    stopped: (id, convId) => hostApi.stopped(id, convId),
-    complete: (id, text, convId, trace) => hostApi.complete(id, text, convId, trace),
+    stopped: (id, convId, metrics) => hostApi.stopped(id, convId, metrics),
+    complete: (id, text, convId, trace, metrics) => hostApi.complete(id, text, convId, trace, metrics),
     error: (id, message, convId) => hostApi.error(id, message, convId),
     hydrateHistory: (convId, turns, selectedRef) => hostApi.hydrateHistory(convId, turns, selectedRef),
   }

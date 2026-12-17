@@ -393,12 +393,14 @@ export function extractUsage(protocol, payload) {
     const output = Number(u.completion_tokens ?? u.output_tokens)
     const cached = Number(u.prompt_tokens_details?.cached_tokens ?? u.input_tokens_details?.cached_tokens ?? u.prompt_cache_hit_tokens ?? 0)
     const reasoning = Number(u.completion_tokens_details?.reasoning_tokens ?? u.output_tokens_details?.reasoning_tokens ?? 0)
+    const cacheUnknown = Boolean(u.magpie_cache_unknown) && !(Number.isFinite(cached) && cached > 0)
     if (!Number.isFinite(input) && !Number.isFinite(output)) return null
     return {
       inputTokens: Number.isFinite(input) && input >= 0 ? Math.floor(input) : 0,
       outputTokens: Number.isFinite(output) && output >= 0 ? Math.floor(output) : 0,
       cachedTokens: Number.isFinite(cached) && cached >= 0 ? Math.floor(cached) : 0,
       reasoningTokens: Number.isFinite(reasoning) && reasoning >= 0 ? Math.floor(reasoning) : 0,
+      ...(cacheUnknown ? { cacheUnknown: true } : {}),
     }
   }
   if (protocol === 'openai-responses') {

@@ -1622,4 +1622,34 @@ describe('runtime.js DOM, routing, streaming, context, and UX fixes', () => {
       env.cleanup()
     }
   })
+
+  it('forwards metrics through __agySupplierHost.complete and renders speed, cache hit %, and context % in turn header', async () => {
+    const env = createHarness({ preferredLocale: 'zh-CN' })
+    try {
+      pickFirstSupplierModel(env)
+      await env.sendText('测试遥测展示')
+      const req = env.bridgeCalls.find(c => c.type === 'complete')
+      assert.ok(req?.requestId)
+      const ok = env.sandbox.__agySupplierHost.complete(req.requestId, '遥测回答', 'convA', '思考片段', {
+        inputTokens: 268508,
+        outputTokens: 4769,
+        cachedTokens: 245632,
+        reasoningTokens: 1400,
+        contextTokens: 23035,
+        contextWindow: 116000,
+        contextPct: 19.9,
+        cacheHitPct: 91.5,
+        tokPerSec: 168.3,
+        genMs: 28340,
+      })
+      assert.equal(ok, true)
+      const meta = env.doc.querySelector('.agy-supplier-meta')
+      assert.ok(meta)
+      assert.match(meta.textContent, /168\.3 tok\/s/)
+      assert.match(meta.textContent, /缓存 91\.5%/)
+      assert.match(meta.textContent, /上下文 23\.0k\/116k \(19\.9%\)/)
+    } finally {
+      env.cleanup()
+    }
+  })
 })

@@ -720,6 +720,7 @@ export function createSupplierInjector({
     let lastOutputTokens = 0
     let totalGenMs = 0
     let hasUsage = false
+    let knownCacheInputTokens = 0
     let turnCallStartAt = 0
     let turnFirstTokenAt = 0
     let resolvedProviderForMetrics = null
@@ -750,6 +751,7 @@ export function createSupplierInjector({
       sumOutputTokens += out
       sumCachedTokens += cached
       sumReasoningTokens += reas
+      if (!u.cacheUnknown) knownCacheInputTokens += inp
       if (inp > 0) lastInputTokens = inp
       if (out > 0) lastOutputTokens = out
     }
@@ -760,8 +762,8 @@ export function createSupplierInjector({
       const contextPct = contextWindow > 0 && contextTokens > 0
         ? Math.round((contextTokens / contextWindow) * 1000) / 10
         : 0
-      const cacheHitPct = sumInputTokens > 0
-        ? Math.min(100, Math.round((sumCachedTokens / sumInputTokens) * 1000) / 10)
+      const cacheHitPct = knownCacheInputTokens > 0
+        ? Math.min(100, Math.round((sumCachedTokens / knownCacheInputTokens) * 1000) / 10)
         : null
       const elapsedSec = Math.max(0.05, (totalGenMs || Math.max(1, Date.now() - reqState.startedAt)) / 1000)
       const tokPerSec = sumOutputTokens > 0
