@@ -31,7 +31,8 @@ description: 混合与直连 `/teamwork` 多智能体团队协作工作流：支
 1. **由主力模型亲自担任 Team Lead**（不要盲目交给封闭内置 `teamwork` 子智能体，否则无法按用户指认调度内部工人）。
 2. **需求访谈与分工确认**：未带 `[skip-interview]` 且需求存在范围或分工歧义时，先做 1 轮极简访谈（2–4 个关键问题 + 拟定角色与模型分工表）；带 `[skip-interview]` 或需求已明确则直接进入派单。
 3. **同轮并发派单**：
-   - 内部工人用 `supplier_agent_start` 并发拉起（只读调研/审计 `mode: "read_only"`；写代码 `mode: "workspace_write"` + `isolateWorktree: true` + 按需 `allowCommands: true`，互不重叠文件范围）；
+   - 所有 `supplier_*` 工具须通过 `call_mcp_tool`（`ServerName: "agy-supplier-models_supplier_models"`）调用，勿裸写工具名；
+   - 内部工人用 `supplier_agent_start` 并发拉起（只读调研/审计 `mode: "read_only"`；写代码 `mode: "workspace_write"` + `isolateWorktree: true` + 按需 `allowCommands: true`，互不重叠文件范围）；**省略 `timeoutMs` 与 `maxTurns`** 以继承默认 30 分钟预算、180s 活跃度滑动超时与控制台轮次设置，切勿手动传 `180000` 短超时；
    - 必要时可与原生 `invoke_subagent` 并行互补。
-4. **等待、返工与盲评**：用 `supplier_agent_wait` 收集结果，不达标用 `supplier_agent_continue` 在原 worktree 返工，高风险改动可用 `supplier_parallel` 交叉复核。
+4. **等待、异步返工与盲评**：用 `supplier_agent_wait`（默认 120s、上限 150s 防 3 分钟 MCP 宿主超时；返回 `timedOut: true` 时直接再次 wait `stillRunningIds`）收集结果；批量续跑或返工多个工人时务必传 `supplier_agent_continue({ sessionId, prompt, async: true })` 并行唤醒后再统一 wait；高风险改动可用 `supplier_parallel` 交叉复核。
 5. **先预检后合入**：对每个写工人先调 `supplier_agent_merge({ sessionId, dryRun: true })`，无冲突再 `dryRun: false, cleanup: true` 落盘回主工作区，最后在主工作区运行完整测试验收。

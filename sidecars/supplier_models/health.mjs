@@ -5,6 +5,7 @@ import { dirname, join } from 'node:path'
 const MAX_HEALTH_ENTRIES = 200
 const DEFAULT_COOLDOWN_MS = 300_000
 const CONSECUTIVE_ERR_COOLDOWN_MS = 120_000
+export const MAX_HEALTH_LATENCY_SAMPLE_MS = 120_000
 
 export function defaultHealthStore() {
   return process.env.AGY_SUPPLIER_HEALTH_STORE
@@ -85,8 +86,10 @@ export function recordSuccess(ref, latencyMs, storePath = defaultHealthStore()) 
   if (!ref) return null
   const store = loadHealthStore(storePath)
   const prev = store[ref] || {}
-  const ms = Math.max(0, Math.round(Number(latencyMs) || 0))
-  const ewmaMs = prev.ewmaMs ? Math.round(prev.ewmaMs * 0.7 + ms * 0.3) : ms
+  const rawMs = Math.max(0, Math.round(Number(latencyMs) || 0))
+  const ms = Math.min(rawMs, MAX_HEALTH_LATENCY_SAMPLE_MS)
+  const prevEwma = prev.ewmaMs ? Math.min(Number(prev.ewmaMs) || 0, MAX_HEALTH_LATENCY_SAMPLE_MS) : 0
+  const ewmaMs = prevEwma ? Math.round(prevEwma * 0.7 + ms * 0.3) : ms
   store[ref] = {
     status: 'ok',
     latencyMs: ms,
@@ -148,6 +151,30 @@ export function resetHealth(ref = '', storePath = defaultHealthStore()) {
   const store = loadHealthStore(storePath)
   delete store[ref]
   return saveHealthStore(store, storePath, { replace: true })
+}
+
+export function pruneOrphanHealthEntries(catalog = [], storePath = defaultHealthStore()) {
+  const activeProviderIds = new Set(
+    (Array.isArray(catalog) ? catalog : [])
+      .map(p => String(p?.id || '').trim())
+      .filter(Boolean),
+  )
+  if (!activeProviderIds.size) return { removed: 0, store: loadHealthStore(storePath) }
+  const store = loadHealthStore(storePath)
+  let removed = 0
+  for (const ref of Object.keys(store)) {
+    const sep = ref.indexOf('::')
+    if (sep <= 0) continue
+    const pid = ref.slice(0, sep)
+    if (!activeProviderIds.has(pid)) {
+      delete store[ref]
+      removed++
+    }
+  }
+  if (removed > 0) {
+    return { removed, store: saveHealthStore(store, storePath, { replace: true }) }
+  }
+  return { removed: 0, store }
 }
 
 export function normalizeFamily(modelName) {

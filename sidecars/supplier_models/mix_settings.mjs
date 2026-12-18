@@ -339,6 +339,32 @@ export function saveMixConfig(patch = {}, storePath = defaultMixStore(), { ruleP
   return next
 }
 
+export function pruneOrphanMixSettings(catalog = [], storePath = defaultMixStore()) {
+  const activeProviderIds = new Set(
+    (Array.isArray(catalog) ? catalog : [])
+      .map(p => String(p?.id || '').trim())
+      .filter(Boolean),
+  )
+  if (!activeProviderIds.size || !existsSync(storePath)) return { removed: 0 }
+  const cur = loadMixConfig(storePath)
+  const cw = cur.contextWindows && typeof cur.contextWindows === 'object' ? cur.contextWindows : null
+  if (!cw) return { removed: 0 }
+  const nextCw = {}
+  let removed = 0
+  for (const [k, v] of Object.entries(cw)) {
+    const sep = k.indexOf('::')
+    if (sep > 0 && !activeProviderIds.has(k.slice(0, sep))) {
+      removed++
+      continue
+    }
+    nextCw[k] = v
+  }
+  if (removed > 0) {
+    saveMixConfig({ contextWindows: nextCw }, storePath, { skipRuleSync: true })
+  }
+  return { removed }
+}
+
 export function buildMixPolicyMessage(mixConfig, catalog = loadCatalog(), healthData = loadHealthStore()) {
   const cfg = normalizeMixConfig(mixConfig)
   if (!cfg.blindReviewMix && !cfg.swarmMix && !cfg.teamworkMix) return ''
@@ -423,6 +449,7 @@ export function buildMixPolicyMessage(mixConfig, catalog = loadCatalog(), health
       lines.push(`  - 【直连默认团队总管】${cfg.teamworkLead}（聊天框直连 /teamwork 时默认使用，可被 \`[lead=...]\` 覆盖）。`)
     }
   }
+  lines.push('MCP 调用护栏：调用 `supplier_*` 工具必须通过 `call_mcp_tool`（ServerName=`"agy-supplier-models_supplier_models"`）；多文件审查/开发请用 `supplier_agent_start` 并省略 `timeoutMs` 与 `maxTurns`（默认 30 分钟+180s 活跃滑动超时+软收尾，切勿传 180000 短超时）；`supplier_agent_wait` 单次最长 150s，若 `timedOut=true` 直接再次 wait；批量续跑多个工人务必传 `supplier_agent_continue({ ..., async: true })` 后统一 wait。')
   lines.push('防套娃约束：若当前你本身已处于单轮受委派子任务或无 MCP 工具的精简环境，请直接完成本职工作，勿做无意义递归调用。')
   return lines.join('\n')
 }

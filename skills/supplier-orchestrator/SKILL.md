@@ -20,13 +20,14 @@ description: 混合 Orchestrator 编排工作流：由 Antigravity 原生主力�
   - **LabVIEW / 外部 MCP 子任务**：可通过 `mcpServers: ["labview"]`（或省略以继承控制台默认配置）让子智能体直接调用 `labview-mcp`（内置 `mcp_list_tools` / `mcp_tool_schema` / `mcp_call_tool` 懒加载桥接，单次 MCP 调用最长 15 分钟，任务总超时最高 60 分钟）；涉及同一 LabVIEW IDE 实例的写操作建议串行派发以避免 ActiveX 争抢。
 
 ### 2. 同轮并发派单（`supplier_agent_start`）
-- 在同一轮工具调用中并发发起多个 `supplier_agent_start`，为每个工人指定清晰的 `role`（例如 `"API Worker"`、`"Test Worker"`、`"Security Auditor"`），便于在右侧控制台实时跟踪轮次和状态：
+- 在同一轮工具调用中通过 `call_mcp_tool`（`ServerName: "agy-supplier-models_supplier_models"`）并发发起多个 `supplier_agent_start`，为每个工人指定清晰的 `role`（例如 `"API Worker"`、`"Test Worker"`、`"Security Auditor"`），便于在右侧控制台实时跟踪轮次和状态：
   - `cwd` 传入目标 Git 仓库绝对路径；
+  - 默认省略 `timeoutMs` 与 `maxTurns`（自动使用 30 分钟上限 + 180s 活跃滑动超时 + 软超时收尾，切勿传 180000 短超时）；
   - 开启 `isolateWorktree: true` 时，插件会为每个工人创建独立的 `git worktree`，互不干扰且不污染主工作区。
 
 ### 3. 批量等待与局部返工（`supplier_agent_wait` / `continue` / `cancel`）
-- 调用 `supplier_agent_wait({ sessionIds: [...], waitAll: true })` 批量等待结果（长任务也可设 `waitAll: false` 先处理先完成的工人）。
-- 若某个工人未完全达标，使用 `supplier_agent_continue({ sessionId, prompt })` 在同一隔离 worktree 内继续返工修复；若某工人跑偏或超时卡死，调用 `supplier_agent_cancel({ sessionId, cleanupWorktree: true })` 中止。
+- 调用 `supplier_agent_wait({ sessionIds: [...], waitAll: true })` 批量等待结果（默认等待 120s、上限 150s 以避开 3 分钟 MCP 客户端超时；若返回 `timedOut: true` 且 `stillRunningIds` 非空，直接再次调用继续等待即可；长任务也可设 `waitAll: false` 先处理先完成的工人）。
+- 若某个工人未完全达标，使用 `supplier_agent_continue({ sessionId, prompt })` 在同一隔离 worktree 内继续返工修复；**若同时续跑 ≥2 个工人，务必传 `async: true` 并行唤醒再用一次 `supplier_agent_wait` 收集**，避免同步调用串行超时；若某工人跑偏或卡死，调用 `supplier_agent_cancel({ sessionId, cleanupWorktree: true })` 中止。
 
 ### 4. 可选交叉盲评验收（`supplier_parallel`）
 - 对高风险改动或架构决策，可抽选 2 个未参与编写该模块的第三方模型，调用 `supplier_parallel` 审查收集到的 `fileDiffs` 与测试证据，再由你综合裁决。

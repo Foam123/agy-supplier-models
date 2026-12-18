@@ -730,7 +730,7 @@ describe('provider.mjs resolveModelRef and agent.mjs 4-protocol tool loops', () 
       })
       assert.equal(contRes.status, 'completed')
       assert.equal(contRes.autoContinues, 1)
-      assert.equal(contRes.answer, 'Part 2 complete; sawContinue=true')
+      assert.equal(contRes.answer, 'Part 1...Part 2 complete; sawContinue=true')
     } finally {
       clearMemorySessionsForTest()
       fs.rmSync(tmp, { recursive: true, force: true })

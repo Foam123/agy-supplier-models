@@ -50,10 +50,35 @@ export function defaultAuditLog() {
     || path.join(homedir(), '.gemini', 'antigravity', 'plugin_data', 'agy-supplier-models', 'command-audit.jsonl')
 }
 
+const MAX_AUDIT_LOG_BYTES = 2 * 1024 * 1024
+const KEEP_AUDIT_LOG_LINES = 1000
+let auditWriteCount = 0
+
+export function rotateAuditLogIfNeeded(auditLog = defaultAuditLog(), {
+  maxBytes = MAX_AUDIT_LOG_BYTES,
+  keepLines = KEEP_AUDIT_LOG_LINES,
+} = {}) {
+  try {
+    if (!existsSync(auditLog)) return false
+    const st = statSync(auditLog)
+    if (st.size <= maxBytes) return false
+    const lines = readFileSync(auditLog, 'utf8').split(/\r?\n/).filter(Boolean)
+    const trimmed = `${lines.slice(-keepLines).join('\n')}\n`
+    writeFileSync(auditLog, trimmed, 'utf8')
+    return true
+  } catch {
+    return false
+  }
+}
+
 function appendCommandAudit(entry, auditLog = defaultAuditLog()) {
   try {
     mkdirSync(path.dirname(auditLog), { recursive: true })
     appendFileSync(auditLog, `${JSON.stringify(entry)}\n`, 'utf8')
+    auditWriteCount++
+    if (auditWriteCount % 50 === 0) {
+      rotateAuditLogIfNeeded(auditLog)
+    }
   } catch {}
 }
 

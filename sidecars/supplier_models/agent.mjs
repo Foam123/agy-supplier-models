@@ -26,8 +26,52 @@ export const REVIEW_PROTOCOL_RUBRIC = [
 ].join('\n')
 
 export const AUTO_CONTINUE_PROMPT = '刚才上游流式连接中断（可能是单次输出过长触发网关截断）。请基于当前会话已保存的上下文接着上一步继续完成剩余任务；若需写入体积较大的文件（如长 HTML/SVG/长源码），请先用 write 写入基础骨架，再用 edit 工具分 2~3 次分段补全，避免单次超长输出再次断流。'
+export const DEFAULT_AGENT_TIMEOUT_MS = 1_800_000
+export const DEFAULT_AGENT_IDLE_TIMEOUT_MS = 180_000
 const MAX_AUTO_CONTINUES = 3
 const DEFAULT_RETRY_BACKOFFS_MS = Object.freeze([2500, 6000, 12000])
+
+export function buildLengthContinuePrompt(previousText = '') {
+  const trimmed = String(previousText || '').trimEnd()
+  if (!trimmed) return AUTO_CONTINUE_PROMPT
+  const tail = trimmed.slice(-140)
+  return [
+    '刚才上游流式连接中断（上一条回复因达到单次输出长度上限被截断）。严禁从头重写标题、前言或任何已经输出过的内容！',
+    '请严格紧接以下末尾锚点之后的下一个字符直接继续输出剩余部分（不要重复锚点本身，也不要重新总结前文）：',
+    '<<<',
+    tail,
+    '>>>',
+  ].join('\n')
+}
+
+export function stitchContinuationText(existing = '', next = '') {
+  const prev = String(existing || '')
+  const curr = String(next || '')
+  if (!prev) return curr
+  if (!curr) return prev
+  // Guard against models that ignored the anti-repeat prompt and rewrote the whole document from the exact same heading.
+  if (prev.length >= 200) {
+    const firstPrevLine = prev.split(/\r?\n/).map(s => s.trim()).find(Boolean) || ''
+    const firstCurrLine = curr.split(/\r?\n/).map(s => s.trim()).find(Boolean) || ''
+    if (firstPrevLine.length >= 12 && firstPrevLine === firstCurrLine && curr.length >= prev.length * 0.7) {
+      return curr.length >= prev.length ? curr : prev
+    }
+  }
+  const maxOverlap = Math.min(240, prev.length, curr.length)
+  for (let len = maxOverlap; len >= 6; len--) {
+    if (prev.endsWith(curr.slice(0, len))) {
+      return prev + curr.slice(len)
+    }
+  }
+  return prev + curr
+}
+
+export function isLocalBudgetTimeoutError(error, reasonText = '') {
+  if (error?.isLocalBudgetTimeout) return true
+  const msg = String(reasonText || error?.message || error || '')
+  if (/空闲超时/.test(msg)) return false
+  return /子 Agent (?:运行超时|达到总运行时间上限)/.test(msg)
+}
 
 export function isAgentFallbackEligible(errorText) {
   return /\b(?:404|429|500|502|503|504)\b|not_found_error|model_not_found|unrecognized_model|switched off|is not served|no_available_account|冷却|rate[ _-]?limit|overloaded/i.test(String(errorText || ''))
@@ -187,10 +231,15 @@ export function diffWorkspaceSnapshots(beforeSnap, afterSnap) {
 }
 
 const MAX_SESSIONS = 30
+const MAX_SESSIONS_TOTAL_BYTES = 25 * 1024 * 1024
+const MAX_SESSION_AGE_MS = 7 * 86_400_000
+const MIN_SESSIONS_KEEP = 8
+const SESSION_GC_INTERVAL_MS = 60_000
 const sessions = new Map()
 const runningTasks = new Map()
 const sessionSummaryCache = new Map()
 const sessionActivityListeners = new Map()
+const lastSessionGcAt = new Map()
 
 export function subscribeSessionActivity(sessionId, listener) {
   const id = String(sessionId || '').trim()
@@ -278,6 +327,55 @@ export function clearMemorySessionsForTest() {
   runningTasks.clear()
   sessionSummaryCache.clear()
   sessionActivityListeners.clear()
+  lastSessionGcAt.clear()
+}
+
+export function pruneStaleSessionFiles(sessionsDir = defaultSessionsDir(), {
+  maxSessions = MAX_SESSIONS,
+  maxTotalBytes = MAX_SESSIONS_TOTAL_BYTES,
+  maxAgeMs = MAX_SESSION_AGE_MS,
+  minKeep = MIN_SESSIONS_KEEP,
+  preserveId = '',
+  now = Date.now(),
+} = {}) {
+  let deleted = 0
+  try {
+    if (!existsSync(sessionsDir)) return 0
+    const entries = readdirSync(sessionsDir)
+      .filter(f => f.endsWith('.json'))
+      .map(f => {
+        const full = path.join(sessionsDir, f)
+        const id = f.slice(0, -5)
+        try {
+          const st = statSync(full)
+          return { full, id, mtime: st.mtimeMs, size: st.size }
+        } catch {
+          return { full, id, mtime: 0, size: 0 }
+        }
+      })
+      .sort((a, b) => b.mtime - a.mtime)
+
+    const isProtected = e => e.id === preserveId || runningTasks.has(e.id)
+    const kept = []
+    let totalBytes = 0
+    for (let i = 0; i < entries.length; i++) {
+      const e = entries[i]
+      const mustKeep = isProtected(e)
+      const overCount = i >= maxSessions
+      const overAge = maxAgeMs > 0 && i >= minKeep && e.mtime > 0 && (now - e.mtime) > maxAgeMs
+      const overBytes = maxTotalBytes > 0 && kept.length >= minKeep && (totalBytes + e.size) > maxTotalBytes
+      if (!mustKeep && (overCount || overAge || overBytes)) {
+        try {
+          unlinkSync(e.full)
+          deleted++
+        } catch {}
+      } else {
+        kept.push(e)
+        totalBytes += e.size
+      }
+    }
+  } catch {}
+  return deleted
 }
 
 function sessionFilePath(sessionsDir, sessionId) {
@@ -345,15 +443,11 @@ function persistSession(session, sessionsDir = defaultSessionsDir()) {
       try { unlinkSync(tmp) } catch {}
       writeFileSync(file, payload, 'utf8')
     }
-    const entries = readdirSync(sessionsDir)
-      .filter(f => f.endsWith('.json'))
-      .map(f => {
-        const full = path.join(sessionsDir, f)
-        try { return { full, mtime: statSync(full).mtimeMs } } catch { return { full, mtime: 0 } }
-      })
-      .sort((a, b) => b.mtime - a.mtime)
-    for (const stale of entries.slice(MAX_SESSIONS)) {
-      try { unlinkSync(stale.full) } catch {}
+    const now = Date.now()
+    const lastGc = lastSessionGcAt.get(sessionsDir) || 0
+    if (session.status !== 'running' || (now - lastGc) >= SESSION_GC_INTERVAL_MS) {
+      lastSessionGcAt.set(sessionsDir, now)
+      pruneStaleSessionFiles(sessionsDir, { preserveId: session.id, now })
     }
   } catch {}
 }
@@ -575,7 +669,9 @@ export function resolveWorkerTurnLimit(rawMaxTurns, mixCfg = null) {
 
 async function executeLoop(session, {
   maxTurns,
-  timeoutMs = 300_000,
+  timeoutMs = DEFAULT_AGENT_TIMEOUT_MS,
+  idleTimeoutMs = DEFAULT_AGENT_IDLE_TIMEOUT_MS,
+  softWrapReserveMs,
   providers,
   onProgress,
   onActivity,
@@ -591,7 +687,14 @@ async function executeLoop(session, {
   let turnLimit = resolveWorkerTurnLimit(maxTurns)
   const isUnlimited = () => turnLimit === -1
   const turnLabel = t => (isUnlimited() ? `${t}/∞` : `${t}/${turnLimit}`)
-  const deadlineMs = Math.max(5000, Math.min(3_600_000, Math.floor(Number(timeoutMs) || 300_000)))
+  const deadlineMs = Math.max(5000, Math.min(3_600_000, Math.floor(Number(timeoutMs) || DEFAULT_AGENT_TIMEOUT_MS)))
+  const effectiveIdleMs = idleTimeoutMs === 0
+    ? 0
+    : Math.max(500, Math.min(deadlineMs, Math.floor(Number(idleTimeoutMs) || DEFAULT_AGENT_IDLE_TIMEOUT_MS)))
+  const wrapReserve = softWrapReserveMs !== undefined
+    ? Math.max(0, Math.min(Math.floor(deadlineMs * 0.5), Math.floor(Number(softWrapReserveMs) || 0)))
+    : (deadlineMs >= 60_000 ? Math.min(45_000, Math.floor(deadlineMs * 0.2)) : 0)
+  const softDeadlineAt = wrapReserve > 0 ? (startedAt + deadlineMs - wrapReserve) : 0
   const controller = externalController || new AbortController()
   let unlinkExternalSignal = null
   if (externalSignal) {
@@ -603,10 +706,26 @@ async function executeLoop(session, {
       unlinkExternalSignal = () => externalSignal.removeEventListener('abort', onExternalAbort)
     }
   }
-  const timer = setTimeout(() => controller.abort(new Error(`子 Agent 运行超时（${Math.round(deadlineMs / 1000)} 秒）`)), deadlineMs)
+  const timer = setTimeout(() => {
+    const err = new Error(`子 Agent 达到总运行时间上限（${Math.round(deadlineMs / 1000)} 秒）`)
+    err.isLocalBudgetTimeout = true
+    controller.abort(err)
+  }, deadlineMs)
   timer.unref?.()
+  let idleTimer = null
+  const touchIdleTimer = () => {
+    if (effectiveIdleMs <= 0 || controller.signal.aborted) return
+    if (idleTimer) clearTimeout(idleTimer)
+    idleTimer = setTimeout(() => {
+      if (controller.signal.aborted) return
+      controller.abort(new Error(`子 Agent 空闲超时（${Math.round(effectiveIdleMs / 1000)} 秒无新进展）`))
+    }, effectiveIdleMs)
+    idleTimer.unref?.()
+  }
+  touchIdleTimer()
   let lastActivityNotifiedAt = 0
   const emitActivity = (force = false) => {
+    touchIdleTimer()
     const now = Date.now()
     if (!force && now - lastActivityNotifiedAt < 200) return
     lastActivityNotifiedAt = now
@@ -616,9 +735,11 @@ async function executeLoop(session, {
   const reasoningParts = []
   let turnsUsed = 0
   let lastText = ''
+  let stitchedAnswer = ''
   let lastToolSig = ''
   let repeatToolCount = 0
   let loopStopReason = ''
+  let stoppedBySoftTimeout = false
   let autoContinueCount = 0
   const retryLimit = Math.max(0, Math.min(5, Math.floor(Number(maxAutoContinues) ?? MAX_AUTO_CONTINUES)))
   const backoffs = Array.isArray(retryBackoffsMs) && retryBackoffsMs.length ? retryBackoffsMs : DEFAULT_RETRY_BACKOFFS_MS
@@ -838,6 +959,11 @@ async function executeLoop(session, {
 
   try {
     for (let turn = 1; isUnlimited() || turn <= turnLimit; turn++) {
+      if (turn > 1 && softDeadlineAt > 0 && Date.now() >= softDeadlineAt && !controller.signal.aborted) {
+        stoppedBySoftTimeout = true
+        loopStopReason = `已接近总运行时间上限（${Math.round(deadlineMs / 1000)} 秒），自动转入无工具最终汇总`
+        break
+      }
       turnsUsed = turn
       session.currentTurn = turn
       session.live = {
@@ -874,7 +1000,7 @@ async function executeLoop(session, {
             reasoning: session.reasoning,
             tools: session.executor.definitions,
             signal: controller.signal,
-            idleTimeoutMs: Math.min(120_000, deadlineMs),
+            idleTimeoutMs: effectiveIdleMs > 0 ? Math.min(effectiveIdleMs, deadlineMs) : Math.min(240_000, deadlineMs),
             providers,
             onUsage: u => {
               recordUsage(u)
@@ -969,8 +1095,10 @@ async function executeLoop(session, {
       }
 
       if (!res.toolCalls.length && isLengthTruncated && autoContinueCount < retryLimit && !controller.signal.aborted) {
+        stitchedAnswer = stitchContinuationText(stitchedAnswer, res.text || '')
+        if (stitchedAnswer) lastText = stitchedAnswer
         appendAssistantFinal(session, res)
-        appendUserMessageToProtocol(session.protocol, session.protocolMessages, AUTO_CONTINUE_PROMPT)
+        appendUserMessageToProtocol(session.protocol, session.protocolMessages, buildLengthContinuePrompt(res.text || stitchedAnswer))
         autoContinueCount++
         if (!isUnlimited() && turn >= turnLimit && turnLimit < 200) {
           turnLimit++
@@ -979,18 +1107,20 @@ async function executeLoop(session, {
         onProgress?.({
           progress: turn,
           total: isUnlimited() ? turn : turnLimit,
-          message: `第 ${turnLabel(turn)} 轮输出触发长度截断，正在同会话第 ${autoContinueCount}/${retryLimit} 次自动续写`,
+          message: `第 ${turnLabel(turn)} 轮输出触发长度截断，正在同会话第 ${autoContinueCount}/${retryLimit} 次锚点续写`,
         })
         flushLivePersist()
         continue
       }
 
       if (!res.toolCalls.length) {
+        const finalAnswer = stitchedAnswer ? stitchContinuationText(stitchedAnswer, res.text || '') : (res.text || '')
+        lastText = finalAnswer
         appendAssistantFinal(session, res)
         await runWorkspaceAudit()
         session.status = 'completed'
         session.live = null
-        session.lastAnswer = res.text
+        session.lastAnswer = finalAnswer
         flushLivePersist()
         const fullReasoning = reasoningParts.join('\n\n')
         return {
@@ -999,7 +1129,7 @@ async function executeLoop(session, {
           ref: session.ref,
           ...(session.fallbackFrom ? { fallbackFrom: session.fallbackFrom } : {}),
           status: 'completed',
-          answer: res.text,
+          answer: finalAnswer,
           ...(includeReasoning ? { reasoning: fullReasoning } : {}),
           reasoningChars: fullReasoning.length,
           turns: turnsUsed,
@@ -1013,6 +1143,7 @@ async function executeLoop(session, {
           ms: Date.now() - startedAt,
         }
       }
+      stitchedAnswer = ''
 
       const activeTools = res.toolCalls.map((tc, idx) => ({
         id: tc.id || `t_${turn}_${idx}`,
@@ -1068,6 +1199,11 @@ async function executeLoop(session, {
         loopStopReason = '检测到连续重复工具调用，已进入最终汇总。'
         break
       }
+      if (softDeadlineAt > 0 && Date.now() >= softDeadlineAt && !controller.signal.aborted) {
+        stoppedBySoftTimeout = true
+        loopStopReason = `已接近总运行时间上限（${Math.round(deadlineMs / 1000)} 秒），自动转入无工具最终汇总`
+        break
+      }
     }
 
     const cancelFlag = cancelFlagPath(sessionsDir, session.id)
@@ -1116,7 +1252,14 @@ async function executeLoop(session, {
     }
 
     await runWorkspaceAudit()
-    session.status = 'max_turns'
+    const softWrapSucceeded = stoppedBySoftTimeout && Boolean(lastText && lastText.trim())
+    if (stoppedBySoftTimeout) {
+      const merged = Array.isArray(session.guardrailWarnings) ? [...session.guardrailWarnings] : []
+      const note = `已接近总运行时间上限（${Math.round(deadlineMs / 1000)} 秒），已触发优雅收尾汇总`
+      if (!merged.includes(note)) merged.push(note)
+      session.guardrailWarnings = merged
+    }
+    session.status = softWrapSucceeded ? 'completed' : 'max_turns'
     session.live = null
     session.lastAnswer = lastText
     flushLivePersist()
@@ -1127,7 +1270,8 @@ async function executeLoop(session, {
       ...(session.role ? { role: session.role } : {}),
       ref: session.ref,
       ...(session.fallbackFrom ? { fallbackFrom: session.fallbackFrom } : {}),
-      status: 'max_turns',
+      status: session.status,
+      ...(stoppedBySoftTimeout ? { timedOutWrapUp: true } : {}),
       answer: lastText || fallbackMsg,
       ...(includeReasoning ? { reasoning: fullReasoning } : {}),
       reasoningChars: fullReasoning.length,
@@ -1144,10 +1288,14 @@ async function executeLoop(session, {
   } catch (error) {
     const reasonText = String(controller.signal.reason?.message || error?.message || error || '')
     const isCancelled = controller.signal.aborted && (reasonText.includes('取消') || reasonText.includes('用户停止'))
+    const isBudgetTimeout = controller.signal.aborted && isLocalBudgetTimeoutError(controller.signal.reason || error, reasonText)
     session.status = isCancelled ? 'cancelled' : 'error'
     session.live = null
     session.lastError = redactText(reasonText, providers)
-    if (!isCancelled) {
+    if (stitchedAnswer || lastText) {
+      session.lastAnswer = stitchedAnswer || lastText
+    }
+    if (!isCancelled && !isBudgetTimeout) {
       recordFailure(session.ref, session.lastError, healthStore)
     }
     flushLivePersist()
@@ -1168,6 +1316,7 @@ async function executeLoop(session, {
     throw new Error(session.lastError)
   } finally {
     if (livePersistTimer) clearTimeout(livePersistTimer)
+    if (idleTimer) clearTimeout(idleTimer)
     clearInterval(cancelPollTimer)
     clearTimeout(timer)
     unlinkExternalSignal?.()
@@ -1332,7 +1481,9 @@ export async function runSupplierAgent({
   reasoning = '',
   system = '',
   maxTurns,
-  timeoutMs = 300_000,
+  timeoutMs = DEFAULT_AGENT_TIMEOUT_MS,
+  idleTimeoutMs = DEFAULT_AGENT_IDLE_TIMEOUT_MS,
+  softWrapReserveMs,
   includeReasoning = false,
   sessionId,
   conversationId,
@@ -1370,7 +1521,7 @@ export async function runSupplierAgent({
     worktreesDir,
     auditLog,
   })
-  return executeLoop(session, { maxTurns, timeoutMs, providers, onProgress, onActivity, signal, includeReasoning, healthStore, sessionsDir, retryBackoffsMs, maxAutoContinues })
+  return executeLoop(session, { maxTurns, timeoutMs, idleTimeoutMs, softWrapReserveMs, providers, onProgress, onActivity, signal, includeReasoning, healthStore, sessionsDir, retryBackoffsMs, maxAutoContinues })
 }
 
 export async function startSupplierAgent({
@@ -1389,7 +1540,9 @@ export async function startSupplierAgent({
   reasoning = '',
   system = '',
   maxTurns,
-  timeoutMs = 300_000,
+  timeoutMs = DEFAULT_AGENT_TIMEOUT_MS,
+  idleTimeoutMs = DEFAULT_AGENT_IDLE_TIMEOUT_MS,
+  softWrapReserveMs,
   includeReasoning = false,
   sessionId,
   conversationId,
@@ -1432,6 +1585,8 @@ export async function startSupplierAgent({
   const promise = executeLoop(session, {
     maxTurns,
     timeoutMs,
+    idleTimeoutMs,
+    softWrapReserveMs,
     providers,
     onProgress,
     onActivity,
@@ -1680,7 +1835,10 @@ export async function continueSupplierAgent({
   sessionId,
   prompt,
   maxTurns,
-  timeoutMs = 300_000,
+  timeoutMs = DEFAULT_AGENT_TIMEOUT_MS,
+  idleTimeoutMs = DEFAULT_AGENT_IDLE_TIMEOUT_MS,
+  softWrapReserveMs,
+  async: runAsync = false,
   includeReasoning = false,
   providers = loadCatalog(),
   onProgress,
@@ -1692,13 +1850,19 @@ export async function continueSupplierAgent({
 }) {
   const session = hydrateSession(sessionId, { sessionsDir, providers, auditLog })
   if (!session) throw new Error(`subagent session not found: ${sessionId}`)
+  if (runningTasks.has(session.id)) {
+    throw new Error(`子 Agent ${session.id} 仍在运行中，请先等待完成或取消后再续接`)
+  }
   const text = String(prompt || '').trim()
   if (!text) throw new Error('prompt 不能为空')
   appendUserMessageToProtocol(session.protocol, session.protocolMessages, text)
+  session.lastError = ''
   const controller = new AbortController()
   const promise = executeLoop(session, {
     maxTurns,
     timeoutMs,
+    idleTimeoutMs,
+    softWrapReserveMs,
     providers,
     onProgress,
     onActivity,
@@ -1708,6 +1872,29 @@ export async function continueSupplierAgent({
     healthStore,
     sessionsDir,
   })
+  if (runAsync) {
+    session.status = 'running'
+    session.updatedAt = Date.now()
+    persistSession(session, sessionsDir)
+    runningTasks.set(session.id, { promise: promise.catch(() => null), controller, startedAt: Date.now() })
+    return {
+      sessionId: session.id,
+      ...(session.role ? { role: session.role } : {}),
+      ref: session.ref,
+      ...(session.fallbackFrom ? { fallbackFrom: session.fallbackFrom } : {}),
+      status: 'running',
+      cwd: session.cwd,
+      mode: session.mode,
+      allowExternalPaths: session.allowExternalPaths,
+      ...(session.mcpServers?.length ? { mcpServers: session.mcpServers } : {}),
+      isolated: Boolean(session.worktree),
+      ...(session.worktree ? {
+        worktreePath: session.worktree.worktreePath,
+        baseCommit: session.worktree.baseCommit,
+        hasDirtyMain: Boolean(session.worktree.hasDirtyMain),
+      } : {}),
+    }
+  }
   runningTasks.set(session.id, { promise: promise.catch(() => null), controller, startedAt: Date.now() })
   try {
     return await promise

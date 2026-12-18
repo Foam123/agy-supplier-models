@@ -14,13 +14,17 @@ import {
   waitSupplierAgents,
 } from './agent.mjs'
 import { CONSOLE_APP_URI, renderConsoleAppHtml } from './console_app.mjs'
-import { defaultHealthStore, isCoolingDown, loadHealthStore, pickFallbackModel, recordFailure, recordSuccess, resetHealth } from './health.mjs'
+import { defaultHealthStore, isCoolingDown, loadHealthStore, pickFallbackModel, pruneOrphanHealthEntries, recordFailure, recordSuccess, resetHealth } from './health.mjs'
 import { defaultMcpBridge, discoverMcpServers, publicMcpCatalog } from './mcp_bridge.mjs'
-import { loadActiveConversation, loadActiveWorkspace, loadMixConfig, normalizeConversationId, pickMixConfigPatch, resolveEffectivePermissions, saveMixConfig } from './mix_settings.mjs'
+import { loadActiveConversation, loadActiveWorkspace, loadMixConfig, normalizeConversationId, pickMixConfigPatch, pruneOrphanMixSettings, resolveEffectivePermissions, saveMixConfig } from './mix_settings.mjs'
 import { inferContextWindow, loadCatalog, probeModel, publicCatalog, redactText, resolveModelRef, streamCompletion } from './provider.mjs'
 
 const VERSION = JSON.parse(readFileSync(new URL('./package.json', import.meta.url), 'utf8')).version
 const DEFAULT_CALL_TIMEOUT_MS = 60_000
+const DEFAULT_MCP_WAIT_TIMEOUT_MS = 120_000
+const MAX_MCP_WAIT_TIMEOUT_MS = 150_000
+const DEFAULT_MCP_SYNC_AGENT_TIMEOUT_MS = 150_000
+const MAX_MCP_SYNC_AGENT_TIMEOUT_MS = 155_000
 const APP_ONLY_META = { ui: { visibility: ['app'] } }
 const CONSOLE_PANEL_META = {
   ui: { resourceUri: CONSOLE_APP_URI },
@@ -88,7 +92,7 @@ const TOOLS = [
   },
   {
     name: 'supplier_agent_run',
-    description: '启动带工具循环的第三方子 Agent（支持联网搜索 web_search/web_fetch、工作区文件/命令工具，以及通过 mcpServers 桥接调用 Antigravity 已安装的外部 MCP 服务如 labview/mnemon）。',
+    description: '同步运行带工具循环的第三方子 Agent（支持联网搜索、工作区文件/命令与外部 MCP 桥接）。因受 Antigravity 单次 MCP 调用 3 分钟硬上限约束，同步模式自动钳位在 155s 内并在到期前优雅收尾；多文件审查/长编码任务请优先使用 supplier_agent_start + supplier_agent_wait。',
     inputSchema: {
       type: 'object',
       properties: {
@@ -104,7 +108,7 @@ const TOOLS = [
         reasoning: { type: 'string', enum: ['', 'off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'], description: '可选推理强度。' },
         system: { type: 'string', description: '可选覆盖默认系统提示词。' },
         maxTurns: { type: 'integer', description: '最大工具调用轮次（-1 表示不限，1-200；省略则继承控制台「工具轮次上限」设置）。' },
-        timeoutMs: { type: 'integer', description: '总超时毫秒数（5000-3600000，默认 300000）。' },
+        timeoutMs: { type: 'integer', description: '同步总超时毫秒数（5000-155000，默认 150000；长任务请改用 supplier_agent_start）。' },
         includeReasoning: { type: 'boolean', description: '是否返回完整思考流（默认 false）。' },
       },
       required: ['ref', 'task'],
@@ -112,14 +116,15 @@ const TOOLS = [
   },
   {
     name: 'supplier_agent_continue',
-    description: '基于已有 sessionId 续接第三方子 Agent 会话（支持跨进程恢复持久化的历史会话与已挂载 MCP）。',
+    description: '基于已有 sessionId 续接第三方子 Agent 会话（支持跨进程恢复持久化的历史会话与已挂载 MCP）。批量续跑多个工人或长任务返工时，强烈建议传 async: true（立即在后台并行续跑，再用一次 supplier_agent_wait 统一收集），避免同步调用串行卡满 3 分钟 MCP 超时。',
     inputSchema: {
       type: 'object',
       properties: {
-        sessionId: { type: 'string', description: 'supplier_agent_run 返回的 sessionId。' },
+        sessionId: { type: 'string', description: 'supplier_agent_run / supplier_agent_start 返回的 sessionId。' },
         prompt: { type: 'string', description: '追加指令或返工要求。' },
+        async: { type: 'boolean', description: 'true 时立即在后台异步续跑并返回 running（默认 false 同步等待）；续跑 ≥2 个工人时务必设为 true 并配合 supplier_agent_wait。' },
         maxTurns: { type: 'integer', description: '本轮最大工具轮次（-1 表示不限，1-200；省略则继承控制台「工具轮次上限」设置）。' },
-        timeoutMs: { type: 'integer', description: '本轮超时毫秒数（5000-3600000，默认 300000）。' },
+        timeoutMs: { type: 'integer', description: '本轮超时毫秒数（async=true 默认 1800000 即 30 分钟，上限 3600000；async=false 默认 150000 且上限 155000 以防 MCP 超时）。' },
         includeReasoning: { type: 'boolean', description: '是否返回完整思考流（默认 false）。' },
       },
       required: ['sessionId', 'prompt'],
@@ -155,7 +160,7 @@ const TOOLS = [
         reasoning: { type: 'string', enum: ['', 'off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'], description: '可选推理强度。' },
         system: { type: 'string', description: '可选覆盖默认系统提示词。' },
         maxTurns: { type: 'integer', description: '最大工具调用轮次（-1 表示不限，1-200；省略则继承控制台「工具轮次上限」设置）。' },
-        timeoutMs: { type: 'integer', description: '总超时毫秒数（5000-3600000，默认 300000）。' },
+        timeoutMs: { type: 'integer', description: '后台总运行时间上限毫秒数（5000-3600000，默认 1800000 即 30 分钟；内置 180s 活跃度空闲检测与软超时收尾，普通多文件任务请省略此项，切勿传 180000 等短超时）。' },
         includeReasoning: { type: 'boolean', description: '是否返回完整思考流（默认 false）。' },
       },
       required: ['ref', 'task'],
@@ -163,13 +168,13 @@ const TOOLS = [
   },
   {
     name: 'supplier_agent_wait',
-    description: '批量等待一个或多个异步启动的第三方子 Agent 完成并返回结果、修改文件与 fileDiffs（支持 waitAll 全部等待或任一完成即返回）。',
+    description: '批量等待一个或多个异步启动的第三方子 Agent 完成并返回结果、修改文件与 fileDiffs（支持 waitAll 全部等待或任一完成即返回）。单次等待自动钳位 ≤150 秒以避开 Antigravity MCP 客户端 3 分钟硬超时；若返回 timedOut=true 且仍有 stillRunningIds，直接再次调用本工具继续等待即可。',
     inputSchema: {
       type: 'object',
       properties: {
         sessionIds: { type: 'array', items: { type: 'string' }, description: '要等待的 sessionId 列表（1-12 个）。' },
         waitAll: { type: 'boolean', description: 'true 等待全部完成（默认），false 任一完成即返回。' },
-        timeoutMs: { type: 'integer', description: '最长等待毫秒数（1000-3600000，默认 300000）。' },
+        timeoutMs: { type: 'integer', description: '单次最长等待毫秒数（1000-150000，默认 120000；超过 150000 会自动钳位为 150000 防 MCP 客户端超时）。' },
       },
       required: ['sessionIds'],
     },
@@ -538,6 +543,10 @@ async function callTool(name, args = {}, { onProgress } = {}) {
     return cancelSupplierAgent(String(args.sessionId || ''))
   }
   if (name === 'supplier_list_models') {
+    if (providers.length > 0) {
+      try { pruneOrphanHealthEntries(providers, healthStore) } catch {}
+      try { pruneOrphanMixSettings(providers) } catch {}
+    }
     const healthMap = loadHealthStore(healthStore)
     const now = Date.now()
     const mixConfig = loadMixConfig()
@@ -642,8 +651,12 @@ async function callTool(name, args = {}, { onProgress } = {}) {
     }
   }
   if (name === 'supplier_agent_run') {
+    const syncTimeout = Number.isFinite(Number(args.timeoutMs)) && Number(args.timeoutMs) > 0
+      ? Math.max(5000, Math.min(MAX_MCP_SYNC_AGENT_TIMEOUT_MS, Math.floor(Number(args.timeoutMs))))
+      : DEFAULT_MCP_SYNC_AGENT_TIMEOUT_MS
     return runSupplierAgent({
       ...args,
+      timeoutMs: syncTimeout,
       allowExternalPaths: typeof args.allowExternalPaths === 'boolean' ? args.allowExternalPaths : undefined,
       autoFallback: args.autoFallback !== false,
       includeReasoning: Boolean(args.includeReasoning),
@@ -653,7 +666,21 @@ async function callTool(name, args = {}, { onProgress } = {}) {
     })
   }
   if (name === 'supplier_agent_continue') {
-    return continueSupplierAgent({ ...args, includeReasoning: Boolean(args.includeReasoning), providers, onProgress, healthStore })
+    const runAsync = Boolean(args.async)
+    const effectiveTimeout = runAsync
+      ? args.timeoutMs
+      : (Number.isFinite(Number(args.timeoutMs)) && Number(args.timeoutMs) > 0
+        ? Math.max(5000, Math.min(MAX_MCP_SYNC_AGENT_TIMEOUT_MS, Math.floor(Number(args.timeoutMs))))
+        : DEFAULT_MCP_SYNC_AGENT_TIMEOUT_MS)
+    return continueSupplierAgent({
+      ...args,
+      async: runAsync,
+      timeoutMs: effectiveTimeout,
+      includeReasoning: Boolean(args.includeReasoning),
+      providers,
+      onProgress,
+      healthStore,
+    })
   }
   if (name === 'supplier_agent_status') {
     if (args.sessionId) {
@@ -675,11 +702,23 @@ async function callTool(name, args = {}, { onProgress } = {}) {
     })
   }
   if (name === 'supplier_agent_wait') {
-    return waitSupplierAgents({
+    const rawWait = Number(args.timeoutMs)
+    const safeWaitMs = Number.isFinite(rawWait) && rawWait > 0
+      ? Math.max(1000, Math.min(MAX_MCP_WAIT_TIMEOUT_MS, Math.floor(rawWait)))
+      : DEFAULT_MCP_WAIT_TIMEOUT_MS
+    const res = await waitSupplierAgents({
       sessionIds: args.sessionIds,
       waitAll: args.waitAll !== false,
-      timeoutMs: args.timeoutMs,
+      timeoutMs: safeWaitMs,
     })
+    if (res.timedOut && res.stillRunningIds?.length) {
+      return {
+        ...res,
+        waitedMsCap: safeWaitMs,
+        nextAction: '部分子 Agent 仍在后台正常运行（未中止）；请直接再次调用 supplier_agent_wait 继续等待 stillRunningIds，或用 supplier_agent_status 查看实时进度。',
+      }
+    }
+    return res
   }
   if (name === 'supplier_agent_merge') {
     return mergeSupplierAgentWorktree(args.sessionId, {

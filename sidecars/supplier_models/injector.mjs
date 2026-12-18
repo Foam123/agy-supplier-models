@@ -226,7 +226,10 @@ function isImagesUnsupportedError(errText) {
 export { compactProtocolToolOutputs }
 
 function appendContinuation(protocol, messages, text) {
-  const next = 'The answer hit the output limit. Continue the answer from where it stopped without repeating it.'
+  const tail = String(text || '').trimEnd().slice(-140)
+  const next = tail
+    ? `The answer hit the output limit. Continue the answer from where it stopped without repeating it, and do NOT restart headings or earlier sections. Resume immediately after the exact ending anchor below (do not repeat the anchor):\n<<<\n${tail}\n>>>`
+    : 'The answer hit the output limit. Continue the answer from where it stopped without repeating it.'
   if (protocol === 'gemini') {
     messages.push({ role: 'model', parts: [{ text }] }, { role: 'user', parts: [{ text: next }] })
   } else {
@@ -1149,6 +1152,7 @@ export function createSupplierInjector({
     let knownCacheInputTokens = 0
     let turnCallStartAt = 0
     let turnFirstTokenAt = 0
+    let lastModelCallMs = 0
     let resolvedProviderForMetrics = null
 
     const beginModelCall = () => {
@@ -1161,8 +1165,10 @@ export function createSupplierInjector({
     }
     const endModelCall = () => {
       if (turnCallStartAt) {
+        const now = Date.now()
+        lastModelCallMs = Math.max(1, now - turnCallStartAt)
         const base = turnFirstTokenAt || turnCallStartAt
-        totalGenMs += Math.max(1, Date.now() - base)
+        totalGenMs += Math.max(1, now - base)
         turnCallStartAt = 0
         turnFirstTokenAt = 0
       }
@@ -1630,7 +1636,7 @@ export function createSupplierInjector({
       pendingDelta = ''
       pendingReasoning = ''
       await flushChain.catch(() => {})
-      recordSuccess(effectiveRef, Date.now() - reqState.startedAt, healthStore)
+      recordSuccess(effectiveRef, lastModelCallMs || Math.min(120_000, Date.now() - reqState.startedAt), healthStore)
       const metrics = buildMetrics()
       await evaluate(entry, `globalThis.__agySupplierHost?.complete(${JSON.stringify(id)}, ${JSON.stringify(answer)}, ${JSON.stringify(convId)}, ${JSON.stringify(reasoningFull)}, ${JSON.stringify(metrics)}) ? 1 : 0`).catch(() => {})
       lastRequest = { ...reqState, ref: effectiveRef, ms: Date.now() - reqState.startedAt, status: 'ok', chars: answer.length, ...(metrics ? { metrics } : {}) }
