@@ -1,0 +1,300 @@
+import assert from 'node:assert/strict'
+import { spawn } from 'node:child_process'
+import fs from 'node:fs'
+import http from 'node:http'
+import os from 'node:os'
+import path from 'node:path'
+import { describe, it } from 'node:test'
+import { clearMemorySessionsForTest, listAllWorkerSessions } from '../agent.mjs'
+import { buildMixPolicyMessage, loadMixConfig, saveMixConfig } from '../mix_settings.mjs'
+import {
+  buildTeamworkBanner,
+  buildTeamworkSystemPrompt,
+  createTeamworkToolBundle,
+  detectTeamworkConversation,
+  parseTeamworkPrompt,
+  resolveTeamModelRef,
+} from '../teamwork.mjs'
+
+const HOOK_SCRIPT = new URL('../../../hooks/mix_policy_hook.mjs', import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, '$1')
+
+function runHook(payload, env = {}) {
+  return new Promise((resolve, reject) => {
+    const child = spawn(process.execPath, [HOOK_SCRIPT], {
+      env: { ...process.env, ...env },
+      stdio: ['pipe', 'pipe', 'pipe'],
+    })
+    let stdout = ''
+    let stderr = ''
+    child.stdout.on('data', d => { stdout += d })
+    child.stderr.on('data', d => { stderr += d })
+    child.on('error', reject)
+    child.on('close', code => {
+      let parsed = null
+      try { parsed = JSON.parse(stdout || '{}') } catch {}
+      resolve({ code, stdout, stderr, output: parsed })
+    })
+    child.stdin.end(JSON.stringify(payload))
+  })
+}
+
+const SAMPLE_PROVIDERS = [
+  {
+    id: 'gem',
+    name: 'Gemini',
+    protocol: 'gemini',
+    baseUrl: 'http://127.0.0.1:1/v1beta',
+    apiKey: 'sk-test-1',
+    models: ['gemini-4-hydrogen'],
+  },
+  {
+    id: 'magpie',
+    name: 'Magpie',
+    protocol: 'openai',
+    baseUrl: 'http://127.0.0.1:2/v1',
+    apiKey: 'sk-test-2',
+    models: ['group/deepseek-v4-flash', 'auto/minimax-m4', 'auto/minimax-m3.1-flash'],
+  },
+]
+
+describe('teamwork.mjs parser, free assignment resolver, and orchestration tools', () => {
+  it('resolves exact refs, short names, fuzzy aliases, and 内部工人1/2/3 numbers', () => {
+    assert.equal(resolveTeamModelRef('magpie::auto/minimax-m4', SAMPLE_PROVIDERS).ref, 'magpie::auto/minimax-m4')
+    assert.equal(resolveTeamModelRef('deepseek-v4-flash', SAMPLE_PROVIDERS).ref, 'magpie::group/deepseek-v4-flash')
+    assert.equal(resolveTeamModelRef('m4', SAMPLE_PROVIDERS).ref, 'magpie::auto/minimax-m4')
+    assert.equal(resolveTeamModelRef('m3.1', SAMPLE_PROVIDERS).ref, 'magpie::auto/minimax-m3.1-flash')
+    assert.equal(resolveTeamModelRef('hydrogen', SAMPLE_PROVIDERS).ref, 'gem::gemini-4-hydrogen')
+    assert.equal(resolveTeamModelRef('内部工人1', SAMPLE_PROVIDERS).ref, 'magpie::group/deepseek-v4-flash')
+    assert.equal(resolveTeamModelRef('内部工人2', SAMPLE_PROVIDERS).ref, 'magpie::auto/minimax-m4')
+    assert.equal(resolveTeamModelRef('内部工人3', SAMPLE_PROVIDERS).ref, 'magpie::auto/minimax-m3.1-flash')
+
+    const ambig = resolveTeamModelRef('minimax', SAMPLE_PROVIDERS)
+    assert.equal(ambig.ok, false)
+    assert.ok(ambig.candidates.length >= 2)
+  })
+
+  it('parses /teamwork bracket flags, role mappings, and multi-turn conversation continuity', () => {
+    const parsed = parseTeamworkPrompt(
+      '/teamwork [skip-interview] [lead=minimax-m4] [workers=内部工人1,内部工人3] [team=后端:deepseek-v4-flash,审查:m3.1] [reasoning=high] 重构登录接口',
+      SAMPLE_PROVIDERS,
+    )
+    assert.equal(parsed.isTeamwork, true)
+    assert.equal(parsed.skipInterview, true)
+    assert.equal(parsed.leadRef, 'magpie::auto/minimax-m4')
+    assert.deepEqual(parsed.workerRefs, ['magpie::group/deepseek-v4-flash', 'magpie::auto/minimax-m3.1-flash'])
+    assert.equal(parsed.roleAssignments.length, 2)
+    assert.equal(parsed.roleAssignments[0].role, '后端')
+    assert.equal(parsed.roleAssignments[0].ref, 'magpie::group/deepseek-v4-flash')
+    assert.equal(parsed.roleAssignments[1].role, '审查')
+    assert.equal(parsed.roleAssignments[1].ref, 'magpie::auto/minimax-m3.1-flash')
+    assert.equal(parsed.defaultReasoning, 'high')
+    assert.equal(parsed.task, '重构登录接口')
+    assert.equal(parsed.warnings.length, 0)
+
+    const conv1 = detectTeamworkConversation([
+      { role: 'user', content: '/teamwork [team=前端:m4] 开发设置页' },
+      { role: 'assistant', content: '请问需要暗黑模式吗？' },
+      { role: 'user', content: '需要，开始执行吧' },
+    ], SAMPLE_PROVIDERS)
+    assert.equal(conv1.active, true)
+    assert.equal(conv1.isTriggerTurn, false)
+    assert.equal(conv1.parsed.roleAssignments[0].ref, 'magpie::auto/minimax-m4')
+
+    const convExit = detectTeamworkConversation([
+      { role: 'user', content: '/teamwork 开发设置页' },
+      { role: 'assistant', content: '收到' },
+      { role: 'user', content: '/teamwork-exit' },
+    ], SAMPLE_PROVIDERS)
+    assert.equal(convExit.active, false)
+    assert.equal(convExit.exited, true)
+  })
+
+  it('persists teamworkMix/teamworkLead/teamworkRoles and triggers hook re-injection on changes', async () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-teamwork-mix-'))
+    const mixStore = path.join(tmp, 'mix.json')
+    const hookState = path.join(tmp, 'hook-state.json')
+    const localCatalog = path.join(tmp, 'local.json')
+    const missingShared = path.join(tmp, 'shared-missing.json')
+
+    fs.writeFileSync(localCatalog, JSON.stringify({ providers: SAMPLE_PROVIDERS }))
+    const env = {
+      AGY_SUPPLIER_MIX_STORE: mixStore,
+      AGY_SUPPLIER_HOOK_STATE: hookState,
+      AGY_SUPPLIER_LOCAL_STORE: localCatalog,
+      AGY_SUPPLIER_SHARED_STORE: missingShared,
+    }
+
+    const saved = saveMixConfig({
+      teamworkMix: true,
+      teamworkLead: 'magpie::auto/minimax-m4',
+      teamworkPreferred: ['magpie::group/deepseek-v4-flash', 'magpie::auto/minimax-m3.1-flash'],
+      teamworkRoles: { 后端: 'magpie::group/deepseek-v4-flash', 审查: 'magpie::auto/minimax-m3.1-flash' },
+    }, mixStore)
+    assert.equal(saved.teamworkMix, true)
+    assert.equal(saved.teamworkLead, 'magpie::auto/minimax-m4')
+    assert.deepEqual(saved.teamworkRoles, { 后端: 'magpie::group/deepseek-v4-flash', 审查: 'magpie::auto/minimax-m3.1-flash' })
+
+    const loaded = loadMixConfig(mixStore)
+    const msg = buildMixPolicyMessage(loaded, SAMPLE_PROVIDERS, {})
+    assert.match(msg, /团队协作\(\/teamwork\)混合第三方=开启/)
+    assert.match(msg, /后端 → magpie::group\/deepseek-v4-flash/)
+    assert.match(msg, /直连默认团队总管.*magpie::auto\/minimax-m4/)
+
+    const r1 = await runHook({ conversationId: 'tw-conv-1', invocationNum: 0 }, env)
+    assert.equal(r1.code, 0)
+    assert.equal(r1.output.injectSteps.length, 1)
+    assert.match(r1.output.injectSteps[0].systemMessage.systemMessage, /团队协作\(\/teamwork\)混合第三方=开启/)
+
+    // Changing role map must trigger fresh injection
+    saveMixConfig({ teamworkRoles: { 后端: 'magpie::auto/minimax-m4' } }, mixStore)
+    const r2 = await runHook({ conversationId: 'tw-conv-1', invocationNum: 0 }, env)
+    assert.equal(r2.output.injectSteps.length, 1)
+    assert.match(r2.output.injectSteps[0].systemMessage.systemMessage, /后端 → magpie::auto\/minimax-m4/)
+
+    // Turning off teamworkMix notifies once
+    saveMixConfig({ teamworkMix: false }, mixStore)
+    const r3 = await runHook({ conversationId: 'tw-conv-1', invocationNum: 0 }, env)
+    assert.match(r3.output.injectSteps[0].systemMessage.systemMessage, /已关闭/)
+
+    fs.rmSync(tmp, { recursive: true, force: true })
+  })
+
+  it('spawns role-assigned internal workers, collects results, clamps read_only, and runs parallel review', async () => {
+    clearMemorySessionsForTest()
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-teamwork-run-'))
+    const workspace = path.join(tmp, 'ws')
+    const sessionsDir = path.join(tmp, 'sessions')
+    const healthStore = path.join(tmp, 'health.json')
+    fs.mkdirSync(workspace, { recursive: true })
+    fs.writeFileSync(path.join(workspace, 'hello.txt'), 'teamwork ok\n')
+
+    const seenModels = []
+    const server = http.createServer((req, res) => {
+      let body = ''
+      req.on('data', c => { body += c })
+      req.on('end', () => {
+        const parsed = JSON.parse(body || '{}')
+        seenModels.push(parsed.model)
+        const content = `Handled by ${parsed.model}`
+        if (parsed.stream) {
+          res.writeHead(200, { 'Content-Type': 'text/event-stream' })
+          res.write(`data: ${JSON.stringify({ choices: [{ delta: { content }, finish_reason: null }] })}\n\n`)
+          res.write(`data: ${JSON.stringify({ choices: [{ delta: {}, finish_reason: 'stop' }], usage: { prompt_tokens: 10, completion_tokens: 5 } })}\n\n`)
+          res.end('data: [DONE]\n\n')
+        } else {
+          res.writeHead(200, { 'Content-Type': 'application/json' })
+          res.end(JSON.stringify({
+            choices: [{ message: { role: 'assistant', content }, finish_reason: 'stop' }],
+            usage: { prompt_tokens: 10, completion_tokens: 5 },
+          }))
+        }
+      })
+    })
+    await new Promise(resolve => server.listen(0, '127.0.0.1', resolve))
+    const { port } = server.address()
+
+    const providers = [{
+      id: 'mock',
+      name: 'Mock',
+      protocol: 'openai',
+      baseUrl: `http://127.0.0.1:${port}/v1`,
+      apiKey: 'sk-mock',
+      models: ['deepseek-v4-flash', 'minimax-m4', 'minimax-m3.1-flash'],
+    }]
+
+    try {
+      const parsed = parseTeamworkPrompt('/teamwork [skip-interview] [team=后端:minimax-m4,审查:m3.1] 测试分工', providers)
+      const banner = buildTeamworkBanner({
+        parsed,
+        leadRef: 'mock::deepseek-v4-flash',
+        mixCfg: { teamworkRoles: { 前端: 'mock::deepseek-v4-flash', 后端: 'mock::deepseek-v4-flash' } },
+        toolsMode: 'full',
+      })
+      assert.match(banner, /跳过访谈/)
+      assert.match(banner, /总管: deepseek-v4-flash/)
+      assert.match(banner, /后端→minimax-m4/)
+      assert.match(banner, /前端→deepseek-v4-flash/)
+      assert.match(banner, /权限: 联网读写/)
+
+      const sys = buildTeamworkSystemPrompt({
+        parsed,
+        isTriggerTurn: true,
+        leadRef: 'mock::deepseek-v4-flash',
+        providers,
+        healthData: {},
+        mixCfg: { teamworkRoles: { 前端: 'mock::deepseek-v4-flash' } },
+        toolsMode: 'web_readonly',
+        hasWorkspace: true,
+        cwd: workspace,
+      })
+      assert.match(sys, /用户本次指认角色「后端」 → `mock::minimax-m4`/)
+      assert.match(sys, /skip-interview/)
+
+      let workerChanges = 0
+      const bundle = createTeamworkToolBundle({
+        cwd: workspace,
+        toolsMode: 'web_readonly',
+        perms: { isolateWorktree: false, allowExternalPaths: false, mcpServers: [] },
+        providers,
+        healthStore,
+        sessionsDir,
+        conversationId: 'conv-tw-e2e',
+        mixCfg: { teamworkRoles: { 前端: 'mock::deepseek-v4-flash' } },
+        parsed,
+        onWorkerChange: () => { workerChanges++ },
+      })
+
+      const listed = await bundle.execute('team_list_models', {})
+      assert.equal(listed.ok, true)
+      assert.equal(JSON.parse(listed.output).models.length, 3)
+
+      // Spawn without explicit ref -> must auto-match role "后端" => minimax-m4, and clamp workspace_write -> read_only
+      const spawnRes = await bundle.execute('team_spawn_worker', {
+        role: '后端',
+        task: '检查项目目录',
+        mode: 'workspace_write',
+        allowCommands: true,
+      })
+      assert.equal(spawnRes.ok, true)
+      const spawnData = JSON.parse(spawnRes.output)
+      assert.equal(spawnData.ref, 'mock::minimax-m4')
+      assert.equal(spawnData.mode, 'read_only')
+      assert.match(spawnData.note || '', /降级为 read_only/)
+
+      const waitRes = await bundle.execute('team_wait_workers', { sessionIds: [spawnData.sessionId], waitAll: true })
+      assert.equal(waitRes.ok, true)
+      const waitData = JSON.parse(waitRes.output)
+      assert.equal(waitData.completedAll, true)
+      assert.equal(waitData.results[0].status, 'completed')
+      assert.match(waitData.results[0].answer, /Handled by minimax-m4/)
+
+      // Parallel review across 2 models
+      const revRes = await bundle.execute('team_parallel_review', {
+        refs: ['deepseek-v4-flash', 'm3.1'],
+        prompt: '审查方案可行性',
+      })
+      assert.equal(revRes.ok, true)
+      const revData = JSON.parse(revRes.output)
+      assert.equal(revData.results.length, 2)
+      assert.equal(revData.results.every(r => r.ok), true)
+
+      // Merge write blocked in read_only
+      const mergeBlocked = await bundle.execute('team_merge_worker', { sessionId: spawnData.sessionId, dryRun: false })
+      assert.equal(mergeBlocked.ok, false)
+      assert.match(mergeBlocked.output, /只读/)
+
+      // Verify both worker session and parallel reviews appear in drawer feed under sessionsDir
+      const allWorkers = listAllWorkerSessions({ limit: 10, sessionsDir })
+      assert.ok(allWorkers.some(w => w.sessionId === spawnData.sessionId && w.parentConversationId === 'conv-tw-e2e'))
+      assert.ok(allWorkers.some(w => w.role === 'Team Review' && w.parentConversationId === 'conv-tw-e2e'))
+      assert.ok(workerChanges >= 3)
+      assert.ok(seenModels.includes('minimax-m4'))
+      assert.ok(seenModels.includes('deepseek-v4-flash'))
+      assert.ok(seenModels.includes('minimax-m3.1-flash'))
+    } finally {
+      server.close()
+      clearMemorySessionsForTest()
+      fs.rmSync(tmp, { recursive: true, force: true })
+    }
+  })
+})

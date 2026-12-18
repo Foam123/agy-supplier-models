@@ -170,6 +170,16 @@ export const EN = {
   "推送混合开关与当前生效模型清单到远端主机": "Push mix switches and active supplier models to the remote host",
   "仅推开关": "Switches Only",
   "仅推送 mix-settings.json 与执行规则到远端主机": "Push only mix-settings.json and executor rules to the remote host",
+  "团队协作": "Teamwork",
+  "支持 /teamwork 混合调度并自由指认模型": "Hybrid /teamwork orchestration with free model & role assignment",
+  "团队默认总管": "Default Team Lead",
+  "直连 /teamwork 默认队长（可被 [lead=...] 覆盖）": "Default Lead for direct-chat /teamwork (overridable via [lead=...])",
+  "跟随当前选中模型": "Follow Selected Model",
+  "团队角色自由指认": "Team Role Assignments",
+  "按角色默认指认模型；聊天框可用 /teamwork [team=角色:模型] 或自然语言临时覆盖": "Map custom roles to models; override anytime via /teamwork [team=role:model] or plain text",
+  "角色名（如 后端 / 审查）": "Role (e.g. Backend / Review)",
+  "指认": "Assign",
+  "移除": "Remove",
 }
 
 export const EN_DIAGNOSTICS = {

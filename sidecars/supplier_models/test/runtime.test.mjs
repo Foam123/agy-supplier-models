@@ -918,6 +918,7 @@ describe('runtime.js DOM, routing, streaming, context, and UX fixes', () => {
     await new Promise(resolve => setTimeout(resolve, 400))
 
     assert.equal(startedArgs.length, 1)
+    assert.equal(startedArgs[0].projectId, 'proj-rt')
     assert.equal(startedArgs[0].workspaceUris?.[0], 'file:///c:/Routertest')
     assert.equal(navArgs.length, 1)
     assert.equal(navArgs[0].to, '/c/uuid-test-1')
@@ -1827,6 +1828,28 @@ describe('runtime.js DOM, routing, streaming, context, and UX fixes', () => {
       ])
       assert.ok(env.doc.querySelector('[data-agy-supplier-worker-drawer]'), 'autoOpenWorkerDrawer should open drawer on newly running worker')
       assert.ok(env.bridgeCalls.some(c => c.type === 'subscribeWorkerDetail' && c.sessionId === 'sa_auto_new'))
+    } finally {
+      env.cleanup()
+    }
+  })
+
+  it('toggles teamworkMix switch in model menu, updates green dot, and persists explicit true/false', () => {
+    const env = createHarness()
+    try {
+      const twToggle = env.panel.querySelector('[data-agy-supplier-mix-toggle="teamworkMix"]')
+      assert.ok(twToggle, 'teamworkMix switch should render in model selector menu')
+      assert.equal(twToggle.getAttribute('aria-checked'), 'false')
+      assert.equal(env.trigger.getAttribute('data-agy-supplier-mix-on'), null)
+
+      env.clickEl(twToggle)
+      assert.equal(env.sandbox.__agySupplier.state().mixConfig.teamworkMix, true)
+      assert.equal(env.trigger.getAttribute('data-agy-supplier-mix-on'), 'true')
+      assert.equal(env.bridgeCalls.at(-1).teamworkMix, true)
+
+      env.clickEl(env.panel.querySelector('[data-agy-supplier-mix-toggle="teamworkMix"]'))
+      assert.equal(Boolean(env.sandbox.__agySupplier.state().mixConfig.teamworkMix), false)
+      assert.equal(env.trigger.getAttribute('data-agy-supplier-mix-on'), null)
+      assert.equal(env.bridgeCalls.at(-1).teamworkMix, false)
     } finally {
       env.cleanup()
     }

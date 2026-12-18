@@ -190,6 +190,10 @@ export function pickMixConfigPatch(data) {
   return {
     ...(typeof data.blindReviewMix === 'boolean' ? { blindReviewMix: data.blindReviewMix } : {}),
     ...(typeof data.swarmMix === 'boolean' ? { swarmMix: data.swarmMix } : {}),
+    ...(typeof data.teamworkMix === 'boolean' ? { teamworkMix: data.teamworkMix } : {}),
+    ...(typeof data.teamworkLead === 'string' ? { teamworkLead: data.teamworkLead } : {}),
+    ...(Array.isArray(data.teamworkPreferred) ? { teamworkPreferred: data.teamworkPreferred } : {}),
+    ...(data.teamworkRoles && typeof data.teamworkRoles === 'object' && !Array.isArray(data.teamworkRoles) ? { teamworkRoles: data.teamworkRoles } : {}),
     ...(data.chatToolsMode ? { chatToolsMode: String(data.chatToolsMode) } : {}),
     ...(data.maxChatToolTurns !== undefined ? { maxChatToolTurns: data.maxChatToolTurns } : {}),
     ...(typeof data.defaultWorkspace === 'string' ? { defaultWorkspace: data.defaultWorkspace } : {}),
@@ -221,10 +225,25 @@ function cleanRefList(raw) {
   return [...new Set(raw.map(s => String(s || '').trim()).filter(Boolean))]
 }
 
+function cleanRoleMap(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {}
+  const out = {}
+  for (const [k, v] of Object.entries(raw)) {
+    const role = String(k || '').trim().slice(0, 40)
+    const ref = String(v || '').trim().slice(0, 160)
+    if (role && ref) out[role] = ref
+    if (Object.keys(out).length >= 16) break
+  }
+  return out
+}
+
 export function normalizeMixConfig(raw) {
   const mode = String(raw?.chatToolsMode || '').trim()
   const blindReviewPreferred = cleanRefList(raw?.blindReviewPreferred)
   const swarmPreferred = cleanRefList(raw?.swarmPreferred)
+  const teamworkPreferred = cleanRefList(raw?.teamworkPreferred)
+  const teamworkRoles = cleanRoleMap(raw?.teamworkRoles)
+  const teamworkLead = typeof raw?.teamworkLead === 'string' ? raw.teamworkLead.trim().slice(0, 160) : ''
   const excludeFromAutoMix = cleanRefList(raw?.excludeFromAutoMix)
   const mcpServers = cleanRefList(raw?.mcpServers)
   const maxChatToolTurns = clampChatToolTurns(raw?.maxChatToolTurns)
@@ -235,6 +254,7 @@ export function normalizeMixConfig(raw) {
   return {
     blindReviewMix: Boolean(raw?.blindReviewMix),
     swarmMix: Boolean(raw?.swarmMix),
+    ...(raw?.teamworkMix ? { teamworkMix: true } : {}),
     chatToolsMode: CHAT_TOOLS_MODES.has(mode) ? mode : 'web_readonly',
     updatedAt: typeof raw?.updatedAt === 'string' ? raw.updatedAt : '',
     ...(typeof raw?.followHostPermissions === 'boolean' ? { followHostPermissions: raw.followHostPermissions } : {}),
@@ -243,6 +263,9 @@ export function normalizeMixConfig(raw) {
     ...(orchestratorPlanner ? { orchestratorPlanner } : {}),
     ...(orchestratorExecutor ? { orchestratorExecutor } : {}),
     ...(orchestratorExecutorReasoning ? { orchestratorExecutorReasoning } : {}),
+    ...(teamworkLead ? { teamworkLead } : {}),
+    ...(teamworkPreferred.length ? { teamworkPreferred } : {}),
+    ...(Object.keys(teamworkRoles).length ? { teamworkRoles } : {}),
     ...(maxChatToolTurns ? { maxChatToolTurns } : {}),
     ...(defaultWorkspace ? { defaultWorkspace } : {}),
     ...(blindReviewPreferred.length ? { blindReviewPreferred } : {}),
@@ -301,7 +324,7 @@ export function saveMixConfig(patch = {}, storePath = defaultMixStore(), { ruleP
 
 export function buildMixPolicyMessage(mixConfig, catalog = loadCatalog(), healthData = loadHealthStore()) {
   const cfg = normalizeMixConfig(mixConfig)
-  if (!cfg.blindReviewMix && !cfg.swarmMix) return ''
+  if (!cfg.blindReviewMix && !cfg.swarmMix && !cfg.teamworkMix) return ''
 
   const now = Date.now()
   const pub = publicCatalog(catalog)
@@ -329,10 +352,12 @@ export function buildMixPolicyMessage(mixConfig, catalog = loadCatalog(), health
 
   const validBlind = (cfg.blindReviewPreferred || []).filter(r => allRefs.has(r) && !excludedSet.has(r))
   const validSwarm = (cfg.swarmPreferred || []).filter(r => allRefs.has(r) && !excludedSet.has(r))
+  const validTeamwork = (cfg.teamworkPreferred || []).filter(r => allRefs.has(r) && !excludedSet.has(r))
+  const validTeamworkRoles = Object.entries(cfg.teamworkRoles || {}).filter(([, r]) => allRefs.has(r))
 
   const lines = [
     '[供应商混合协作策略已开启 — 主力模型自主调度指令]',
-    `当前开关状态：多模型并发盲评混合第三方=${cfg.blindReviewMix ? '开启' : '关闭'}；蜂群模式混合启用第三方=${cfg.swarmMix ? '开启' : '关闭'}。`,
+    `当前开关状态：多模型并发盲评混合第三方=${cfg.blindReviewMix ? '开启' : '关闭'}；蜂群模式混合启用第三方=${cfg.swarmMix ? '开启' : '关闭'}；团队协作(/teamwork)混合第三方=${cfg.teamworkMix ? '开启' : '关闭'}。`,
     '调度权全权交给当前主力模型自行判断，无需向用户逐一询问具体模型或分工。',
     '',
     '可用第三方供应商模型清单：',
@@ -342,9 +367,10 @@ export function buildMixPolicyMessage(mixConfig, catalog = loadCatalog(), health
     '自主协作规则：',
   ]
 
+  let ruleNum = 1
   if (cfg.blindReviewMix) {
     lines.push(
-      '1. 【并发盲评混合启用】面对复杂架构设计、Code Review、疑难排障、多方案权衡、高风险改动或对比评审类请求时，请主动从中挑选 2–3 个互补的第三方模型，调用 `supplier_parallel` 并发盲评（或 `supplier_ask` 专项对照），交叉去重后由你做最终裁决并落盘。简单事实问答或单行机械操作无需强行触发。',
+      `${ruleNum++}. 【并发盲评混合启用】面对复杂架构设计、Code Review、疑难排障、多方案权衡、高风险改动或对比评审类请求时，请主动从中挑选 2–3 个互补的第三方模型，调用 \`supplier_parallel\` 并发盲评（或 \`supplier_ask\` 专项对照），交叉去重后由你做最终裁决并落盘。简单事实问答或单行机械操作无需强行触发。`,
     )
     if (validBlind.length) {
       lines.push(
@@ -354,12 +380,30 @@ export function buildMixPolicyMessage(mixConfig, catalog = loadCatalog(), health
   }
   if (cfg.swarmMix) {
     lines.push(
-      `${cfg.blindReviewMix ? '2' : '1'}. 【蜂群模式混合启用】执行 /swarm（蜂群）、多智能体并行开发或 run_workflow 编排时，请主动采用「Gemini 原生智能体 + 第三方模型」混合编排：根据子任务性质自主将适合的模型分派给 \`supplier_agent_run\`（只读审计用 mode="read_only"，独立编码与单测用 mode="workspace_write" 并按需开启 allowCommands=true，严格避免与原生工人并发编辑同一批文件）或用 \`supplier_parallel\` 做阶段交叉验收，无需用户手动指定模型分工。`,
+      `${ruleNum++}. 【蜂群模式混合启用】执行 /swarm（蜂群）、多智能体并行开发或 run_workflow 编排时，请主动采用「Gemini 原生智能体 + 第三方模型」混合编排：根据子任务性质自主将适合的模型分派给 \`supplier_agent_run\`（只读审计用 mode="read_only"，独立编码与单测用 mode="workspace_write" 并按需开启 allowCommands=true，严格避免与原生工人并发编辑同一批文件）或用 \`supplier_parallel\` 做阶段交叉验收，无需用户手动指定模型分工。`,
     )
     if (validSwarm.length) {
       lines.push(
         `  - 【蜂群首选优先级】优先按顺序分派健康未冷却模型：${validSwarm.map((r, i) => `${i + 1}) ${r}`).join(' → ')}（遇冷却/故障顺延，按子任务复杂度按需补位）。`,
       )
+    }
+  }
+  if (cfg.teamworkMix) {
+    lines.push(
+      `${ruleNum++}. 【团队协作(/teamwork)混合启用】当用户调用 /teamwork 或发起多智能体团队任务且希望纳入第三方内部工人（或当场通过 \`[lead=...]\` / \`[workers=...]\` / \`[team=角色:模型,...]\` / 自然语言指认了具体模型分工）时，请由你亲自担任 Team Lead（勿盲目交由封闭黑盒内置子智能体导致无法指认模型），按「简短访谈确认范围与模型分工（带 \`[skip-interview]\` 则跳过）→ 同轮并发 \`supplier_agent_start\`（写任务开 \`isolateWorktree: true\`，可与原生 \`invoke_subagent\` 混合）→ \`supplier_agent_wait\` / \`supplier_agent_continue\` → 可选 \`supplier_parallel\` 交叉审查 → \`supplier_agent_merge\` 先 dryRun 预检后合入 → 最终验证」推进。用户当场指认的模型/角色拥有最高优先级。`,
+    )
+    if (validTeamworkRoles.length) {
+      lines.push(
+        `  - 【团队默认角色指认】${validTeamworkRoles.map(([role, r]) => `${role} → ${r}`).join('；')}（用户当场指认优先覆盖）。`,
+      )
+    }
+    if (validTeamwork.length) {
+      lines.push(
+        `  - 【团队工人优先序】优先按顺序分派健康未冷却模型：${validTeamwork.map((r, i) => `${i + 1}) ${r}`).join(' → ')}（遇冷却/故障顺延）。`,
+      )
+    }
+    if (cfg.teamworkLead && allRefs.has(cfg.teamworkLead)) {
+      lines.push(`  - 【直连默认团队总管】${cfg.teamworkLead}（聊天框直连 /teamwork 时默认使用，可被 \`[lead=...]\` 覆盖）。`)
     }
   }
   lines.push('防套娃约束：若当前你本身已处于单轮受委派子任务或无 MCP 工具的精简环境，请直接完成本职工作，勿做无意义递归调用。')

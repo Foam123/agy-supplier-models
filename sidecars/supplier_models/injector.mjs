@@ -5,7 +5,7 @@ import { dirname, extname, join } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { appendToolRoundToProtocol, cancelSupplierAgent, clearFinishedAgentSessions, compactProtocolToolOutputs, continueSupplierAgent, defaultSessionsDir, getAnyWorkerSession, listAllWorkerSessions, mergeSupplierAgentWorktree } from './agent.mjs'
 import { createToolExecutor } from './agent_tools.mjs'
-import { defaultHealthStore, recordFailure, recordSuccess } from './health.mjs'
+import { defaultHealthStore, loadHealthStore, recordFailure, recordSuccess } from './health.mjs'
 import { defaultMcpBridge } from './mcp_bridge.mjs'
 import { defaultHistoryDir, defaultUiStatePath, loadConversationHistory, loadUiState, saveConversationHistory, saveUiState } from './history_store.mjs'
 import {
@@ -29,6 +29,7 @@ import {
 } from './mix_settings.mjs'
 import { cleanImages, formatProtocolMessages, inferContextWindow, loadCatalog, publicCatalog, resolveModelRef, streamCompletion, streamTurnWithTools } from './provider.mjs'
 import { parseSshRemoteUri, resolveSshRemoteContext, tryValidateSshHost } from './ssh_sync.mjs'
+import { buildTeamworkBanner, buildTeamworkSystemPrompt, createTeamworkToolBundle, detectTeamworkConversation, resolveTeamModelRef } from './teamwork.mjs'
 
 import { createLocale, defaultLocalConfigPath, normalizePreferredLocale, renderSupplierRuntime, runtimeSourceHash } from './i18n.mjs'
 
@@ -508,6 +509,10 @@ export function createSupplierInjector({
     const signature = JSON.stringify([
       cfg.blindReviewMix,
       cfg.swarmMix,
+      Boolean(cfg.teamworkMix),
+      cfg.teamworkLead || '',
+      cfg.teamworkPreferred || [],
+      cfg.teamworkRoles || {},
       cfg.chatToolsMode,
       cfg.maxChatToolTurns || 0,
       cfg.defaultWorkspace || '',
@@ -990,20 +995,44 @@ export function createSupplierInjector({
       await evaluate(entry, `globalThis.__agySupplierHost?.toolEvent?.(${JSON.stringify(id)}, ${JSON.stringify(ev)}, ${JSON.stringify(convId)}) ? 1 : 0`).catch(() => {})
     }
 
+    let effectiveRef = ref
+    let teamBundle = null
     try {
       const providers = getCatalog()
       const mixCfg = loadMixConfig(mixStore)
+      const healthData = loadHealthStore(healthStore)
       const toolsMode = String(payload.toolsMode || mixCfg.chatToolsMode || 'web_readonly')
       const baseSystem = String(payload.system || '').slice(0, 4000)
+      const teamworkCtx = detectTeamworkConversation(messages, providers, healthData)
+      if (teamworkCtx.active) {
+        if (teamworkCtx.parsed?.leadRef) {
+          effectiveRef = teamworkCtx.parsed.leadRef
+        } else if (mixCfg.teamworkLead) {
+          const resolvedLead = resolveTeamModelRef(mixCfg.teamworkLead, providers, { healthData })
+          if (resolvedLead.ok) effectiveRef = resolvedLead.ref
+        }
+        if (teamworkCtx.isTriggerTurn) {
+          const banner = buildTeamworkBanner({
+            parsed: teamworkCtx.parsed,
+            leadRef: effectiveRef,
+            mixCfg,
+            toolsMode,
+          })
+          pushDelta(`> ${banner}\n\n`)
+          if (teamworkCtx.parsed?.warnings?.length) {
+            pushDelta(`> ⚠️ ${teamworkCtx.parsed.warnings.join('；')}\n\n`)
+          }
+        }
+      }
 
-      if (toolsMode === 'off') {
+      if (toolsMode === 'off' && !teamworkCtx.active) {
         try {
-          resolvedProviderForMetrics = resolveModelRef(ref, providers)
+          resolvedProviderForMetrics = resolveModelRef(effectiveRef, providers)
         } catch {}
         try {
           beginModelCall()
           await streamCompletion({
-            ref,
+            ref: effectiveRef,
             messages,
             system: baseSystem,
             reasoning: String(payload.reasoning || '').slice(0, 16),
@@ -1022,7 +1051,7 @@ export function createSupplierInjector({
             pushDelta(`> ${noticeText('当前模型不支持图片输入，已自动回退为纯文本回答。')}\n\n`)
             beginModelCall()
             await streamCompletion({
-              ref,
+              ref: effectiveRef,
               messages: textOnlyMessages(),
               system: baseSystem,
               reasoning: String(payload.reasoning || '').slice(0, 16),
@@ -1084,11 +1113,41 @@ export function createSupplierInjector({
           pushDelta(`> ${noticeText('未检测到已打开的工作目录，本次仅启用联网工具；请先打开项目文件夹或在右侧控制台设置工作目录。')}\n\n`)
         }
 
-        const provider = resolveModelRef(ref, providers)
+        const provider = resolveModelRef(effectiveRef, providers)
         resolvedProviderForMetrics = provider
+        teamBundle = teamworkCtx.active
+          ? createTeamworkToolBundle({
+            cwd: executor.cwd || cwd,
+            toolsMode,
+            perms,
+            providers,
+            healthStore,
+            sessionsDir,
+            auditLog,
+            conversationId: convId,
+            mixCfg,
+            parsed: teamworkCtx.parsed,
+            signal: controller.signal,
+            onWorkerChange: () => { void pushWorkerSessions(entry, true).catch(() => {}) },
+          })
+          : null
+        const activeTools = teamBundle ? [...executor.definitions, ...teamBundle.definitions] : executor.definitions
         let protocolMessages = formatProtocolMessages(messages, provider.protocol)
         let imagesStripped = false
-        const systemPrompt = buildChatSystem(baseSystem, executor)
+        const baseChatSystem = buildChatSystem(baseSystem, executor)
+        const systemPrompt = teamBundle
+          ? `${baseChatSystem}\n\n${buildTeamworkSystemPrompt({
+            parsed: teamworkCtx.parsed,
+            isTriggerTurn: teamworkCtx.isTriggerTurn,
+            leadRef: effectiveRef,
+            providers,
+            healthData,
+            mixCfg,
+            toolsMode,
+            hasWorkspace: executor.hasWorkspace,
+            cwd: executor.cwd || cwd,
+          })}`
+          : baseChatSystem
         let retryEmpty = false
         let canRetryEmpty = true
         let needsAnswer = false
@@ -1135,7 +1194,7 @@ export function createSupplierInjector({
                 ? `${systemPrompt}\n\nThe previous stream ended without a response or tool call. Continue from the conversation above.`
                 : systemPrompt,
               reasoning: effectiveReasoning,
-              tools: executor.definitions,
+              tools: activeTools,
               signal: controller.signal,
               providers,
               onDelta: onTurnDelta,
@@ -1159,7 +1218,7 @@ export function createSupplierInjector({
               const fallbackMsgs = imagesStripped ? textOnlyMessages() : messages
               beginModelCall()
               await streamCompletion({
-                ref,
+                ref: effectiveRef,
                 messages: fallbackMsgs,
                 system: baseSystem,
                 reasoning: effectiveReasoning,
@@ -1223,7 +1282,9 @@ export function createSupplierInjector({
           for (const tc of res.toolCalls) {
             const evId = `${turn}_${tc.id || tc.name}`
             await emitToolEvent({ id: evId, name: tc.name, args: tc.arguments, status: 'running' })
-            const result = await executor.execute(tc.name, tc.arguments)
+            const result = teamBundle && String(tc.name || '').startsWith('team_')
+              ? await teamBundle.execute(tc.name, tc.arguments)
+              : await executor.execute(tc.name, tc.arguments)
             await emitToolEvent({ id: evId, name: tc.name, args: tc.arguments, status: result.ok ? 'ok' : 'error', summary: result.summary })
             toolResults.push({ id: tc.id, name: tc.name, ok: result.ok, output: result.output })
           }
@@ -1248,7 +1309,7 @@ export function createSupplierInjector({
               messages: protocolMessages,
               system: `${systemPrompt}\n\n[Tool call round limit (${isUnlimited ? 'repeat-guard' : maxChatToolTurns}) reached for this turn. Do NOT call any more tools. Summarize your findings and completed work clearly, and briefly list what remains if the user asks to continue.]`,
               reasoning: effectiveReasoning,
-              tools: executor.definitions,
+              tools: activeTools,
               signal: controller.signal,
               providers,
               onDelta: d => {
@@ -1281,10 +1342,10 @@ export function createSupplierInjector({
       pendingDelta = ''
       pendingReasoning = ''
       await flushChain.catch(() => {})
-      recordSuccess(ref, Date.now() - reqState.startedAt, healthStore)
+      recordSuccess(effectiveRef, Date.now() - reqState.startedAt, healthStore)
       const metrics = buildMetrics()
       await evaluate(entry, `globalThis.__agySupplierHost?.complete(${JSON.stringify(id)}, ${JSON.stringify(answer)}, ${JSON.stringify(convId)}, ${JSON.stringify(reasoningFull)}, ${JSON.stringify(metrics)}) ? 1 : 0`).catch(() => {})
-      lastRequest = { ...reqState, ms: Date.now() - reqState.startedAt, status: 'ok', chars: answer.length, ...(metrics ? { metrics } : {}) }
+      lastRequest = { ...reqState, ref: effectiveRef, ms: Date.now() - reqState.startedAt, status: 'ok', chars: answer.length, ...(metrics ? { metrics } : {}) }
     } catch (error) {
       finished = true
       if (flushTimer) { clearTimeout(flushTimer); flushTimer = null }
@@ -1294,15 +1355,18 @@ export function createSupplierInjector({
       const reasonMsg = controller.signal.reason?.message || ''
       const userStopped = controller.signal.aborted && reasonMsg === '用户停止生成'
       if (userStopped) {
+        if (teamBundle?.cancelRunningWorkers) {
+          await teamBundle.cancelRunningWorkers().catch(() => {})
+        }
         const metrics = buildMetrics()
         await evaluate(entry, `globalThis.__agySupplierHost?.stopped(${JSON.stringify(id)}, ${JSON.stringify(convId)}, ${JSON.stringify(metrics)}) ? 1 : 0`).catch(() => {})
-        lastRequest = { ...reqState, ms: Date.now() - reqState.startedAt, status: 'stopped', chars: answer.length }
+        lastRequest = { ...reqState, ref: effectiveRef, ms: Date.now() - reqState.startedAt, status: 'stopped', chars: answer.length }
       } else {
         const rawErr = error?.name === 'AbortError' ? (reasonMsg || error.message || '请求已取消或超时') : (error?.message || error)
         const message = redact(rawErr)
-        recordFailure(ref, message, healthStore)
+        recordFailure(effectiveRef, message, healthStore)
         await evaluate(entry, `globalThis.__agySupplierHost?.error(${JSON.stringify(id)}, ${JSON.stringify(message)}, ${JSON.stringify(convId)}) ? 1 : 0`).catch(() => {})
-        lastRequest = { ...reqState, ms: Date.now() - reqState.startedAt, status: 'error', error: message }
+        lastRequest = { ...reqState, ref: effectiveRef, ms: Date.now() - reqState.startedAt, status: 'error', error: message }
       }
     } finally {
       clearTimeout(timeout)

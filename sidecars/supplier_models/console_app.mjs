@@ -1,6 +1,6 @@
 export const CONSOLE_APP_URI = 'ui://agy-supplier-models/console.html'
 
-export function renderConsoleAppHtml(version = '1.7.6') {
+export function renderConsoleAppHtml(version = '1.7.7') {
   return `<!doctype html>
 <html lang="zh-CN">
 <head>
@@ -20,6 +20,7 @@ export function renderConsoleAppHtml(version = '1.7.6') {
   --ok:#16a34a;--ok-fg:#15803d;
   --warn:#d97706;--warn-fg:#b45309;
   --bad:#dc2626;--bad-fg:#dc2626;
+  --sel-bg:#ffffff;--sel-fg:#0f172a;
 }
 @media (prefers-color-scheme: dark){
   :root{
@@ -28,21 +29,26 @@ export function renderConsoleAppHtml(version = '1.7.6') {
     --fg:var(--color-text-primary,var(--foreground,#f1f5f9));
     --muted:var(--color-text-secondary,var(--muted-foreground,#94a3b8));
     --ok-fg:#4ade80;--warn-fg:#fbbf24;--bad-fg:#f87171;
+    --sel-bg:#1e222b;--sel-fg:#f1f5f9;
   }
 }
 :root[data-theme="light"]{
+  color-scheme:light;
   --bg:var(--color-background-primary,#f8fafc);
   --card:var(--color-background-secondary,#ffffff);
   --fg:var(--color-text-primary,#0f172a);
   --muted:var(--color-text-secondary,#64748b);
   --ok-fg:#15803d;--warn-fg:#b45309;--bad-fg:#dc2626;
+  --sel-bg:#ffffff;--sel-fg:#0f172a;
 }
 :root[data-theme="dark"]{
+  color-scheme:dark;
   --bg:var(--color-background-primary,#111318);
   --card:var(--color-background-secondary,#181b22);
   --fg:var(--color-text-primary,#f1f5f9);
   --muted:var(--color-text-secondary,#94a3b8);
   --ok-fg:#4ade80;--warn-fg:#fbbf24;--bad-fg:#f87171;
+  --sel-bg:#1e222b;--sel-fg:#f1f5f9;
 }
 *{box-sizing:border-box;margin:0;padding:0}
 body{
@@ -56,11 +62,11 @@ body{
 .brand{display:flex;align-items:center;gap:8px;min-width:0}
 h1{font-size:15px;line-height:22px;font-weight:600}
 .grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(360px,1fr));gap:14px}
-.card{background:var(--card);border:1px solid var(--border);border-radius:10px;padding:12px 14px;display:flex;flex-direction:column;gap:8px}
+.card{background:var(--card);border:1px solid var(--border);border-radius:10px;padding:12px 14px;display:flex;flex-direction:column;gap:8px;min-width:0;overflow:hidden}
 .card-wide{grid-column:1 / -1}
 .head{display:flex;align-items:center;justify-content:space-between;gap:8px;min-height:24px}
 h2{font-size:12.5px;line-height:18px;font-weight:600;color:var(--fg)}
-.muted{color:var(--muted);font-size:11.5px;line-height:16px}
+.muted{color:var(--muted);font-size:11.5px;line-height:16px;overflow-wrap:anywhere;word-break:break-word}
 .conn{font-size:11px;line-height:18px;padding:0 8px;border-radius:999px;background:var(--surface);color:var(--muted);font-weight:500}
 .conn.ok{color:var(--ok-fg);background:color-mix(in srgb,var(--ok) 14%,transparent)}
 .conn.bad{color:var(--bad-fg);background:color-mix(in srgb,var(--bad) 14%,transparent)}
@@ -83,11 +89,24 @@ code.row-val{font-family:ui-monospace,Consolas,monospace;font-size:11.5px}
 .pill{position:relative;width:30px;height:17px;border-radius:999px;background:color-mix(in srgb,var(--fg) 22%,transparent);flex:none;transition:background-color .16s ease}
 .pill::after{content:'';position:absolute;top:2px;left:2px;width:13px;height:13px;border-radius:50%;background:#fff;box-shadow:0 1px 2px rgba(0,0,0,.22);transition:transform .16s ease}
 .switch[aria-checked="true"] .pill{background:var(--ok)}.switch[aria-checked="true"] .pill::after{transform:translateX(13px)}
-.tools-seg{display:flex;justify-content:space-between;align-items:center;gap:10px;padding:4px 0;flex-wrap:wrap}
-.ws-wrap{display:flex;flex-direction:column;gap:4px;padding:4px 0}
-.ws-row{display:flex;gap:6px;align-items:center}
-.ws-input,.sel{flex:1;min-width:0;appearance:none;background:var(--surface);border:1px solid var(--border);color:var(--fg);border-radius:6px;padding:5px 8px;font:12px/16px ui-monospace,Consolas,monospace;outline:none}
-.sel{font-family:inherit;max-width:280px}
+.tools-seg{display:flex;justify-content:space-between;align-items:center;gap:10px;padding:4px 0;flex-wrap:wrap;min-width:0}
+.tools-seg > div:first-child{flex:1 1 190px;min-width:0}
+.ws-wrap{display:flex;flex-direction:column;gap:5px;padding:4px 0;min-width:0}
+.ws-row{display:flex;gap:6px;align-items:center;width:100%;min-width:0}
+.ws-row > .btn{flex:none;white-space:nowrap}
+.ws-input,.sel{flex:1 1 0;min-width:0;width:100%;appearance:none;background:var(--surface);border:1px solid var(--border);color:var(--fg);border-radius:6px;padding:5px 8px;font:12px/16px ui-monospace,Consolas,monospace;outline:none}
+.sel{font-family:inherit;flex:0 1 185px;min-width:152px;max-width:210px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;background-color:var(--sel-bg);color:var(--sel-fg);padding-right:22px;background-image:linear-gradient(45deg,transparent 50%,var(--muted) 50%),linear-gradient(135deg,var(--muted) 50%,transparent 50%);background-position:calc(100% - 12px) 50%,calc(100% - 7px) 50%;background-size:5px 5px,5px 5px;background-repeat:no-repeat;cursor:pointer}
+.sel option,.sel optgroup{background-color:var(--sel-bg);color:var(--sel-fg)}
+.ws-row .sel{flex:1 1 120px;min-width:0;max-width:none}
+.role-section{display:flex;flex-direction:column;gap:6px;padding-top:8px;margin-top:2px;border-top:1px solid color-mix(in srgb,var(--border) 60%,transparent);min-width:0}
+.role-item{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:4px 8px;border-radius:6px;background:var(--surface);min-width:0;cursor:pointer}
+.role-item:hover{background:var(--surface-hover)}
+.role-item-text{font-size:12px;color:var(--fg);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0;flex:1}
+.role-item .btn{flex:none;white-space:nowrap;padding:2px 8px}
+.role-head{display:flex;align-items:center;justify-content:space-between;gap:8px;min-width:0}
+.chip-row{display:flex;flex-wrap:wrap;gap:5px;align-items:center}
+.chip{appearance:none;border:1px solid var(--border);background:var(--surface);color:var(--muted);border-radius:999px;padding:1px 8px;font-size:11px;line-height:16px;cursor:pointer}
+.chip:hover{background:var(--surface-hover);color:var(--fg)}
 .prov-title{font-size:11.5px;font-weight:600;color:var(--muted);margin:6px 0 2px}
 .model-row{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:4px 0;border-bottom:1px solid color-mix(in srgb,var(--border) 60%,transparent)}
 .model-row:last-child{border-bottom:0}
@@ -239,6 +258,8 @@ function applyHostContext(ctx) {
 const bridge = new McpAppBridge()
 let lastSig = ''
 let probing = false
+let draftRoleName = ''
+let draftRoleRef = ''
 const expandedSessions = new Set()
 const sessionDetails = new Map()
 
@@ -309,10 +330,17 @@ function renderAll(d) {
   document.getElementById('modelCountBadge').textContent = (d.providers || 0) + ' 供应商 / ' + (d.models || 0) + ' 模型'
 
   const mix = d.mixConfig || {}
+  const roleEntriesOverview = Object.entries(mix.teamworkRoles && typeof mix.teamworkRoles === 'object' ? mix.teamworkRoles : {})
+  const shortModelName = r => String(r || '').split('::').slice(1).join('::') || String(r || '')
+  const roleSummaryText = roleEntriesOverview.length
+    ? (roleEntriesOverview.length + ' 个（' + roleEntriesOverview.map(([k]) => k).join('、') + '）')
+    : '未预设（自动分配）'
+  const roleSummaryTitle = roleEntriesOverview.map(([k, v]) => k + ' → ' + shortModelName(v)).join('；')
   const overview = [
     makeRow('当前工作目录', d.activeWorkspace || '未绑定目录', d.activeWorkspace ? 'ok' : 'warn', d.activeWorkspace || ''),
     makeRow('已挂载外部 MCP', (ep.mcpServers || []).length ? (ep.mcpServers || []).join(', ') : '未启用', (ep.mcpServers || []).length ? 'ok' : ''),
     makeRow('下拉菜单配置项', mix.hideMenuControls ? '已隐藏（仅留模型列表）' : '显示中', mix.hideMenuControls ? 'ok' : ''),
+    makeRow('团队角色指认', roleSummaryText, roleEntriesOverview.length ? 'ok' : '', roleSummaryTitle),
   ]
   document.getElementById('overviewBox').replaceChildren(...overview)
 
@@ -372,6 +400,7 @@ function renderAll(d) {
     makeSwitch('运行内部工人时自动展开抽屉', '新内部工人启动时自动在主窗口右侧展开实时对话抽屉', Boolean(mix.autoOpenWorkerDrawer), v => patchMix({ autoOpenWorkerDrawer: v })),
     makeSwitch('交叉复核', '复杂任务自动找其他模型并发盲评把关', Boolean(mix.blindReviewMix), v => patchMix({ blindReviewMix: v })),
     makeSwitch('蜂群协作', '开蜂群时自动让外接模型参与分工', Boolean(mix.swarmMix), v => patchMix({ swarmMix: v })),
+    makeSwitch('团队协作 (/teamwork)', '开启原生+内部工人混合团队协作，并支持自由指认角色与模型', Boolean(mix.teamworkMix), v => patchMix({ teamworkMix: v })),
   ]
   const toolsRow = el('div', 'tools-seg')
   const toolsLeft = el('div')
@@ -440,7 +469,142 @@ function renderAll(d) {
     makeSwitch('跟随主会话权限 (Turbo 全盘)', '主会话开启 Turbo 时允许第三方模型全盘读写（仍保护敏感凭据）', mix.followHostPermissions !== false, v => patchMix({ followHostPermissions: v })),
     makeSwitch('并发写任务隔离 Worktree', '多工人并行改代码时自动创建独立 git worktree 避免冲突', mix.orchestratorWorktree !== false, v => patchMix({ orchestratorWorktree: v })),
   )
-  document.getElementById('orchBox').replaceChildren(...orchNodes)
+  // Teamwork Lead & Role Assignment
+  const leadRow = el('div', 'tools-seg')
+  const leadLeft = el('div')
+  leadLeft.append(el('div', 'sw-title', '团队默认总管 (/teamwork Lead)'), el('div', 'muted', '直连聊天框输入 /teamwork 时的默认总管（可被 [lead=...] 覆盖）'))
+  const leadSel = el('select', 'sel')
+  const leadAuto = el('option', '', '跟随当前选中模型')
+  leadAuto.value = ''
+  leadSel.appendChild(leadAuto)
+  for (const p of (d.catalog || [])) {
+    for (const m of (p.models || [])) {
+      const opt = el('option', '', p.name + ' / ' + m.model)
+      opt.value = m.ref
+      leadSel.appendChild(opt)
+    }
+  }
+  leadSel.value = mix.teamworkLead || ''
+  leadSel.addEventListener('change', async () => {
+    leadSel.disabled = true
+    try { await patchMix({ teamworkLead: leadSel.value }); await tick(true) }
+    catch (e) { setNote('更新失败：' + e.message, true) }
+    finally { leadSel.disabled = false }
+  })
+  leadRow.append(leadLeft, leadSel)
+  orchNodes.push(leadRow)
+
+  const curRoles = mix.teamworkRoles && typeof mix.teamworkRoles === 'object' ? mix.teamworkRoles : {}
+  const roleEntries = Object.entries(curRoles)
+  const shortModel = r => String(r || '').split('::').slice(1).join('::') || String(r || '')
+
+  const roleBox = el('div', 'role-section')
+  const roleHead = el('div', 'role-head')
+  roleHead.append(
+    el('div', 'sw-title', '团队角色自由指认（按角色自动选模型）'),
+    el('span', 'conn' + (roleEntries.length ? ' ok' : ''), roleEntries.length ? ('已指认 ' + roleEntries.length + ' 个') : '暂未指认'),
+  )
+  roleBox.append(
+    roleHead,
+    el('div', 'muted', '点下方快捷角色或自定义名称后点「指认」保存；点已有条可快速改派模型'),
+  )
+  for (const [roleName, roleRef] of roleEntries) {
+    const rRow = el('div', 'role-item')
+    rRow.title = '点击回填以修改模型：' + roleName + ' → ' + roleRef
+    const rText = el('span', 'role-item-text', roleName + ' → ' + shortModel(roleRef))
+    rRow.append(rText)
+    rRow.addEventListener('click', ev => {
+      if (ev.target?.tagName === 'BUTTON') return
+      draftRoleName = roleName
+      draftRoleRef = roleRef
+      roleInp.value = roleName
+      if ([...roleSel.options].some(o => o.value === roleRef)) roleSel.value = roleRef
+      roleSel.focus()
+    })
+    const delBtn = el('button', 'btn', '移除')
+    delBtn.type = 'button'
+    delBtn.addEventListener('click', async ev => {
+      ev.stopPropagation()
+      delBtn.disabled = true
+      const nextRoles = { ...curRoles }
+      delete nextRoles[roleName]
+      try { await patchMix({ teamworkRoles: nextRoles }); setNote('已移除角色指认：' + roleName); await tick(true) }
+      catch (e) { setNote('更新失败：' + e.message, true) }
+      finally { delBtn.disabled = false }
+    })
+    rRow.appendChild(delBtn)
+    roleBox.appendChild(rRow)
+  }
+  const chipRow = el('div', 'chip-row')
+  for (const presetRole of ['前端', '后端', '测试', '审查', '调研']) {
+    const chip = el('button', 'chip', '+ ' + presetRole)
+    chip.type = 'button'
+    chip.addEventListener('click', () => {
+      draftRoleName = presetRole
+      roleInp.value = presetRole
+      if (curRoles[presetRole] && [...roleSel.options].some(o => o.value === curRoles[presetRole])) {
+        draftRoleRef = curRoles[presetRole]
+        roleSel.value = draftRoleRef
+      }
+      roleInp.focus()
+    })
+    chipRow.appendChild(chip)
+  }
+  roleBox.appendChild(chipRow)
+
+  const addRoleRow = el('div', 'ws-row')
+  const roleInp = el('input', 'ws-input team-role-input')
+  roleInp.type = 'text'
+  roleInp.placeholder = '角色名（如 后端）'
+  roleInp.value = draftRoleName
+  roleInp.style.flex = '0 1 124px'
+  roleInp.style.minWidth = '86px'
+  roleInp.addEventListener('input', () => { draftRoleName = roleInp.value })
+  const roleSel = el('select', 'sel team-role-select')
+  for (const p of (d.catalog || [])) {
+    for (const m of (p.models || [])) {
+      const opt = el('option', '', p.name + ' / ' + m.model)
+      opt.value = m.ref
+      roleSel.appendChild(opt)
+    }
+  }
+  if (draftRoleRef && [...roleSel.options].some(o => o.value === draftRoleRef)) {
+    roleSel.value = draftRoleRef
+  }
+  roleSel.addEventListener('change', () => { draftRoleRef = roleSel.value })
+  const addRoleBtn = el('button', 'btn', '指认')
+  addRoleBtn.type = 'button'
+  const commitRole = async () => {
+    const rk = roleInp.value.trim()
+    const rv = roleSel.value
+    if (!rk || !rv) { setNote('请先填写角色名并选择模型', true); roleInp.focus(); return }
+    addRoleBtn.disabled = true
+    try {
+      await patchMix({ teamworkRoles: { ...curRoles, [rk]: rv } })
+      draftRoleName = ''
+      draftRoleRef = rv
+      roleInp.value = ''
+      roleInp.blur()
+      setNote('已指认角色：' + rk + ' → ' + shortModel(rv))
+      await tick(true)
+    } catch (e) { setNote('更新失败：' + e.message, true) }
+    finally { addRoleBtn.disabled = false }
+  }
+  addRoleBtn.addEventListener('click', commitRole)
+  roleInp.addEventListener('keydown', ev => {
+    if (ev.key === 'Enter') {
+      ev.preventDefault()
+      commitRole()
+    }
+  })
+  addRoleRow.append(roleInp, roleSel, addRoleBtn)
+  roleBox.appendChild(addRoleRow)
+  orchNodes.push(roleBox)
+  const ae = document.activeElement
+  const editingRole = ae?.classList?.contains?.('team-role-input') || ae?.classList?.contains?.('team-role-select')
+  if (!editingRole) {
+    document.getElementById('orchBox').replaceChildren(...orchNodes)
+  }
 
   // Health list
   const health = d.health || {}

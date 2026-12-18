@@ -170,6 +170,16 @@ export const VI = {
   "推送混合开关与当前生效模型清单到远端主机": "Đẩy công tắc phối hợp và danh sách mô hình lên máy chủ từ xa",
   "仅推开关": "Chỉ đẩy công tắc",
   "仅推送 mix-settings.json 与执行规则到远端主机": "Chỉ đẩy mix-settings.json và quy tắc thực thi lên máy chủ từ xa",
+  "团队协作": "Làm việc nhóm",
+  "支持 /teamwork 混合调度并自由指认模型": "Điều phối /teamwork kết hợp và tự do chỉ định mô hình theo vai trò",
+  "团队默认总管": "Trưởng nhóm mặc định",
+  "直连 /teamwork 默认队长（可被 [lead=...] 覆盖）": "Trưởng nhóm mặc định khi dùng /teamwork trực tiếp (ghi đè qua [lead=...])",
+  "跟随当前选中模型": "Theo mô hình đang chọn",
+  "团队角色自由指认": "Chỉ định mô hình theo vai trò",
+  "按角色默认指认模型；聊天框可用 /teamwork [team=角色:模型] 或自然语言临时覆盖": "Ánh xạ vai trò tùy chỉnh sang mô hình; ghi đè bằng /teamwork [team=role:model] hoặc ngôn ngữ tự nhiên",
+  "角色名（如 后端 / 审查）": "Vai trò (vd: Backend / Review)",
+  "指认": "Chỉ định",
+  "移除": "Xóa",
 }
 
 export const VI_DIAGNOSTICS = {

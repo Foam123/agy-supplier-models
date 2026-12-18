@@ -13,7 +13,7 @@ import { localeExpression, readPreferredLocale } from './i18n.mjs'
 
 const here = dirname(fileURLToPath(import.meta.url))
 const VERSION = JSON.parse(readFileSync(new URL('./package.json', import.meta.url), 'utf8')).version
-const CORE_FILES = /^(?:main\.mjs|injector\.mjs|provider\.mjs|mix_settings\.mjs|health\.mjs|history_store\.mjs|web_tools\.mjs|mcp_bridge\.mjs|console_app\.mjs|agent\.mjs|agent_tools\.mjs|worktree\.mjs|ssh_sync\.mjs|runtime\.js|i18n(?:-[a-z-]+)?\.mjs|package\.json)$/i
+const CORE_FILES = /^(?:main\.mjs|injector\.mjs|provider\.mjs|mix_settings\.mjs|health\.mjs|history_store\.mjs|web_tools\.mjs|mcp_bridge\.mjs|console_app\.mjs|agent\.mjs|agent_tools\.mjs|teamwork\.mjs|worktree\.mjs|ssh_sync\.mjs|runtime\.js|i18n(?:-[a-z-]+)?\.mjs|package\.json)$/i
 
 export function snapshotCoreFiles(dir = here) {
   const out = {}
@@ -56,6 +56,7 @@ export function renderSidePanel(preferredLocale) {
   --ag-ok:#16a34a;--ag-ok-fg:#15803d;
   --ag-warn:#d97706;--ag-warn-fg:#b45309;
   --ag-bad:#dc2626;--ag-bad-fg:#dc2626;
+  --ag-sel-bg:#ffffff;--ag-sel-fg:#0f172a;
 }
 @media (prefers-color-scheme: dark){
   :root{
@@ -63,10 +64,11 @@ export function renderSidePanel(preferredLocale) {
     --ag-fg:var(--foreground,#f1f5f9);
     --ag-muted:var(--muted-foreground,#94a3b8);
     --ag-ok-fg:#4ade80;--ag-warn-fg:#fbbf24;--ag-bad-fg:#f87171;
+    --ag-sel-bg:#1e222b;--ag-sel-fg:#f1f5f9;
   }
 }
-:root[data-theme="light"]{--ag-ok-fg:#15803d;--ag-warn-fg:#b45309;--ag-bad-fg:#dc2626}
-:root[data-theme="dark"]{--ag-ok-fg:#4ade80;--ag-warn-fg:#fbbf24;--ag-bad-fg:#f87171}
+:root[data-theme="light"]{color-scheme:light;--ag-ok-fg:#15803d;--ag-warn-fg:#b45309;--ag-bad-fg:#dc2626;--ag-sel-bg:#ffffff;--ag-sel-fg:#0f172a}
+:root[data-theme="dark"]{color-scheme:dark;--ag-ok-fg:#4ade80;--ag-warn-fg:#fbbf24;--ag-bad-fg:#f87171;--ag-sel-bg:#1e222b;--ag-sel-fg:#f1f5f9}
 *{box-sizing:border-box;margin:0;padding:0}
 body{padding:12px 14px 20px;background:var(--ag-bg);color:var(--ag-fg);font:12.5px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei UI",sans-serif;-webkit-font-smoothing:antialiased}
 .app{max-width:600px;margin:0 auto;display:flex;flex-direction:column;gap:14px}
@@ -104,11 +106,16 @@ code.row-val{font-family:ui-monospace,Consolas,monospace;font-size:11px;word-bre
 .pill{position:relative;width:30px;height:17px;border-radius:999px;background:color-mix(in srgb,var(--ag-fg) 20%,transparent);flex:none;transition:background-color .18s ease}
 .pill::after{content:'';position:absolute;top:2px;left:2px;width:13px;height:13px;border-radius:50%;background:#fff;box-shadow:0 1px 2px rgba(0,0,0,.22);transition:transform .18s cubic-bezier(.2,.8,.2,1)}
 .switch[aria-checked="true"] .pill{background:var(--ag-ok)}.switch[aria-checked="true"] .pill::after{transform:translateX(13px)}
-.tools-seg{display:flex;justify-content:space-between;align-items:center;gap:10px;padding:4px 0}
-.ws-wrap{display:flex;flex-direction:column;gap:4px;padding:6px 0 2px}
-.ws-row{display:flex;gap:6px;align-items:center}
-.ws-input{flex:1;min-width:0;appearance:none;background:var(--ag-surface);border:1px solid var(--ag-border);color:var(--ag-fg);border-radius:6px;padding:4px 8px;font:11.5px/16px ui-monospace,Consolas,monospace;outline:none}
+.tools-seg,.seg-wrap{display:flex;justify-content:space-between;align-items:center;gap:10px;padding:4px 0;flex-wrap:wrap;min-width:0}
+.sw-copy{flex:1 1 160px;min-width:0}
+.ws-wrap{display:flex;flex-direction:column;gap:4px;padding:6px 0 2px;min-width:0}
+.ws-row{display:flex;gap:6px;align-items:center;width:100%;min-width:0}
+.ws-row > .btn{flex:none;white-space:nowrap}
+.ws-input{flex:1 1 0;min-width:0;appearance:none;background:var(--ag-surface);border:1px solid var(--ag-border);color:var(--ag-fg);border-radius:6px;padding:4px 8px;font:11.5px/16px ui-monospace,Consolas,monospace;outline:none}
+select.ws-input{background-color:var(--ag-sel-bg);color:var(--ag-sel-fg);padding-right:20px;background-image:linear-gradient(45deg,transparent 50%,var(--ag-muted) 50%),linear-gradient(135deg,var(--ag-muted) 50%,transparent 50%);background-position:calc(100% - 11px) 50%,calc(100% - 6px) 50%;background-size:5px 5px,5px 5px;background-repeat:no-repeat;cursor:pointer}
+select.ws-input option,select.ws-input optgroup{background-color:var(--ag-sel-bg);color:var(--ag-sel-fg)}
 .ws-input:focus{border-color:color-mix(in srgb,var(--ag-fg) 40%,transparent)}
+.muted{overflow-wrap:anywhere;word-break:break-word}
 .prov-title{font-size:11px;font-weight:500;color:var(--ag-muted);margin:6px 0 2px}
 .model-row{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:5px 0}
 .model-name{display:flex;align-items:center;gap:8px;min-width:0;flex:1;font-size:12.5px}
@@ -141,6 +148,8 @@ const statusLabel = value => value == null ? '' : t(value)
 const token = new URLSearchParams(location.search).get('token') || ''
 let probing = false
 let lastSig = ''
+let draftRoleName = ''
+let draftRoleRef = ''
 const expandedSessions = new Set()
 const sessionDetails = new Map()
 function syncTheme() {
@@ -433,6 +442,112 @@ function renderOrchestrator(d) {
     makeSwitch('followHostPermissions', t("跟随主会话权限 (Turbo 全盘)"), t("主会话开启 Turbo 时自动允许第三方模型全盘读写，保留密钥保护"), mix.followHostPermissions !== false),
     makeSwitch('orchestratorWorktree', t("并发写任务隔离 Worktree"), t("多工人并行改代码时自动创建独立 git worktree 避免冲突"), mix.orchestratorWorktree !== false),
   )
+  const ae = document.activeElement
+  const editingRole = ae?.classList?.contains?.('team-role-input') || ae?.classList?.contains?.('team-role-select')
+  if (!editingRole) {
+    const leadWrap = el('div', 'seg-wrap')
+    const leadLeft = el('div', 'sw-copy')
+    leadLeft.append(el('div', 'sw-title', t("团队默认总管")), el('div', 'muted', t("直连 /teamwork 默认队长（可被 [lead=...] 覆盖）")))
+    const leadSel = el('select', 'ws-input')
+    leadSel.style.flex = '0 1 180px'
+    leadSel.style.minWidth = '145px'
+    leadSel.style.fontFamily = 'inherit'
+    const leadAuto = el('option', '', t("跟随当前选中模型"))
+    leadAuto.value = ''
+    leadSel.appendChild(leadAuto)
+    for (const p of (d.catalog || [])) {
+      for (const m of (p.models || [])) {
+        const opt = el('option', '', p.name + ' / ' + m.model)
+        opt.value = m.ref
+        leadSel.appendChild(opt)
+      }
+    }
+    leadSel.value = mix.teamworkLead || ''
+    leadSel.addEventListener('change', async () => {
+      leadSel.disabled = true
+      try { await postApi('/api/mix', { teamworkLead: leadSel.value }); await tick(true) }
+      catch (e) { document.getElementById('probeNote').textContent = t("更新失败：") + e.message }
+      finally { leadSel.disabled = false }
+    })
+    leadWrap.append(leadLeft, leadSel)
+    children.push(leadWrap)
+
+    const roleWrap = el('div', 'ws-wrap')
+    roleWrap.style.gap = '6px'
+    roleWrap.append(
+      el('div', 'sw-title', t("团队角色自由指认")),
+      el('div', 'muted', t("按角色默认指认模型；聊天框可用 /teamwork [team=角色:模型] 或自然语言临时覆盖")),
+    )
+    const curRoles = mix.teamworkRoles && typeof mix.teamworkRoles === 'object' ? mix.teamworkRoles : {}
+    const shortM = r => String(r || '').split('::').slice(1).join('::') || String(r || '')
+    for (const [roleName, roleRef] of Object.entries(curRoles)) {
+      const rRow = makeRow(roleName, shortM(roleRef), 'ok', roleRef)
+      const delBtn = el('button', 'btn', t("移除"))
+      delBtn.type = 'button'
+      delBtn.addEventListener('click', async () => {
+        delBtn.disabled = true
+        const nextRoles = { ...curRoles }
+        delete nextRoles[roleName]
+        try { await postApi('/api/mix', { teamworkRoles: nextRoles }); await tick(true) }
+        catch (e) { document.getElementById('probeNote').textContent = t("更新失败：") + e.message }
+        finally { delBtn.disabled = false }
+      })
+      rRow.appendChild(delBtn)
+      roleWrap.appendChild(rRow)
+    }
+    const addRow = el('div', 'ws-row')
+    const rInp = el('input', 'ws-input team-role-input')
+    rInp.type = 'text'
+    rInp.placeholder = t("角色名（如 后端 / 审查）")
+    rInp.value = draftRoleName
+    rInp.style.flex = '0 1 116px'
+    rInp.style.minWidth = '82px'
+    rInp.addEventListener('input', () => { draftRoleName = rInp.value })
+    const rSel = el('select', 'ws-input team-role-select')
+    rSel.style.flex = '1 1 110px'
+    rSel.style.fontFamily = 'inherit'
+    for (const p of (d.catalog || [])) {
+      for (const m of (p.models || [])) {
+        const opt = el('option', '', p.name + ' / ' + m.model)
+        opt.value = m.ref
+        rSel.appendChild(opt)
+      }
+    }
+    if (draftRoleRef && [...rSel.options].some(o => o.value === draftRoleRef)) {
+      rSel.value = draftRoleRef
+    }
+    rSel.addEventListener('change', () => { draftRoleRef = rSel.value })
+    const addBtn = el('button', 'btn', t("指认"))
+    addBtn.type = 'button'
+    const commitRole = async () => {
+      const rk = rInp.value.trim()
+      const rv = rSel.value
+      if (!rk || !rv) return
+      addBtn.disabled = true
+      try {
+        await postApi('/api/mix', { teamworkRoles: { ...curRoles, [rk]: rv } })
+        draftRoleName = ''
+        draftRoleRef = rv
+        rInp.value = ''
+        rInp.blur()
+        await tick(true)
+      } catch (e) {
+        document.getElementById('probeNote').textContent = t("更新失败：") + e.message
+      } finally {
+        addBtn.disabled = false
+      }
+    }
+    addBtn.addEventListener('click', commitRole)
+    rInp.addEventListener('keydown', ev => {
+      if (ev.key === 'Enter') {
+        ev.preventDefault()
+        commitRole()
+      }
+    })
+    addRow.append(rInp, rSel, addBtn)
+    roleWrap.appendChild(addRow)
+    children.push(roleWrap)
+  }
   const availMcp = Array.isArray(d.availableMcpServers) ? d.availableMcpServers : []
   if (availMcp.length) {
     const enabledSet = new Set(Array.isArray(mix.mcpServers) ? mix.mcpServers : [])
@@ -648,6 +763,7 @@ async function tick(force = false) {
         makeSwitch('autoOpenWorkerDrawer', t("运行内部工人时自动展开抽屉"), t("新内部工人启动时自动在主窗口右侧展开实时对话抽屉"), Boolean(mix.autoOpenWorkerDrawer)),
         makeSwitch('blindReviewMix', t("交叉复核"), t("复杂任务自动找其他模型一起把关"), Boolean(mix.blindReviewMix)),
         makeSwitch('swarmMix', t("蜂群协作"), t("开蜂群时自动让外接模型参与分工"), Boolean(mix.swarmMix)),
+        makeSwitch('teamworkMix', t("团队协作"), t("支持 /teamwork 混合调度并自由指认模型"), Boolean(mix.teamworkMix)),
         makeToolsRow(mix.chatToolsMode || 'web_readonly'),
         makeMaxTurnsRow(mix.maxChatToolTurns === -1 ? -1 : (mix.maxChatToolTurns || 30)),
         makeWorkspaceRow(mix.defaultWorkspace || ''),

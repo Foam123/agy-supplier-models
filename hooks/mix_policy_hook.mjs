@@ -76,7 +76,7 @@ async function main() {
 
   const convId = String(input?.conversationId || 'default')
   const mix = loadMixConfig()
-  const active = Boolean(mix.blindReviewMix || mix.swarmMix)
+  const active = Boolean(mix.blindReviewMix || mix.swarmMix || mix.teamworkMix)
   const stateFile = hookStatePath(input)
   const allState = readHookState(stateFile)
   const prev = allState[convId]
@@ -91,6 +91,10 @@ async function main() {
     ? JSON.stringify({
       b: mix.blindReviewMix,
       s: mix.swarmMix,
+      tw: Boolean(mix.teamworkMix),
+      twl: mix.teamworkLead || '',
+      twp: mix.teamworkPreferred || [],
+      twr: mix.teamworkRoles || {},
       bp: mix.blindReviewPreferred || [],
       sp: mix.swarmPreferred || [],
       ex: mix.excludeFromAutoMix || [],
@@ -117,7 +121,7 @@ async function main() {
   process.stdout.write(JSON.stringify({
     injectSteps: [{
       systemMessage: {
-        systemMessage: '[供应商混合协作开关更新] 用户已关闭第三方模型混合协作开关（多模型并发盲评混合第三方：关闭；蜂群模式混合启用第三方：关闭）。后续请恢复仅使用原生模型，除非用户明确点名调用第三方模型。',
+        systemMessage: '[供应商混合协作开关更新] 用户已关闭第三方模型混合协作开关（多模型并发盲评混合第三方：关闭；蜂群模式混合启用第三方：关闭；团队协作混合第三方：关闭）。后续请恢复仅使用原生模型，除非用户明确点名调用第三方模型。',
       },
     }],
   }))

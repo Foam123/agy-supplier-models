@@ -27,6 +27,9 @@ git clone https://github.com/holoiallo/agy-supplier-models.git "$HOME/.gemini/co
    - 开启后，主力原生模型遇到复杂方案设计、Code Review、疑难排障或高风险改动时，会自动择机挑选健康且未冷却的第三方模型并发调用 `supplier_parallel` 盲评，再综合去重裁决。
 2. **蜂群模式混合启用第三方**
    - 开启后，主力模型在执行 `/swarm`（蜂群）或多智能体并行任务时，会自动将部分调研/审计或独立编码子任务委派给 `supplier_agent_run`（或用 `supplier_parallel` 做阶段验收），与原生 Gemini 工人混合协同。
+3. **团队协作（`/teamwork` 混合 + 直连）与自由指认**
+   - **方案 A（直连聊天框 `/teamwork`，零消耗原生额度）**：在聊天框选中任意外接模型并输入 `/teamwork [skip-interview] [lead=模型] [workers=模型1,模型2] [team=角色:模型,...] 你的需求`（或在正文自然语言指认），当前模型自动作为 Team Lead，通过 `team_spawn_worker` / `team_wait_workers` / `team_merge_worker` / `team_parallel_review` 调度多个内部工人在独立 worktree 并发干活，并实时显示在右侧内部工人抽屉中；发送 `/teamwork-exit` 可退出团队模式。
+   - **方案 B（原生主控混合 `/teamwork`）**：开启「团队协作」开关后，原生主力模型执行团队任务或收到用户指认模型分工时，会亲自担任 Team Lead 并发调度内部工人池并遵循用户在控制台或对话中指认的「角色 → 模型」映射。
 
 开关状态持久化保存并通过插件的 `PreInvocation` Hook 自动同步给主力模型，且会自动标注冷却中模型提醒主力模型避开。
 
@@ -45,9 +48,10 @@ git clone https://github.com/holoiallo/agy-supplier-models.git "$HOME/.gemini/co
 - **为什么启用了混合开关后，对话还是消耗 Gemini 额度？**
   - 「多模型并发盲评混合第三方」与「蜂群模式混合启用第三方」是给**原生主力模型**使用的协作 Hook，会让原生模型通过 MCP 调度第三方模型帮忙复核或分工，因此主对话本身仍走原生额度。
   - 若想**完全使用第三方模型且不花原生额度**，请直接打开输入框左下角模型选择器，点选底部分组里的第三方模型（按钮出现绿点标记即已切入直连模式）。
-- **是否支持 Swarm 与 Orchestrator？**
+- **是否支持 Swarm、Teamwork 与 Orchestrator？**
   - **Swarm（蜂群）**：已原生支持。打开「蜂群模式混合启用第三方」后，`/swarm` 与多智能体会把子任务自动混合委派给 `supplier_agent_run` / `supplier_parallel`（支持在 `mix-settings.json` 中通过 `swarmPreferred` / `blindReviewPreferred` / `excludeFromAutoMix` 预设优先级）。
-  - **Orchestrator**：Antigravity 原生 Orchestrator 由服务端托管编排，插件暂不能直接替换其内部模型槽位；建议开启双混合开关协作，或在聊天框直选外接模型并启用「联网+读写」直连工具循环。
+  - **Teamwork（`/teamwork` 团队协作）**：同时支持**直连聊天框 `/teamwork`（全内部工人、零原生额度）**与**原生主控混合团队（`teamworkMix`）**，支持在控制台预设「默认总管」和任意「角色 → 模型」指认，或在指令中用 `[lead=...]` / `[workers=...]` / `[team=角色:模型]` / 自然语言随时覆盖。
+  - **Orchestrator**：Antigravity 原生 Orchestrator 由服务端托管编排，插件暂不能直接替换其内部模型槽位；建议开启混合开关协作，或在聊天框直选外接模型并启用「联网+读写」直连工具循环 / `/teamwork`。
 
 ## 多语言（简体中文 / English / Tiếng Việt）
 

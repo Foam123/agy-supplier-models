@@ -1,5 +1,5 @@
 (({ locale, setting, t, diagnostic, runtimeHash = '' }) => {
-  const VERSION = '1.7.6'
+  const VERSION = '1.7.7'
   if (globalThis.__agySupplier?.version === VERSION && globalThis.__agySupplier.locale === locale && globalThis.__agySupplier.localeSetting === setting && (!runtimeHash || globalThis.__agySupplier.runtimeHash === runtimeHash)) { globalThis.__agySupplier.ping?.(); return 'already-installed' }
   globalThis.__agySupplier?.dispose?.()
 
@@ -385,11 +385,16 @@
     try {
       const store = fiberValue(anchor || findComposer(), v => typeof v?.store?.getState === 'function')?.store
       const st = store?.getState?.()
-      const projects = Array.isArray(st?.sidebarProjects?.projects) ? st.sidebarProjects.projects : []
-      const urlProject = new URLSearchParams(location.search || '').get('project')
+      const projects = [
+        ...(Array.isArray(st?.sidebarProjects?.projects) ? st.sidebarProjects.projects : []),
+        ...(Array.isArray(st?.projects?.projects) ? st.projects.projects : []),
+        ...(Array.isArray(st?.projects?.items) ? st.projects.items : []),
+        ...(st?.projects?.byId && typeof st.projects.byId === 'object' ? Object.values(st.projects.byId) : []),
+      ]
+      const urlProject = extractUrlProjectId()
       if (urlProject && urlProject !== 'outside-of-project') {
         const match = projects.find(p => p?.id === urlProject)
-        const uri = Array.isArray(match?.folderUris) ? normalizeWorkspaceUri(match.folderUris[0]) : ''
+        const uri = extractProjectFolderUris(match)[0] || ''
         if (uri) return uri
       }
       const cid = conversationId()
@@ -435,43 +440,101 @@
     } catch {}
   }
 
+  function extractProjectFolderUris(project) {
+    if (!project || typeof project !== 'object') return []
+    const raw = []
+    if (Array.isArray(project.folderUris)) raw.push(...project.folderUris)
+    if (Array.isArray(project.workspaceUris)) raw.push(...project.workspaceUris)
+    if (Array.isArray(project.workspaces)) {
+      for (const w of project.workspaces) {
+        if (typeof w === 'string') raw.push(w)
+        else if (w && typeof w === 'object') {
+          if (typeof w.workspaceFolderAbsoluteUri === 'string') raw.push(w.workspaceFolderAbsoluteUri)
+          else if (typeof w.uri === 'string') raw.push(w.uri)
+        }
+      }
+    }
+    if (typeof project.uri === 'string') raw.push(project.uri)
+    const out = []
+    for (const uri of raw) {
+      if (typeof uri !== 'string') continue
+      const normalized = uri.trim().replace(/^file:\/\/\/([a-zA-Z])%3A/i, 'file:///$1:')
+      if (/^file:\/\/\/[^/]/i.test(normalized) || /^file:\/\/\/\//i.test(normalized) || /^vscode-remote:\/\//i.test(normalized)) {
+        if (!out.includes(normalized)) out.push(normalized)
+      }
+    }
+    return out
+  }
+
+  function extractUrlProjectId() {
+    try {
+      const qs = new URLSearchParams(location.search || '')
+      const fromQuery = qs.get('project') || qs.get('projectId') || ''
+      if (fromQuery) return fromQuery
+      const pathMatch = String(location.pathname || '').match(/^\/(?:p|project|projects)\/([a-zA-Z0-9_-]+)/i)
+      return pathMatch ? pathMatch[1] : ''
+    } catch { return '' }
+  }
+
   function selectedLandingProject(anchor) {
     const store = fiberValue(anchor || findComposer(), v => typeof v?.store?.getState === 'function')?.store
     try {
-      const state = store?.getState()
-      const urlProject = new URLSearchParams(location.search || '').get('project')
-      const selection = state?.newConvoResourceSelector
+      const st = store?.getState()
+      const urlProject = extractUrlProjectId()
+      const selection = st?.newConvoResourceSelector
       if (urlProject === 'outside-of-project' || (!urlProject && selection?.isMagicWorkspaceSelected)) return null
-      const projectId = urlProject || (selection?.lastLocalSelection?.kind === 'project'
-        ? selection.lastLocalSelection.id
-        : selection?.lastSelectedProjectId)
+      const projectId = urlProject
+        || selection?.selectedProjectId
+        || selection?.activeProjectId
+        || selection?.projectId
+        || (selection?.selectedResource?.kind === 'project' ? selection.selectedResource.id : '')
+        || (selection?.lastLocalSelection?.kind === 'project' ? selection.lastLocalSelection.id : selection?.lastSelectedProjectId)
+        || st?.sidebarProjects?.selectedProjectId
+        || st?.sidebarProjects?.activeProjectId
+        || st?.projects?.selectedProjectId
+        || st?.projects?.activeProjectId
       if (!projectId || projectId === 'outside-of-project') return null
-      const match = state?.sidebarProjects?.projects?.find(project => project?.id === projectId)
-      if (!Array.isArray(match?.folderUris)) return null
-      const workspaceUris = match.folderUris.flatMap(uri => {
-        if (typeof uri !== 'string') return []
-        const normalized = uri.trim().replace(/^file:\/\/\/([a-zA-Z])%3A/i, 'file:///$1:')
-        return /^file:\/\/\/[^/]/i.test(normalized) || /^file:\/\/\/\//i.test(normalized) ? [normalized] : []
-      })
-      return workspaceUris.length ? { projectId, workspaceUris } : null
+      const projectLists = [
+        ...(Array.isArray(st?.sidebarProjects?.projects) ? st.sidebarProjects.projects : []),
+        ...(Array.isArray(st?.projects?.projects) ? st.projects.projects : []),
+        ...(Array.isArray(st?.projects?.items) ? st.projects.items : []),
+        ...(st?.projects?.byId && typeof st.projects.byId === 'object' ? Object.values(st.projects.byId) : []),
+      ]
+      const match = projectLists.find(project => project?.id === projectId)
+      const workspaceUris = extractProjectFolderUris(match)
+      if (!workspaceUris.length && !match) return urlProject ? { projectId, workspaceUris: [] } : null
+      return { projectId, workspaceUris }
     } catch { return null }
   }
 
-  async function createLandingConversation(prompt = '', selectionRef = '') {
-    const service = nativeService()
-    const router = nativeRouter()
+  async function createLandingConversation(prompt = '', selectionRef = '', anchor = null) {
+    const service = nativeService(anchor)
+    const router = nativeRouter(anchor)
     if (!service?.startCascade || !router?.navigate) throw new Error(t("当前页面无法自动创建会话"))
     const id = crypto.randomUUID()
     if (selectionRef) {
       try { localStorage.setItem(selectionKeyFor(id), selectionRef) } catch {}
     }
-    const project = selectedLandingProject()
-    await service.startCascade({
-      cascadeId: id, trajectoryType: 2, source: 1,
-      ...(project ? { workspaceUris: project.workspaceUris } : {}),
-    })
+    const project = selectedLandingProject(anchor)
+    const startReq = {
+      cascadeId: id,
+      trajectoryType: 2,
+      source: 1,
+      ...(project?.projectId ? { projectId: project.projectId } : {}),
+      ...(project?.workspaceUris?.length ? { workspaceUris: project.workspaceUris } : {}),
+    }
+    try {
+      await service.startCascade(startReq)
+    } catch (err) {
+      if (startReq.projectId) {
+        const { projectId: _omit, ...fallbackReq } = startReq
+        await service.startCascade(fallbackReq)
+      } else {
+        throw err
+      }
+    }
     const route = { to: `/c/${id}` }
-    if (project) route.search = prev => ({ ...prev, project: project.projectId })
+    if (project?.projectId) route.search = prev => ({ ...prev, project: project.projectId })
     await router.navigate(route)
     for (let i = 0; i < 60; i++) {
       if (hasConversationView()) {
@@ -480,7 +543,7 @@
         if (title && typeof service.updateConversationAnnotations === 'function') {
           try { await service.updateConversationAnnotations([id], { title }, true) } catch {}
         }
-        return id
+        return { id, project }
       }
       await new Promise(resolve => setTimeout(resolve, 100))
     }
@@ -658,6 +721,7 @@
       return {
         blindReviewMix: Boolean(parsed?.blindReviewMix),
         swarmMix: Boolean(parsed?.swarmMix),
+        ...(parsed?.teamworkMix ? { teamworkMix: true } : {}),
         chatToolsMode: mode,
         ...(parsed?.hideMenuControls ? { hideMenuControls: true } : {}),
         ...(exec ? { orchestratorExecutor: exec } : {}),
@@ -678,9 +742,13 @@
     const hideMenuControls = typeof cfg?.hideMenuControls === 'boolean'
       ? cfg.hideMenuControls
       : Boolean(state.mixConfig?.hideMenuControls)
+    const teamworkMix = typeof cfg?.teamworkMix === 'boolean'
+      ? cfg.teamworkMix
+      : Boolean(state.mixConfig?.teamworkMix)
     const next = {
       blindReviewMix: Boolean(cfg?.blindReviewMix),
       swarmMix: Boolean(cfg?.swarmMix),
+      ...(teamworkMix ? { teamworkMix: true } : {}),
       chatToolsMode: mode,
       ...(hideMenuControls ? { hideMenuControls: true } : {}),
       ...(exec ? { orchestratorExecutor: exec } : {}),
@@ -734,9 +802,12 @@
     refreshMenu(true)
   }
   function toggleMixConfig(key) {
-    if (key !== 'blindReviewMix' && key !== 'swarmMix') return
-    const next = saveMixConfigLocal({ ...state.mixConfig, [key]: !state.mixConfig[key] })
-    try { globalThis.__agySupplierBridge?.(JSON.stringify({ type: 'setMixConfig', ...next })) } catch {}
+    if (key !== 'blindReviewMix' && key !== 'swarmMix' && key !== 'teamworkMix') return
+    const nextVal = !state.mixConfig[key]
+    const next = saveMixConfigLocal({ ...state.mixConfig, [key]: nextVal })
+    const bridgeMsg = { type: 'setMixConfig', ...next }
+    if (key === 'teamworkMix') bridgeMsg.teamworkMix = nextVal
+    try { globalThis.__agySupplierBridge?.(JSON.stringify(bridgeMsg)) } catch {}
     applyTrigger()
     refreshMenu(true)
     syncComposerGenerating()
@@ -1054,7 +1125,7 @@
     const trigger = findTrigger()
     if (!trigger) return
     const selected = state.selected
-    const mixOn = Boolean(state.mixConfig?.blindReviewMix || state.mixConfig?.swarmMix)
+    const mixOn = Boolean(state.mixConfig?.blindReviewMix || state.mixConfig?.swarmMix || state.mixConfig?.teamworkMix)
     let label = trigger.querySelector(':scope > .agy-supplier-selected-label')
     const parent = trigger.parentElement
     const existingEffortPill = parent?.querySelector?.('[data-agy-supplier-trigger-effort]')
@@ -1486,6 +1557,7 @@
     const mixItems = [
       { key: 'blindReviewMix', title: t("交叉复核"), note: t("复杂任务自动找其他模型一起把关") },
       { key: 'swarmMix', title: t("蜂群协作"), note: t("开蜂群时自动让外接模型参与分工") },
+      { key: 'teamworkMix', title: t("团队协作"), note: t("支持 /teamwork 混合调度并自由指认模型") },
     ]
     for (const item of mixItems) {
       const checked = Boolean(state.mixConfig?.[item.key])
@@ -2029,7 +2101,7 @@
         dot.className = 'agy-supplier-tool-dot'
         dot.setAttribute('data-status', item.status || 'running')
         const txt = document.createElement('span')
-        const argHint = item.args?.query || item.args?.url || item.args?.path || item.args?.pattern || item.args?.command || ''
+        const argHint = item.args?.role || item.args?.query || item.args?.url || item.args?.path || item.args?.pattern || item.args?.command || item.args?.sessionId || ''
         txt.textContent = `${item.name}${argHint ? `(${String(argHint).slice(0, 50)})` : ''}${item.summary ? ` → ${diagnostic(item.summary)}` : ''}`
         row.append(dot, txt)
         tList.appendChild(row)
@@ -2556,7 +2628,7 @@
     const slice = omitted ? tools.slice(-MAX_ITEMS) : tools
     const lines = slice.map(item => {
       const args = item?.args && typeof item.args === 'object' ? item.args : {}
-      const hint = args.path || args.command || args.query || args.url || args.pattern || ''
+      const hint = args.role || args.path || args.command || args.query || args.url || args.pattern || args.sessionId || ''
       const shortHint = hint ? `(${String(hint).slice(0, 80)})` : ''
       const status = item?.status ? ` [${item.status}]` : ''
       const summary = item?.summary ? ` -> ${String(item.summary).slice(0, 80)}` : ''
@@ -3058,11 +3130,13 @@
     }
     state.creating = true
     let targetConvId = conversationId()
+    let createdProject = null
     try {
       if (landing) {
         showLandingStatus(t("正在创建新的供应商会话…"), false, { timeoutMs: 0 })
         try {
-          await createLandingConversation(prompt || t("[图片]"), selected.ref)
+          const created = await createLandingConversation(prompt || t("[图片]"), selected.ref, composer)
+          createdProject = created?.project || null
           showLandingStatus(t("已进入新会话，正在请求供应商…"), false, { timeoutMs: 3000 })
         } catch (error) {
           showLandingStatus(t("创建会话失败：{0}", error?.message || error), true)
@@ -3147,7 +3221,7 @@
     } else if (images.length && contextMessages.length) {
       contextMessages[contextMessages.length - 1] = { ...contextMessages[contextMessages.length - 1], images }
     }
-    const activeWorkspaceUri = resolveActiveWorkspaceUri(composer)
+    const activeWorkspaceUri = resolveActiveWorkspaceUri(composer) || createdProject?.workspaceUris?.[0] || ''
     const payload = {
       type: 'complete',
       requestId: id,
@@ -4417,7 +4491,7 @@
             dot.className = 'agy-supplier-tool-dot'
             dot.setAttribute('data-status', item.status || 'running')
             const txt = document.createElement('span')
-            const argHint = item.args?.query || item.args?.url || item.args?.path || item.args?.pattern || item.args?.command || ''
+            const argHint = item.args?.role || item.args?.query || item.args?.url || item.args?.path || item.args?.pattern || item.args?.command || item.args?.sessionId || ''
             txt.textContent = `${item.name}${argHint ? `(${String(argHint).slice(0, 50)})` : ''}${item.summary ? ` → ${diagnostic(item.summary)}` : ''}`
             row.append(dot, txt)
             return row
