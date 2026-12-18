@@ -194,6 +194,7 @@ export function pickMixConfigPatch(data) {
     ...(typeof data.teamworkLead === 'string' ? { teamworkLead: data.teamworkLead } : {}),
     ...(Array.isArray(data.teamworkPreferred) ? { teamworkPreferred: data.teamworkPreferred } : {}),
     ...(data.teamworkRoles && typeof data.teamworkRoles === 'object' && !Array.isArray(data.teamworkRoles) ? { teamworkRoles: data.teamworkRoles } : {}),
+    ...(data.contextWindows && typeof data.contextWindows === 'object' && !Array.isArray(data.contextWindows) ? { contextWindows: data.contextWindows } : {}),
     ...(data.chatToolsMode ? { chatToolsMode: String(data.chatToolsMode) } : {}),
     ...(data.maxChatToolTurns !== undefined ? { maxChatToolTurns: data.maxChatToolTurns } : {}),
     ...(typeof data.defaultWorkspace === 'string' ? { defaultWorkspace: data.defaultWorkspace } : {}),
@@ -237,12 +238,27 @@ function cleanRoleMap(raw) {
   return out
 }
 
+function cleanContextWindowMap(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {}
+  const out = {}
+  for (const [k, v] of Object.entries(raw)) {
+    const key = String(k || '').trim().slice(0, 160)
+    const n = Number(v)
+    if (key && Number.isFinite(n) && n >= 4096) {
+      out[key] = Math.min(4_000_000, Math.floor(n))
+    }
+    if (Object.keys(out).length >= 64) break
+  }
+  return out
+}
+
 export function normalizeMixConfig(raw) {
   const mode = String(raw?.chatToolsMode || '').trim()
   const blindReviewPreferred = cleanRefList(raw?.blindReviewPreferred)
   const swarmPreferred = cleanRefList(raw?.swarmPreferred)
   const teamworkPreferred = cleanRefList(raw?.teamworkPreferred)
   const teamworkRoles = cleanRoleMap(raw?.teamworkRoles)
+  const contextWindows = cleanContextWindowMap(raw?.contextWindows)
   const teamworkLead = typeof raw?.teamworkLead === 'string' ? raw.teamworkLead.trim().slice(0, 160) : ''
   const excludeFromAutoMix = cleanRefList(raw?.excludeFromAutoMix)
   const mcpServers = cleanRefList(raw?.mcpServers)
@@ -266,6 +282,7 @@ export function normalizeMixConfig(raw) {
     ...(teamworkLead ? { teamworkLead } : {}),
     ...(teamworkPreferred.length ? { teamworkPreferred } : {}),
     ...(Object.keys(teamworkRoles).length ? { teamworkRoles } : {}),
+    ...(Object.keys(contextWindows).length ? { contextWindows } : {}),
     ...(maxChatToolTurns ? { maxChatToolTurns } : {}),
     ...(defaultWorkspace ? { defaultWorkspace } : {}),
     ...(blindReviewPreferred.length ? { blindReviewPreferred } : {}),

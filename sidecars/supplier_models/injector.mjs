@@ -27,7 +27,7 @@ import {
   saveHostMixConfig,
   saveMixConfig,
 } from './mix_settings.mjs'
-import { cleanImages, formatProtocolMessages, inferContextWindow, loadCatalog, publicCatalog, resolveModelRef, streamCompletion, streamTurnWithTools } from './provider.mjs'
+import { cleanImages, computeCompactionBudget, formatProtocolMessages, inferContextWindow, loadCatalog, publicCatalog, resolveModelRef, streamCompletion, streamTurnWithTools } from './provider.mjs'
 import { parseSshRemoteUri, resolveSshRemoteContext, tryValidateSshHost } from './ssh_sync.mjs'
 import { buildTeamworkBanner, buildTeamworkSystemPrompt, createTeamworkToolBundle, detectTeamworkConversation, resolveTeamModelRef } from './teamwork.mjs'
 
@@ -492,7 +492,8 @@ export function createSupplierInjector({
   }
 
   function publicModels() {
-    return publicCatalog(getCatalog())
+    const cfg = loadMixConfig(mixStore)
+    return publicCatalog(getCatalog(), cfg.contextWindows)
   }
 
   async function pushCatalog(entry, force = false) {
@@ -513,6 +514,7 @@ export function createSupplierInjector({
       cfg.teamworkLead || '',
       cfg.teamworkPreferred || [],
       cfg.teamworkRoles || {},
+      cfg.contextWindows || {},
       cfg.chatToolsMode,
       cfg.maxChatToolTurns || 0,
       cfg.defaultWorkspace || '',
@@ -936,7 +938,12 @@ export function createSupplierInjector({
     }
     const buildMetrics = () => {
       if (!hasUsage) return null
-      const contextWindow = inferContextWindow(resolvedProviderForMetrics, resolvedProviderForMetrics?.model || ref.split('::').slice(1).join('::'))
+      const mixForMetrics = loadMixConfig(mixStore)
+      const contextWindow = inferContextWindow(
+        resolvedProviderForMetrics,
+        resolvedProviderForMetrics?.model || effectiveRef.split('::').slice(1).join('::'),
+        mixForMetrics.contextWindows,
+      )
       const contextTokens = lastInputTokens + lastOutputTokens
       const contextPct = contextWindow > 0 && contextTokens > 0
         ? Math.round((contextTokens / contextWindow) * 1000) / 10
@@ -1177,8 +1184,10 @@ export function createSupplierInjector({
         let lastToolProgressAt = 0
         const maxChatToolTurns = resolveMaxChatToolTurns({ payloadMax: payload.maxToolTurns, mixCfg })
         const isUnlimited = maxChatToolTurns === UNLIMITED_CHAT_TOOL_TURNS
+        const chatCtxWin = inferContextWindow(provider, provider.model, mixCfg.contextWindows)
+        const chatCompactBudget = computeCompactionBudget(chatCtxWin)
         for (let turn = 1; isUnlimited || turn <= maxChatToolTurns; turn++) {
-          if (turn > 1) compactProtocolToolOutputs(provider.protocol, protocolMessages)
+          if (turn > 1) compactProtocolToolOutputs(provider.protocol, protocolMessages, chatCompactBudget)
           let sepAdded = false
           const separateFromPreviousTurn = answer.length > 0 && !continuing
           continuing = false
@@ -1314,7 +1323,7 @@ export function createSupplierInjector({
         }
         if (needsAnswer) {
           controller.signal.throwIfAborted()
-          compactProtocolToolOutputs(provider.protocol, protocolMessages)
+          compactProtocolToolOutputs(provider.protocol, protocolMessages, chatCompactBudget)
           let wrapSepAdded = false
           const needWrapSep = answer.length > 0
           try {

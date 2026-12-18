@@ -249,9 +249,11 @@ test('provider.mjs extracts usage across 4 protocols, infers context windows, an
   })
   assert.deepEqual(gem, { inputTokens: 4000, outputTokens: 500, cachedTokens: 2500, reasoningTokens: 300 })
 
-  assert.equal(inferContextWindow({ protocol: 'openai', model: 'group/deepseek-v4-flash' }), 131_072)
+  assert.equal(inferContextWindow({ protocol: 'openai', model: 'group/deepseek-v4-flash' }), 1_000_000)
+  assert.equal(inferContextWindow({ protocol: 'openai', model: 'deepseek-v3' }), 131_072)
   assert.equal(inferContextWindow({ protocol: 'gemini', model: 'gemini-4-hydrogen' }), 1_000_000)
-  assert.equal(inferContextWindow({ protocol: 'openai', model: 'raccoon/sn-minimax-m4' }), 204_800)
+  assert.equal(inferContextWindow({ protocol: 'openai', model: 'raccoon/sn-minimax-m4' }), 1_000_000)
+  assert.equal(inferContextWindow({ id: 'p1', protocol: 'openai', model: 'raccoon/sn-minimax-m4' }, 'raccoon/sn-minimax-m4', { 'p1::raccoon/sn-minimax-m4': 524_288 }), 524_288)
 
   const compacted = compactTurns([{ id: 't1', prompt: 'hi', answer: 'ok', metrics: { tokPerSec: 52.3, cacheHitPct: 75, contextTokens: 1500, contextWindow: 131072, contextPct: 1.1 } }])
   assert.equal(compacted[0].metrics.tokPerSec, 52.3)

@@ -5,7 +5,7 @@ import path from 'node:path'
 import { createToolExecutor } from './agent_tools.mjs'
 import { defaultHealthStore, isCoolingDown, pickFallbackModel, recordFailure, recordSuccess } from './health.mjs'
 import { loadActiveConversation, loadActiveWorkspace, loadMixConfig, normalizeConversationId, resolveEffectivePermissions } from './mix_settings.mjs'
-import { inferContextWindow, loadCatalog, redactText, resolveModelRef, streamTurnWithTools } from './provider.mjs'
+import { computeCompactionBudget, inferContextWindow, loadCatalog, redactText, resolveModelRef, streamTurnWithTools } from './provider.mjs'
 import { applyWorktreeChanges, createIsolatedWorktree, isTransientArtifactPath, removeIsolatedWorktree, runGit } from './worktree.mjs'
 
 export const ESCALATION_PROTOCOL_SUFFIX = [
@@ -609,7 +609,7 @@ async function executeLoop(session, {
   const buildMetrics = () => {
     if (!hasUsage) return null
     const modelName = session.provider?.model || String(session.ref || '').split('::').slice(1).join('::')
-    const contextWindow = inferContextWindow(session.provider, modelName)
+    const contextWindow = inferContextWindow(session.provider, modelName, loadMixConfig().contextWindows)
     const contextTokens = lastInputTokens + lastOutputTokens
     const contextPct = contextWindow > 0 && contextTokens > 0
       ? Math.round((contextTokens / contextWindow) * 1000) / 10
@@ -800,7 +800,10 @@ async function executeLoop(session, {
         updatedAt: Date.now(),
       }
       flushLivePersist()
-      if (turn > 1) compactProtocolToolOutputs(session.protocol, session.protocolMessages)
+      if (turn > 1) {
+        const ctxWin = inferContextWindow(session.provider, session.provider?.model, loadMixConfig().contextWindows)
+        compactProtocolToolOutputs(session.protocol, session.protocolMessages, computeCompactionBudget(ctxWin))
+      }
       onProgress?.({ progress: turn, total: turnLimit, message: `第 ${turn}/${turnLimit} 轮：请求 ${session.ref}` })
       const turnStart = Date.now()
       let res
@@ -1018,7 +1021,8 @@ async function executeLoop(session, {
     const cancelFlag = cancelFlagPath(sessionsDir, session.id)
     if (!controller.signal.aborted && !(cancelFlag && existsSync(cancelFlag))) {
       try {
-        compactProtocolToolOutputs(session.protocol, session.protocolMessages)
+        const ctxWin = inferContextWindow(session.provider, session.provider?.model, loadMixConfig().contextWindows)
+        compactProtocolToolOutputs(session.protocol, session.protocolMessages, computeCompactionBudget(ctxWin))
         session.live = {
           turn: turnsUsed + 1,
           phase: 'responding',

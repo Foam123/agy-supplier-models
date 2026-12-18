@@ -848,7 +848,7 @@ if (isMain) {
 
   const status = () => {
     const providers = loadCatalog()
-    const pub = publicCatalog(providers)
+    const pub = publicCatalog(providers, loadMixConfig().contextWindows)
     return {
       version: VERSION,
       plugin: 'agy-supplier-models',

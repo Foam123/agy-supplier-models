@@ -1,5 +1,5 @@
 (({ locale, setting, t, diagnostic, runtimeHash = '' }) => {
-  const VERSION = '1.7.9'
+  const VERSION = '1.8.0'
   if (globalThis.__agySupplier?.version === VERSION && globalThis.__agySupplier.locale === locale && globalThis.__agySupplier.localeSetting === setting && (!runtimeHash || globalThis.__agySupplier.runtimeHash === runtimeHash)) { globalThis.__agySupplier.ping?.(); return 'already-installed' }
   globalThis.__agySupplier?.dispose?.()
 
@@ -2693,7 +2693,10 @@
     }
     interleaved.push({ role: 'user', content: prompt })
 
-    const budget = 120000
+    const selCtx = Number(state.selected?.contextWindow)
+    const budget = Number.isFinite(selCtx) && selCtx >= 4096
+      ? Math.max(120000, Math.min(1200000, Math.round(selCtx * 1.2)))
+      : 120000
     let total = 0
     const trimmed = []
     for (let i = interleaved.length - 1; i >= 0; i--) {

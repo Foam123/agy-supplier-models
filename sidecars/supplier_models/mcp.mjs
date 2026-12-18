@@ -353,7 +353,11 @@ async function askSingleWithFallback({
       const out = Number(usageObj.outputTokens) || 0
       const cached = Number(usageObj.cachedTokens) || 0
       const reas = Number(usageObj.reasoningTokens) || 0
-      const cw = inferContextWindow(targetProvider, targetProvider?.model || targetRef.split('::').slice(1).join('::'))
+      const cw = inferContextWindow(
+        targetProvider,
+        targetProvider?.model || targetRef.split('::').slice(1).join('::'),
+        loadMixConfig().contextWindows,
+      )
       const ctxTok = inp + out
       const genMs = Math.max(1, Date.now() - (firstTokenAt || t0))
       return {
@@ -479,8 +483,8 @@ async function probeAllCatalog(providers) {
 
 function buildConsoleSnapshot(providers, healthStore) {
   const health = loadHealthStore(healthStore)
-  const pub = publicCatalog(providers)
   const mixConfig = loadMixConfig()
+  const pub = publicCatalog(providers, mixConfig.contextWindows)
   const effectivePermissions = resolveEffectivePermissions(mixConfig)
   return {
     version: VERSION,
@@ -536,7 +540,8 @@ async function callTool(name, args = {}, { onProgress } = {}) {
   if (name === 'supplier_list_models') {
     const healthMap = loadHealthStore(healthStore)
     const now = Date.now()
-    const catalog = publicCatalog(providers).map(p => ({
+    const mixConfig = loadMixConfig()
+    const catalog = publicCatalog(providers, mixConfig.contextWindows).map(p => ({
       ...p,
       models: p.models.map(m => {
         const h = healthMap[m.ref]
@@ -551,7 +556,6 @@ async function callTool(name, args = {}, { onProgress } = {}) {
         }
       }),
     }))
-    const mixConfig = loadMixConfig()
     const effectivePermissions = resolveEffectivePermissions(mixConfig)
     return {
       providers: catalog.length,

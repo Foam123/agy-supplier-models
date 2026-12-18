@@ -7,6 +7,7 @@ import path from 'node:path'
 import { describe, it } from 'node:test'
 import { clearMemorySessionsForTest, listAllWorkerSessions, resolveWorkerTurnLimit, runSupplierAgent } from '../agent.mjs'
 import { buildMixPolicyMessage, loadMixConfig, saveMixConfig } from '../mix_settings.mjs'
+import { computeCompactionBudget, inferContextWindow, publicCatalog } from '../provider.mjs'
 import {
   buildTeamworkBanner,
   buildTeamworkSystemPrompt,
@@ -382,6 +383,30 @@ describe('teamwork.mjs parser, free assignment resolver, and orchestration tools
     } finally {
       server.close()
       clearMemorySessionsForTest()
+      fs.rmSync(tmp, { recursive: true, force: true })
+    }
+  })
+
+  it('defaults DeepSeek V4 and MiniMax M3/M4 to 1M context, persists contextWindows overrides, and scales compaction budget', () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-ctx-'))
+    const mixStore = path.join(tmp, 'mix.json')
+    try {
+      const pubDefault = publicCatalog(SAMPLE_PROVIDERS)
+      const magpieModels = pubDefault.find(p => p.id === 'magpie').models
+      for (const m of magpieModels) {
+        assert.equal(m.contextWindow, 1_000_000, `${m.model} should default to 1M context`)
+      }
+
+      const b1m = computeCompactionBudget(1_000_000)
+      assert.equal(b1m.maxTotalChars, 1_200_000)
+      assert.equal(b1m.keepRecent, 12)
+      assert.equal(b1m.maxStaleChars, 1500)
+
+      const saved = saveMixConfig({ contextWindows: { 'magpie::auto/minimax-m4': 524_288 } }, mixStore)
+      assert.equal(saved.contextWindows['magpie::auto/minimax-m4'], 524_288)
+      const loaded = loadMixConfig(mixStore)
+      assert.equal(inferContextWindow({ id: 'magpie', protocol: 'openai', model: 'auto/minimax-m4' }, 'auto/minimax-m4', loaded.contextWindows), 524_288)
+    } finally {
       fs.rmSync(tmp, { recursive: true, force: true })
     }
   })

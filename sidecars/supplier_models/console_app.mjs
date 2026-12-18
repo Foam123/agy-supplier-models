@@ -1,6 +1,6 @@
 export const CONSOLE_APP_URI = 'ui://agy-supplier-models/console.html'
 
-export function renderConsoleAppHtml(version = '1.7.9') {
+export function renderConsoleAppHtml(version = '1.8.0') {
   return `<!doctype html>
 <html lang="zh-CN">
 <head>
@@ -112,6 +112,7 @@ code.row-val{font-family:ui-monospace,Consolas,monospace;font-size:11.5px}
 .model-row:last-child{border-bottom:0}
 .model-name{display:flex;align-items:center;gap:8px;min-width:0;flex:1;font-size:12.5px}
 .model-name span:last-child{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.ctx-sel{flex:none;width:auto;min-width:86px;max-width:118px;padding:3px 20px 3px 7px;font-size:11px;line-height:15px}
 .badge{font-size:11.5px;color:var(--muted);white-space:nowrap;font-variant-numeric:tabular-nums}
 .badge.ok{color:var(--ok-fg)}.badge.warn{color:var(--warn-fg)}.badge.bad{color:var(--bad-fg)}
 .err{padding:7px 10px;border-radius:8px;background:color-mix(in srgb,var(--bad) 10%,transparent);color:var(--bad-fg);white-space:pre-wrap;word-break:break-word;font-size:12px}
@@ -608,6 +609,22 @@ function renderAll(d) {
 
   // Health list
   const health = d.health || {}
+  const curCtxMap = mix.contextWindows && typeof mix.contextWindows === 'object' ? mix.contextWindows : {}
+  const fmtCtx = n => {
+    const num = Number(n) || 0
+    if (num >= 1_000_000) return (num % 1_000_000 === 0 ? (num / 1_000_000) : (num / 1_000_000).toFixed(1)) + 'M'
+    if (num >= 1000) return Math.round(num / 1000) + 'k'
+    return String(num || '128k')
+  }
+  const CTX_OPTIONS = [
+    ['', '默认'],
+    ['131072', '128k'],
+    ['204800', '200k'],
+    ['262144', '256k'],
+    ['524288', '512k'],
+    ['1000000', '1M'],
+    ['2000000', '2M'],
+  ]
   const now = Date.now()
   const hNodes = []
   for (const p of (d.catalog || [])) {
@@ -625,13 +642,46 @@ function renderAll(d) {
       left.append(el('span', 'dot ' + dotCls), el('span', '', m.model))
       if (h?.lastError) row.title = h.lastError
       const right = el('div', 'btns')
+      const ctxSel = el('select', 'sel ctx-sel')
+      ctxSel.title = '设置该模型的上下文窗口（同步影响直连与子工人的压缩上限）'
+      const curOv = curCtxMap[ref] ? String(curCtxMap[ref]) : ''
+      const effLabel = fmtCtx(m.contextWindow || 128000)
+      for (const [val, label] of CTX_OPTIONS) {
+        const opt = el('option', '', val === '' ? ('自动 (' + effLabel + ')') : label)
+        opt.value = val
+        ctxSel.appendChild(opt)
+      }
+      if (curOv && !CTX_OPTIONS.some(([v]) => v === curOv)) {
+        const customOpt = el('option', '', fmtCtx(curOv))
+        customOpt.value = curOv
+        ctxSel.appendChild(customOpt)
+      }
+      ctxSel.value = curOv
+      ctxSel.addEventListener('change', async () => {
+        ctxSel.disabled = true
+        const nextMap = { ...curCtxMap }
+        if (ctxSel.value) nextMap[ref] = Number(ctxSel.value)
+        else delete nextMap[ref]
+        try {
+          await patchMix({ contextWindows: nextMap })
+          setNote('已更新上下文窗口：' + m.model + ' → ' + (ctxSel.value ? fmtCtx(ctxSel.value) : '自动'))
+          await tick(true)
+        } catch (e) { setNote('更新失败：' + e.message, true) }
+        finally { ctxSel.disabled = false }
+      })
+      right.appendChild(ctxSel)
       right.appendChild(el('span', 'badge ' + dotCls, statusText))
       const pBtn = el('button', 'btn', '测速')
       pBtn.type = 'button'
       pBtn.addEventListener('click', async () => {
         pBtn.disabled = true
         pBtn.textContent = '测速中'
-        try { await bridge.callTool('supplier_app_probe', { ref }); await tick(true) }
+        try {
+          const r = await bridge.callTool('supplier_app_probe', { ref })
+          const detCtx = r?.results?.[0]?.detectedContextWindow
+          if (detCtx) setNote('测速完成：' + m.model + '（上游报告上下文 ' + fmtCtx(detCtx) + '）')
+          await tick(true)
+        }
         catch (e) { setNote('测速失败：' + e.message, true) }
         finally { pBtn.disabled = false; pBtn.textContent = '测速' }
       })

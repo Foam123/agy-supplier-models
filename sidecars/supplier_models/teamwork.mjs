@@ -858,7 +858,7 @@ export function createTeamworkToolBundle({
             const ms = Date.now() - startedAt
             recordSuccess(curRef, ms, healthStore)
             const usage = usageObj || {}
-            const ctxWin = inferContextWindow(provider, provider.model)
+            const ctxWin = inferContextWindow(provider, provider.model, mixCfg?.contextWindows)
             rec.status = 'completed'
             rec.ref = curRef
             rec.answer = String(text || '').slice(0, 32_000)

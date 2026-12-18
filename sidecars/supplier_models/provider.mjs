@@ -184,7 +184,7 @@ export function loadCatalog({
     .filter(p => p.models.length > 0)
 }
 
-export function publicCatalog(providers = loadCatalog()) {
+export function publicCatalog(providers = loadCatalog(), contextWindows = null) {
   return providers.map(p => ({
     id: p.id,
     name: p.name,
@@ -195,6 +195,7 @@ export function publicCatalog(providers = loadCatalog()) {
       provider: p.name,
       model,
       reasoningEfforts: modelReasoningEfforts(p, model),
+      contextWindow: inferContextWindow(p, model, contextWindows),
     })),
   }))
 }
@@ -362,7 +363,12 @@ export function normalizeMessages(messages, protocol) {
   return out
 }
 
-export function inferContextWindow(provider, model = provider?.model) {
+export function inferContextWindow(provider, model = provider?.model, contextWindows = null) {
+  const ref = provider?.id && model ? `${provider.id}::${model}` : ''
+  if (contextWindows && typeof contextWindows === 'object') {
+    const ov = Number((ref ? contextWindows[ref] : undefined) ?? (model ? contextWindows[model] : undefined))
+    if (Number.isFinite(ov) && ov >= 4096) return Math.min(4_000_000, Math.floor(ov))
+  }
   const explicit = Number(
     provider?.meta?.contextWindow ?? provider?.meta?.context_window
     ?? provider?.modelMeta?.[model]?.contextWindow ?? provider?.modelMeta?.[model]?.context_window
@@ -373,15 +379,57 @@ export function inferContextWindow(provider, model = provider?.model) {
   const proto = String(provider?.protocol || '').toLowerCase()
   if (/(?:^|[\/_-])gemini[-_.]?[234]/.test(m) || proto === 'gemini') return 1_000_000
   if (/(?:^|[\/_-])gpt-4\.1/.test(m)) return 1_000_000
+  if (/(?:^|[\/_-])deepseek[-_.]?v4/.test(m)) return 1_000_000
+  if (/(?:^|[\/_-])minimax[-_.]?m[34]/.test(m)) return 1_000_000
   if (/(?:^|[\/_-])gpt-5/.test(m)) return 400_000
   if (/(?:^|[\/_-])qwen[-_.]?[34]/.test(m)) return 262_144
   if (/(?:^|[\/_-])kimi[-_.]?k/.test(m)) return 256_000
-  if (/(?:^|[\/_-])minimax[-_.]?m[34]/.test(m)) return 204_800
   if (/(?:^|[\/_-])glm[-_.]?(?:5|4\.5)/.test(m)) return 200_000
   if (/(?:^|[\/_-])claude/.test(m) || proto === 'anthropic') return 200_000
   if (/(?:^|[\/_-])o[134](?:[-_.]|$)/.test(m)) return 200_000
   if (/(?:^|[\/_-])deepseek/.test(m)) return 131_072
   return 128_000
+}
+
+export function computeCompactionBudget(contextWindow = 128_000) {
+  const cw = Number.isFinite(Number(contextWindow)) && Number(contextWindow) >= 4096 ? Number(contextWindow) : 128_000
+  const maxTotalChars = Math.max(100_000, Math.min(1_600_000, Math.round(cw * 1.2)))
+  const keepRecent = cw >= 500_000 ? 12 : (cw >= 250_000 ? 8 : 6)
+  const maxStaleChars = cw >= 500_000 ? 1500 : (cw >= 250_000 ? 1000 : 600)
+  return { maxTotalChars, keepRecent, maxStaleChars }
+}
+
+export async function fetchUpstreamModelContext(provider, model = provider?.model, { timeoutMs = 4000 } = {}) {
+  if (!provider?.baseUrl || !model) return 0
+  if (provider.protocol !== 'openai' && provider.protocol !== 'openai-responses') return 0
+  try {
+    const base = String(provider.baseUrl).replace(/\/+$/, '').replace(/\/(?:chat\/completions|responses)$/i, '')
+    const url = originPathname(base) === '' ? `${base}/v1/models` : `${base}/models`
+    const res = await fetch(url, {
+      method: 'GET',
+      headers: {
+        ...(provider.apiKey ? { authorization: `Bearer ${provider.apiKey}` } : {}),
+        ...(provider.extraHeaders || {}),
+      },
+      signal: AbortSignal.timeout(timeoutMs),
+    })
+    if (!res.ok) return 0
+    const body = await res.json()
+    const items = Array.isArray(body?.data) ? body.data : (Array.isArray(body?.models) ? body.models : [])
+    const target = String(model).trim().toLowerCase()
+    const hit = items.find(it => {
+      const id = String(it?.id || it?.name || '').trim().toLowerCase()
+      return id === target || (id.includes('/') && id.split('/').pop() === target)
+    })
+    if (!hit) return 0
+    const raw = Number(
+      hit.context_length ?? hit.context_window ?? hit.max_context_length
+      ?? hit.input_token_limit ?? hit.max_model_len ?? hit.contextLength ?? hit.contextWindow,
+    )
+    return Number.isFinite(raw) && raw >= 4096 ? Math.min(4_000_000, Math.floor(raw)) : 0
+  } catch {
+    return 0
+  }
 }
 
 export function extractUsage(protocol, payload) {
@@ -1469,16 +1517,24 @@ export async function probeModel(refOrQuery, { providers = loadCatalog(), timeou
   const resolvedRef = `${provider.id}::${provider.model}`
   const startedAt = Date.now()
   try {
-    await completeTurn({
-      ref: { ...provider, maxTokens: 16 },
-      messages: [{ role: 'user', content: 'Reply with OK' }],
-      system: 'Reply briefly with OK.',
-      signal: AbortSignal.timeout(timeoutMs),
-      providers,
-    })
+    const [, detectedContextWindow] = await Promise.all([
+      completeTurn({
+        ref: { ...provider, maxTokens: 16 },
+        messages: [{ role: 'user', content: 'Reply with OK' }],
+        system: 'Reply briefly with OK.',
+        signal: AbortSignal.timeout(timeoutMs),
+        providers,
+      }),
+      fetchUpstreamModelContext(provider, provider.model, { timeoutMs: Math.min(4000, timeoutMs) }),
+    ])
     const latencyMs = Date.now() - startedAt
     recordSuccess(resolvedRef, latencyMs, healthStore)
-    return { ref: resolvedRef, ok: true, latencyMs }
+    return {
+      ref: resolvedRef,
+      ok: true,
+      latencyMs,
+      ...(detectedContextWindow ? { detectedContextWindow } : {}),
+    }
   } catch (error) {
     const latencyMs = Date.now() - startedAt
     const err = redactText(error?.message || error, providers)
