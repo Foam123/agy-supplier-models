@@ -204,6 +204,7 @@ export function pickMixConfigPatch(data) {
     ...(Array.isArray(data.excludeFromAutoMix) ? { excludeFromAutoMix: data.excludeFromAutoMix } : {}),
     ...(Array.isArray(data.mcpServers) ? { mcpServers: data.mcpServers } : {}),
     ...(typeof data.hideMenuControls === 'boolean' ? { hideMenuControls: data.hideMenuControls } : {}),
+    ...(typeof data.autoOpenWorkerDrawer === 'boolean' ? { autoOpenWorkerDrawer: data.autoOpenWorkerDrawer } : {}),
   }
 }
 
@@ -249,6 +250,7 @@ export function normalizeMixConfig(raw) {
     ...(excludeFromAutoMix.length ? { excludeFromAutoMix } : {}),
     ...(mcpServers.length ? { mcpServers } : {}),
     ...(typeof raw?.hideMenuControls === 'boolean' ? { hideMenuControls: raw.hideMenuControls } : {}),
+    ...(typeof raw?.autoOpenWorkerDrawer === 'boolean' ? { autoOpenWorkerDrawer: raw.autoOpenWorkerDrawer } : {}),
   }
 }
 

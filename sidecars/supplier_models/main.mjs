@@ -645,6 +645,7 @@ async function tick(force = false) {
     if (!document.activeElement?.classList?.contains?.('ws-input')) {
       const mixNodes = [
         makeSwitch('hideMenuControls', t("隐藏模型菜单配置项"), t("在左下角模型选择器里只留外接模型列表，隐藏配置开关"), Boolean(mix.hideMenuControls)),
+        makeSwitch('autoOpenWorkerDrawer', t("运行内部工人时自动展开抽屉"), t("新内部工人启动时自动在主窗口右侧展开实时对话抽屉"), Boolean(mix.autoOpenWorkerDrawer)),
         makeSwitch('blindReviewMix', t("交叉复核"), t("复杂任务自动找其他模型一起把关"), Boolean(mix.blindReviewMix)),
         makeSwitch('swarmMix', t("蜂群协作"), t("开蜂群时自动让外接模型参与分工"), Boolean(mix.swarmMix)),
         makeToolsRow(mix.chatToolsMode || 'web_readonly'),

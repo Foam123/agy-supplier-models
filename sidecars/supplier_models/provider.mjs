@@ -707,6 +707,34 @@ function createThinkSplitter(emitReasoning, emitDelta) {
   }
 }
 
+export function formatFetchError(err, providers) {
+  if (!err || typeof err !== 'object') return redactText(String(err || 'unknown error'), providers)
+  const base = String(err.message || err)
+  const parts = []
+  let cur = err.cause
+  for (let depth = 0; cur && depth < 3; depth++) {
+    const bits = []
+    if (cur.code) bits.push(String(cur.code))
+    if (cur.address && cur.port) bits.push(`${cur.address}:${cur.port}`)
+    if (cur.message && cur.message !== base && !bits.includes(cur.message)) bits.push(String(cur.message))
+    if (bits.length) parts.push(bits.join(' '))
+    cur = cur.cause
+  }
+  const detail = parts.length ? `${base} (${parts.join(' -> ')})` : base
+  return redactText(detail, providers)
+}
+
+async function safeFetch(url, opts, providers) {
+  try {
+    return await fetch(url, opts)
+  } catch (err) {
+    if (opts?.signal?.aborted || err?.name === 'AbortError') throw err
+    const wrapped = new Error(formatFetchError(err, providers))
+    wrapped.cause = err
+    throw wrapped
+  }
+}
+
 export async function streamCompletion({
   ref,
   messages,
@@ -725,21 +753,21 @@ export async function streamCompletion({
   const provider = findModel(ref, providers)
   const { url, headers } = endpointFor(provider)
   const startedAt = Date.now()
-  let res = await fetch(url, {
+  let res = await safeFetch(url, {
     method: 'POST',
     headers,
     body: JSON.stringify(bodyFor(provider, messages, system, reasoning, { includeUsage: true })),
     signal,
-  })
+  }, providers)
   if (!res.ok) {
     const body = await res.text().catch(() => '')
     if (provider.protocol === 'openai' && isStreamOptionsUnsupportedError(res.status, body)) {
-      res = await fetch(url, {
+      res = await safeFetch(url, {
         method: 'POST',
         headers,
         body: JSON.stringify(bodyFor(provider, messages, system, reasoning, { includeUsage: false })),
         signal,
-      })
+      }, providers)
       if (!res.ok) {
         const retryBody = await res.text().catch(() => '')
         throw new Error(`HTTP ${res.status}: ${retryBody.slice(0, 500)}`)
@@ -940,12 +968,12 @@ export async function completeTurn({
   const { url, headers } = nonStreamingEndpointFor(provider)
   const body = turnBodyFor(provider, messages, system, reasoning, tools, false)
 
-  const res = await fetch(url, {
+  const res = await safeFetch(url, {
     method: 'POST',
     headers,
     body: JSON.stringify(body),
     signal,
-  })
+  }, providers)
   if (!res.ok) {
     const errText = await res.text().catch(() => '')
     throw new Error(redactText(`HTTP ${res.status}: ${errText.slice(0, 500)}`, providers))
@@ -1143,21 +1171,21 @@ export async function streamTurnWithTools({
   bumpIdle()
 
   try {
-    let res = await fetch(url, {
+    let res = await safeFetch(url, {
       method: 'POST',
       headers,
       body: JSON.stringify(body),
       signal: combinedSignal,
-    })
+    }, providers)
     if (!res.ok) {
       const errText = await res.text().catch(() => '')
       if (provider.protocol === 'openai' && isStreamOptionsUnsupportedError(res.status, errText)) {
-        res = await fetch(url, {
+        res = await safeFetch(url, {
           method: 'POST',
           headers,
           body: JSON.stringify(turnBodyFor(provider, messages, system, reasoning, tools, true, { includeUsage: false })),
           signal: combinedSignal,
-        })
+        }, providers)
         if (!res.ok) {
           const retryErr = await res.text().catch(() => '')
           throw new Error(redactText(`HTTP ${res.status}: ${retryErr.slice(0, 500)}`, providers))

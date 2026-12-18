@@ -1757,12 +1757,76 @@ describe('runtime.js DOM, routing, streaming, context, and UX fixes', () => {
       assert.match(drawer.textContent, /别的对话工人/)
       assert.match(drawer.textContent, /全部会话 \(2\)/)
 
+      // Completed worker with fileDiffs + worktree supports colored Diff cards, 预检 Diff, follow-up 追问, and auto-open toggle
+      env.sandbox.__agySupplierHost.workerDetail({
+        sessionId: 'sa_worker1',
+        kind: 'agent',
+        ref: 'prov_a39a818a8c96::group/deepseek-v4-flash',
+        role: '内部工人1',
+        parentConversationId: 'convA',
+        cwd: 'H:\\Study\\2026\\AI Test',
+        mode: 'workspace_write',
+        status: 'completed',
+        currentTurn: 2,
+        maxTurns: 10,
+        fileDiffs: [{ path: 'src/a.js', added: 1, removed: 1, preview: '@@ -1 +1 @@\n-old\n+new' }],
+        worktree: { worktreePath: 'H:\\wt\\sa_worker1', status: 'active' },
+        conversation: [{ role: 'user', text: 'edit a.js' }, { role: 'assistant', text: 'done' }],
+        createdAt: now - 3000,
+        updatedAt: now + 500,
+      }, 'sa_worker1')
+
+      assert.match(drawer.textContent, /变更 Diff · src\/a\.js/)
+      assert.ok(drawer.querySelector('.agy-sup-w-diff-line[data-kind="add"]'))
+      assert.ok(drawer.querySelector('.agy-sup-w-diff-line[data-kind="del"]'))
+
+      const preBtn = drawer.querySelector('[data-agy-supplier-wd-preview="sa_worker1"]')
+      assert.ok(preBtn)
+      env.clickEl(preBtn)
+      assert.ok(env.bridgeCalls.some(c => c.type === 'previewWorkerWorktree' && c.sessionId === 'sa_worker1'))
+      env.sandbox.__agySupplierHost.workerPatchPreview('sa_worker1', {
+        ok: true, canApply: true, filesChanged: ['M\tsrc/a.js'], patchPreview: 'diff --git a/src/a.js b/src/a.js\n+new line',
+      })
+      assert.match(drawer.textContent, /Worktree 预检通过/)
+
+      const followInput = drawer.querySelector('.agy-sup-wd-input')
+      assert.ok(followInput)
+      followInput.value = '再补充一个单元测试'
+      const sendFollowBtn = drawer.querySelector('[data-agy-supplier-wd-send="sa_worker1"]')
+      assert.ok(sendFollowBtn)
+      env.clickEl(sendFollowBtn)
+      assert.ok(env.bridgeCalls.some(c => c.type === 'continueWorker' && c.sessionId === 'sa_worker1' && c.prompt === '再补充一个单元测试'))
+
+      // Auto-open toggle & Overview clear button
+      const autoBtn = drawer.querySelector('[data-agy-supplier-wd-autoopen]')
+      assert.ok(autoBtn)
+      env.clickEl(autoBtn)
+      assert.ok(env.bridgeCalls.some(c => c.type === 'setMixConfig' && c.autoOpenWorkerDrawer === true))
+
       // Close drawer via close button
       const closeBtn = drawer.querySelector('[data-agy-supplier-wd-close]')
       assert.ok(closeBtn)
       env.clickEl(closeBtn)
       assert.equal(env.doc.querySelector('[data-agy-supplier-worker-drawer]'), null)
       assert.ok(env.bridgeCalls.some(c => c.type === 'subscribeWorkerDetail' && c.sessionId === ''))
+
+      // New running worker auto-opens drawer when autoOpenWorkerDrawer is enabled
+      env.sandbox.__agySupplierHost.workerSessions([
+        {
+          sessionId: 'sa_auto_new',
+          ref: 'prov_a39a818a8c96::group/deepseek-v4-flash',
+          role: '自动弹出测试',
+          parentConversationId: 'convA',
+          mode: 'read_only',
+          status: 'running',
+          currentTurn: 1,
+          maxTurns: 5,
+          createdAt: now + 1000,
+          updatedAt: now + 1000,
+        },
+      ])
+      assert.ok(env.doc.querySelector('[data-agy-supplier-worker-drawer]'), 'autoOpenWorkerDrawer should open drawer on newly running worker')
+      assert.ok(env.bridgeCalls.some(c => c.type === 'subscribeWorkerDetail' && c.sessionId === 'sa_auto_new'))
     } finally {
       env.cleanup()
     }

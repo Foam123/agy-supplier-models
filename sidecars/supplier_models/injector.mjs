@@ -3,7 +3,7 @@ import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { dirname, extname, join } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
-import { appendToolRoundToProtocol, cancelSupplierAgent, compactProtocolToolOutputs, defaultSessionsDir, getAgentSession, listAgentSessions, mergeSupplierAgentWorktree } from './agent.mjs'
+import { appendToolRoundToProtocol, cancelSupplierAgent, clearFinishedAgentSessions, compactProtocolToolOutputs, continueSupplierAgent, defaultSessionsDir, getAnyWorkerSession, listAllWorkerSessions, mergeSupplierAgentWorktree } from './agent.mjs'
 import { createToolExecutor } from './agent_tools.mjs'
 import { defaultHealthStore, recordFailure, recordSuccess } from './health.mjs'
 import { defaultMcpBridge } from './mcp_bridge.mjs'
@@ -512,6 +512,7 @@ export function createSupplierInjector({
       cfg.maxChatToolTurns || 0,
       cfg.defaultWorkspace || '',
       Boolean(cfg.hideMenuControls),
+      Boolean(cfg.autoOpenWorkerDrawer),
       cfg.orchestratorExecutor || '',
       cfg.orchestratorExecutorReasoning || '',
       cfg.mcpServers || [],
@@ -527,7 +528,7 @@ export function createSupplierInjector({
   }
 
   async function pushWorkerSessions(entry, force = false) {
-    const list = listAgentSessions({ limit: 12, sessionsDir })
+    const list = listAllWorkerSessions({ limit: 16, sessionsDir })
     const signature = JSON.stringify(list)
     if (!force && workerSessionsSignature.get(entry.id) === signature) return list
     await evaluate(entry, `globalThis.__agySupplierHost?.workerSessions?.(${JSON.stringify(list)}) ?? null`).catch(() => {})
@@ -538,8 +539,8 @@ export function createSupplierInjector({
   async function pushWorkerDetail(entry, force = false) {
     const sid = String(entry?.subscribedWorkerId || '').trim()
     if (!sid) return
-    const detail = getAgentSession(sid, { sessionsDir, includeConversation: true })
-    const signature = detail ? JSON.stringify([detail.status, detail.currentTurn, detail.updatedAt, detail.live, detail.metrics, detail.conversation?.length, detail.toolTrace?.length, detail.lastAnswer?.length, detail.lastError, detail.worktree?.status]) : `missing:${sid}`
+    const detail = getAnyWorkerSession(sid, { sessionsDir, includeConversation: true })
+    const signature = detail ? JSON.stringify([detail.status, detail.currentTurn, detail.updatedAt, detail.live, detail.metrics, detail.conversation?.length, detail.toolTrace?.length, detail.fileDiffs?.length, detail.lastAnswer?.length, detail.lastError, detail.worktree?.status]) : `missing:${sid}`
     if (!force && workerDetailSignature.get(entry.id) === signature) return
     await evaluate(entry, `globalThis.__agySupplierHost?.workerDetail?.(${JSON.stringify(detail)}, ${JSON.stringify(sid)}) ?? null`).catch(() => {})
     workerDetailSignature.set(entry.id, signature)
@@ -550,7 +551,7 @@ export function createSupplierInjector({
     const injectedEntries = [...sockets.values()].filter(e => e.injected)
     if (!injectedEntries.length) return
     const hasSubscribers = injectedEntries.some(e => Boolean(e.subscribedWorkerId))
-    const list = listAgentSessions({ limit: 12, sessionsDir })
+    const list = listAllWorkerSessions({ limit: 16, sessionsDir })
     const hasRunning = list.some(s => s.status === 'running')
     const now = Date.now()
     if (!hasRunning && !hasSubscribers && now - lastWorkerIdlePollAt < 2200) return
@@ -706,6 +707,55 @@ export function createSupplierInjector({
       }
       await pushWorkerSessions(entry, true)
       if (entry.subscribedWorkerId === sid) await pushWorkerDetail(entry, true)
+      return
+    }
+    if (payload.type === 'previewWorkerWorktree') {
+      const sid = String(payload.sessionId || '').trim().slice(0, 80)
+      if (!sid) return
+      try {
+        const res = await mergeSupplierAgentWorktree(sid, { dryRun: true, sessionsDir })
+        await evaluate(entry, `globalThis.__agySupplierHost?.workerPatchPreview?.(${JSON.stringify(sid)}, ${JSON.stringify(res)}) ?? null`).catch(() => {})
+      } catch (err) {
+        await evaluate(entry, `globalThis.__agySupplierHost?.notify?.(${JSON.stringify('预检失败：' + (err?.message || err))}, true)`).catch(() => {})
+      }
+      return
+    }
+    if (payload.type === 'clearFinishedWorkers') {
+      const cid = normalizeConversationId(payload.conversationId || '')
+      try {
+        const res = clearFinishedAgentSessions({ conversationId: cid, sessionsDir })
+        await evaluate(entry, `globalThis.__agySupplierHost?.notify?.(${JSON.stringify('已清理 ' + (res.removed || 0) + ' 条已结束记录')}, false)`).catch(() => {})
+      } catch (err) {
+        await evaluate(entry, `globalThis.__agySupplierHost?.notify?.(${JSON.stringify('清理失败：' + (err?.message || err))}, true)`).catch(() => {})
+      }
+      for (const targetEntry of sockets.values()) {
+        if (!targetEntry.injected) continue
+        await pushWorkerSessions(targetEntry, true).catch(() => {})
+        if (targetEntry.subscribedWorkerId) await pushWorkerDetail(targetEntry, true).catch(() => {})
+      }
+      return
+    }
+    if (payload.type === 'continueWorker') {
+      const sid = String(payload.sessionId || '').trim().slice(0, 80)
+      const prompt = String(payload.prompt || '').trim().slice(0, 20_000)
+      if (!sid || !prompt) return
+      void continueSupplierAgent({
+        sessionId: sid,
+        prompt,
+        providers: getCatalog(),
+        sessionsDir,
+        healthStore,
+        auditLog,
+      }).catch(err => {
+        const msg = redact(err?.message || err)
+        void evaluate(entry, `globalThis.__agySupplierHost?.notify?.(${JSON.stringify('追问执行失败：' + msg)}, true)`).catch(() => {})
+      }).finally(() => {
+        for (const targetEntry of sockets.values()) {
+          if (!targetEntry.injected) continue
+          void pushWorkerSessions(targetEntry, true).catch(() => {})
+          if (targetEntry.subscribedWorkerId === sid) void pushWorkerDetail(targetEntry, true).catch(() => {})
+        }
+      })
       return
     }
     if (payload.type === 'openLocalLink') {

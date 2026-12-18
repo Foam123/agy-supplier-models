@@ -65,6 +65,11 @@
     workerPillDismissedAt: 0,
     workerAutoScroll: true,
     workerOpenDetails: new Set(),
+    workerPatchPreviews: new Map(),
+    workerDrafts: new Map(),
+    workerDrawerWidth: 0,
+    seenRunningWorkerIds: new Set(),
+    workerSessionsBootstrapped: false,
   }
 
   const conversationId = () => {
@@ -890,8 +895,11 @@
       .agy-supplier-status-close:hover{color:var(--foreground,inherit)}
       /* Internal Worker Overview, Live Pill & Conversation Drawer */
       [data-agy-supplier-worker-overview]{width:100%;padding:6px 8px 4px;border-top:1px solid var(--border,color-mix(in srgb,var(--foreground,#888) 12%,transparent));display:flex;flex-direction:column;gap:4px;font-family:"Segoe UI","Microsoft YaHei UI",-apple-system,BlinkMacSystemFont,sans-serif}
-      .agy-sup-wo-head{appearance:none;border:0;background:transparent;width:100%;display:flex;align-items:center;justify-content:space-between;gap:6px;padding:3px 4px;border-radius:6px;cursor:pointer;color:var(--foreground,#111);font-size:12px;line-height:17px;font-weight:600;text-align:left}
+      .agy-sup-wo-head{appearance:none;border:0;background:transparent;flex:1;min-width:0;display:flex;align-items:center;justify-content:space-between;gap:6px;padding:3px 4px;border-radius:6px;cursor:pointer;color:var(--foreground,#111);font-size:12px;line-height:17px;font-weight:600;text-align:left}
       .agy-sup-wo-head:hover{background:var(--secondary,color-mix(in srgb,var(--foreground,#888) 8%,transparent))}
+      .agy-sup-wo-headbar{display:flex;align-items:center;gap:4px;width:100%}
+      .agy-sup-wo-clear{appearance:none;border:1px solid var(--border,color-mix(in srgb,var(--foreground,#888) 18%,transparent));background:transparent;color:var(--muted-foreground,#52525b);border-radius:5px;padding:1px 6px;font-size:11px;line-height:16px;cursor:pointer;flex:none}
+      .agy-sup-wo-clear:hover{color:var(--foreground,#111);background:var(--secondary,color-mix(in srgb,var(--foreground,#888) 8%,transparent))}
       .agy-sup-wo-head-l{display:flex;align-items:center;gap:6px;min-width:0}
       .agy-sup-wo-chev{font-size:10px;opacity:.7;transition:transform .12s ease;display:inline-block}
       [data-agy-supplier-worker-overview][data-open="true"] .agy-sup-wo-chev{transform:rotate(90deg)}
@@ -907,13 +915,32 @@
       .agy-sup-w-dot{width:7px;height:7px;border-radius:50%;flex:none;background:#71717a}
       .agy-sup-w-dot[data-status="running"]{background:#d97706;animation:agySupplierPulse 1.3s ease-in-out infinite}
       .agy-sup-w-dot[data-status="completed"]{background:#16a34a}
-      .agy-sup-w-dot[data-status="error"],.agy-sup-w-dot[data-status="cancelled"]{background:#dc2626}
+      .agy-sup-w-dot[data-status="error"],.agy-sup-w-dot[data-status="cancelled"],.agy-sup-w-dot[data-status="interrupted"]{background:#dc2626}
       [data-agy-supplier-worker-pill]{position:fixed;right:18px;bottom:18px;z-index:2147483625;display:inline-flex;align-items:center;gap:6px;padding:0;border-radius:999px;border:1px solid var(--border,color-mix(in srgb,var(--foreground,#888) 22%,transparent));background:var(--card,var(--popover,#fff));color:var(--foreground,#111);box-shadow:0 6px 20px rgba(0,0,0,.16);font-family:"Segoe UI","Microsoft YaHei UI",-apple-system,BlinkMacSystemFont,sans-serif;font-size:12px;line-height:17px}
       .agy-sup-wp-main{appearance:none;border:0;background:transparent;color:inherit;display:inline-flex;align-items:center;gap:7px;padding:6px 11px;cursor:pointer;font-size:12px;line-height:17px;font-weight:500;border-radius:999px}
       .agy-sup-wp-main:hover{background:var(--secondary,color-mix(in srgb,var(--foreground,#888) 8%,transparent))}
       .agy-sup-wp-close{appearance:none;border:0;background:transparent;color:var(--muted-foreground,#71717a);cursor:pointer;padding:4px 8px 4px 2px;font-size:14px;line-height:1}
       .agy-sup-wp-close:hover{color:var(--foreground,#111)}
-      [data-agy-supplier-worker-drawer]{position:fixed;top:40px;right:12px;bottom:14px;width:min(580px,48vw);min-width:340px;z-index:2147483630;display:flex;flex-direction:column;border-radius:12px;border:1px solid var(--border,color-mix(in srgb,var(--foreground,#888) 22%,transparent));background:var(--card,var(--background,#fff));color:var(--foreground,#111);box-shadow:0 16px 44px rgba(0,0,0,.24);overflow:hidden;font-family:"Segoe UI","Microsoft YaHei UI",-apple-system,BlinkMacSystemFont,sans-serif;font-size:13px;line-height:1.55}
+      [data-agy-supplier-worker-drawer]{position:fixed;top:40px;right:12px;bottom:14px;width:min(580px,48vw);min-width:360px;max-width:88vw;z-index:2147483630;display:flex;flex-direction:column;border-radius:12px;border:1px solid var(--border,color-mix(in srgb,var(--foreground,#888) 22%,transparent));background:var(--card,var(--background,#fff));color:var(--foreground,#111);box-shadow:0 16px 44px rgba(0,0,0,.24);overflow:hidden;font-family:"Segoe UI","Microsoft YaHei UI",-apple-system,BlinkMacSystemFont,sans-serif;font-size:13px;line-height:1.55}
+      .agy-sup-wd-resizer{position:absolute;top:0;left:0;bottom:0;width:6px;cursor:ew-resize;z-index:5;background:transparent;transition:background-color .14s ease}
+      .agy-sup-wd-resizer:hover,.agy-sup-wd-resizer[data-dragging="true"]{background:color-mix(in srgb,var(--primary,#2563eb) 32%,transparent)}
+      .agy-sup-wd-main{display:flex;flex-direction:column;flex:1;min-height:0;overflow:hidden}
+      .agy-sup-wd-btn[data-active="true"]{background:var(--foreground,#111);color:var(--background,#fff);border-color:var(--foreground,#111)}
+      .agy-sup-w-diff-card{border:1px solid var(--border,color-mix(in srgb,var(--foreground,#888) 18%,transparent));border-radius:8px;overflow:hidden;background:var(--card,var(--background,#fff))}
+      .agy-sup-w-diff-card summary{cursor:pointer;list-style:none;padding:6px 10px;font-size:12px;line-height:16px;font-weight:500;color:var(--foreground,#111);background:var(--secondary,color-mix(in srgb,var(--foreground,#888) 6%,transparent));display:flex;align-items:center;justify-content:space-between;gap:8px;user-select:none}
+      .agy-sup-w-diff-card summary::-webkit-details-marker{display:none}
+      .agy-sup-w-diff-pre{margin:0;padding:6px 0;font:11.5px/17px ui-monospace,Consolas,monospace;max-height:260px;overflow:auto;background:var(--card,var(--background,#fff))}
+      .agy-sup-w-diff-line{display:block;padding:0 10px;white-space:pre-wrap;word-break:break-all;color:var(--foreground,#111)}
+      .agy-sup-w-diff-line[data-kind="add"]{background:color-mix(in srgb,#16a34a 15%,transparent);color:#15803d}
+      .agy-sup-w-diff-line[data-kind="del"]{background:color-mix(in srgb,#dc2626 14%,transparent);color:#b91c1c}
+      .agy-sup-w-diff-line[data-kind="hunk"]{background:color-mix(in srgb,#2563eb 11%,transparent);color:#1d4ed8}
+      .agy-sup-wd-composer{display:flex;flex-direction:column;gap:6px;padding:8px 12px 9px;border-top:1px solid var(--border,color-mix(in srgb,var(--foreground,#888) 14%,transparent));background:var(--secondary,color-mix(in srgb,var(--foreground,#888) 4%,transparent));flex:none}
+      .agy-sup-wd-compose-row{display:flex;align-items:flex-end;gap:6px}
+      .agy-sup-wd-input{flex:1;min-width:0;min-height:34px;max-height:110px;resize:vertical;padding:6px 9px;border-radius:7px;border:1px solid var(--border,color-mix(in srgb,var(--foreground,#888) 22%,transparent));background:var(--card,var(--background,#fff));color:var(--foreground,#111);font:400 12.5px/1.45 "Segoe UI","Microsoft YaHei UI",-apple-system,BlinkMacSystemFont,sans-serif;outline:none}
+      .agy-sup-wd-input:focus{border-color:var(--primary,#2563eb)}
+      .agy-sup-wd-send{appearance:none;border:0;border-radius:7px;padding:7px 12px;background:var(--foreground,#111);color:var(--background,#fff);font-size:12px;line-height:16px;font-weight:500;cursor:pointer;white-space:nowrap;flex:none}
+      .agy-sup-wd-send:hover{opacity:.88}
+      .agy-sup-wd-send[disabled]{opacity:.45;cursor:default}
       .agy-sup-wd-head{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:10px 13px 8px;border-bottom:1px solid var(--border,color-mix(in srgb,var(--foreground,#888) 14%,transparent));background:var(--secondary,color-mix(in srgb,var(--foreground,#888) 5%,transparent));flex:none}
       .agy-sup-wd-head-l{display:flex;align-items:center;gap:8px;min-width:0}
       .agy-sup-wd-title{font-size:13.5px;line-height:19px;font-weight:600;color:var(--foreground,#111);white-space:nowrap}
@@ -3205,6 +3232,7 @@
     if (status === 'running') return t("运行中")
     if (status === 'completed') return t("已完成")
     if (status === 'cancelled') return t("已取消")
+    if (status === 'interrupted') return t("已中断")
     if (status === 'max_turns') return t("达轮次上限")
     if (status === 'error') return t("失败")
     return String(status || '')
@@ -3364,11 +3392,14 @@
       }
     }
     const runningCount = list.filter(s => s.status === 'running').length
+    const finishedCount = list.length - runningCount
     const sig = JSON.stringify([state.workerOverviewOpen, state.workerScope, currentRealConversationId(), state.workerDrawerOpen ? state.workerActiveId : '', list.slice(0, 6)])
     if (box.getAttribute('data-sig') === sig) return
     box.setAttribute('data-sig', sig)
     box.setAttribute('data-open', state.workerOverviewOpen ? 'true' : 'false')
 
+    const headBar = document.createElement('div')
+    headBar.className = 'agy-sup-wo-headbar'
     const head = document.createElement('button')
     head.type = 'button'
     head.className = 'agy-sup-wo-head'
@@ -3386,8 +3417,18 @@
     if (runningCount > 0) badge.setAttribute('data-running', 'true')
     badge.textContent = runningCount > 0 ? `${runningCount} 运行中 / ${list.length}` : String(list.length)
     head.append(headL, badge)
+    headBar.appendChild(head)
+    if (finishedCount > 0) {
+      const clearBtn = document.createElement('button')
+      clearBtn.type = 'button'
+      clearBtn.className = 'agy-sup-wo-clear'
+      clearBtn.setAttribute('data-agy-supplier-wo-clear', 'true')
+      clearBtn.title = t("清理已结束记录（保留运行中任务）")
+      clearBtn.textContent = t("清理")
+      headBar.appendChild(clearBtn)
+    }
 
-    const children = [head]
+    const children = [headBar]
     if (state.workerOverviewOpen) {
       const ul = document.createElement('div')
       ul.className = 'agy-sup-wo-list'
@@ -3558,6 +3599,80 @@
     return makeDetailsToggle(key, 'agy-sup-w-tool', sum, body, false)
   }
 
+  function renderColoredDiffCard({ key, title, badgeText, diffText, defaultOpen = false }) {
+    const sum = document.createElement('summary')
+    const left = document.createElement('span')
+    left.textContent = title
+    const right = document.createElement('span')
+    right.className = 'agy-sup-w-tool-ms'
+    right.textContent = badgeText || ''
+    sum.append(left, right)
+    const pre = document.createElement('div')
+    pre.className = 'agy-sup-w-diff-pre'
+    const lines = String(diffText || '').replace(/\r\n/g, '\n').split('\n')
+    for (const ln of lines) {
+      const span = document.createElement('span')
+      span.className = 'agy-sup-w-diff-line'
+      if ((ln.startsWith('+') && !ln.startsWith('+++')) || ln.startsWith('+ ')) span.setAttribute('data-kind', 'add')
+      else if ((ln.startsWith('-') && !ln.startsWith('---')) || ln.startsWith('- ')) span.setAttribute('data-kind', 'del')
+      else if (ln.startsWith('@@') || ln.startsWith('diff --git')) span.setAttribute('data-kind', 'hunk')
+      span.textContent = ln || ' '
+      pre.appendChild(span)
+    }
+    return makeDetailsToggle(key, 'agy-sup-w-diff-card', sum, pre, defaultOpen)
+  }
+
+  function loadWorkerDrawerWidth() {
+    if (state.workerDrawerWidth > 0) return state.workerDrawerWidth
+    try {
+      const saved = Number(localStorage.getItem('agySupplierWorkerDrawerWidth'))
+      if (Number.isFinite(saved) && saved >= 360 && saved <= 1400) {
+        state.workerDrawerWidth = saved
+        return saved
+      }
+    } catch {}
+    return 0
+  }
+
+  function attachDrawerResizer(drawer, handle) {
+    if (!handle || handle._bound) return
+    handle._bound = true
+    handle.addEventListener?.('mousedown', ev => {
+      if (ev.button !== 0) return
+      ev.preventDefault()
+      const startX = ev.clientX
+      const startW = drawer.getBoundingClientRect?.().width || 580
+      handle.setAttribute('data-dragging', 'true')
+      const onMove = mv => {
+        const maxW = Math.max(420, Math.floor((globalThis.innerWidth || 1280) * 0.88))
+        const nextW = Math.max(360, Math.min(maxW, Math.round(startW + (startX - mv.clientX))))
+        state.workerDrawerWidth = nextW
+        drawer.style.width = `${nextW}px`
+      }
+      const onUp = () => {
+        handle.removeAttribute('data-dragging')
+        window.removeEventListener?.('mousemove', onMove)
+        window.removeEventListener?.('mouseup', onUp)
+        if (state.workerDrawerWidth >= 360) {
+          try { localStorage.setItem('agySupplierWorkerDrawerWidth', String(state.workerDrawerWidth)) } catch {}
+        }
+      }
+      window.addEventListener?.('mousemove', onMove)
+      window.addEventListener?.('mouseup', onUp)
+    })
+  }
+
+  function submitWorkerFollowUp(sessionId, inputEl) {
+    const sid = String(sessionId || state.workerActiveId || '').trim()
+    const text = String(inputEl?.value ?? state.workerDrafts.get(sid) ?? '').trim()
+    if (!sid || !text) return
+    state.workerDrafts.delete(sid)
+    if (inputEl) inputEl.value = ''
+    state.workerAutoScroll = true
+    bridgeSend({ type: 'continueWorker', sessionId: sid, prompt: text })
+    showLandingStatus(t("已发送追问给内部工人…"), false, { timeoutMs: 2500 })
+  }
+
   function renderWorkerDrawer(force = false) {
     if (!state.workerDrawerOpen) {
       document.querySelectorAll('[data-agy-supplier-worker-drawer]').forEach(el => el.remove())
@@ -3567,13 +3682,16 @@
     const list = scopedWorkerSessions()
     const curConvId = currentRealConversationId()
     const det = state.workerDetail && state.workerDetail.sessionId === state.workerActiveId ? state.workerDetail : null
+    const patchPreview = det ? (state.workerPatchPreviews.get(det.sessionId) || null) : null
     const sig = JSON.stringify([
       state.workerActiveId,
       state.workerScope,
+      Boolean(state.mixConfig?.autoOpenWorkerDrawer),
       curConvId,
       allList.length,
       list.map(s => [s.sessionId, s.status, s.role, s.ref, s.currentTurn, s.livePhase, s.metrics?.tokPerSec, s.metrics?.contextPct]),
-      det ? [det.status, det.currentTurn, det.maxTurns, det.updatedAt, det.live, det.metrics, det.conversation?.length, det.toolTrace?.length, det.lastAnswer?.length, det.lastError, det.worktree?.status, det.filesModified?.length] : null,
+      det ? [det.status, det.kind, det.currentTurn, det.maxTurns, det.updatedAt, det.live, det.metrics, det.conversation?.length, det.toolTrace?.length, det.fileDiffs?.length, det.lastAnswer?.length, det.lastError, det.worktree?.status, det.filesModified?.length] : null,
+      patchPreview ? [patchPreview.ok, patchPreview.conflict, patchPreview.stat, patchPreview.patchPreview?.length, patchPreview.error] : null,
     ])
     let drawer = document.querySelector('[data-agy-supplier-worker-drawer]')
     if (!force && drawer && state.workerDetailSig === sig) return
@@ -3592,8 +3710,22 @@
       drawer.setAttribute('data-agy-supplier-worker-drawer', 'true')
       drawer.setAttribute('data-agy-ext-root', 'true')
       drawer.setAttribute('translate', 'no')
+      const savedW = loadWorkerDrawerWidth()
+      if (savedW >= 360) drawer.style.width = `${savedW}px`
+      const resizer = document.createElement('div')
+      resizer.className = 'agy-sup-wd-resizer'
+      resizer.title = t("拖拽调整抽屉宽度")
+      attachDrawerResizer(drawer, resizer)
+      const mainSlot = document.createElement('div')
+      mainSlot.className = 'agy-sup-wd-main'
+      const compSlot = document.createElement('div')
+      compSlot.className = 'agy-sup-wd-composer'
+      drawer.append(resizer, mainSlot, compSlot)
       document.body.appendChild(drawer)
     }
+
+    const mainSlot = drawer.querySelector('.agy-sup-wd-main') || drawer
+    const compSlot = drawer.querySelector('.agy-sup-wd-composer')
 
     // Header
     const head = document.createElement('div')
@@ -3615,6 +3747,15 @@
 
     const btns = document.createElement('div')
     btns.className = 'agy-sup-wd-btns'
+    const autoBtn = document.createElement('button')
+    autoBtn.type = 'button'
+    autoBtn.className = 'agy-sup-wd-btn'
+    autoBtn.setAttribute('data-agy-supplier-wd-autoopen', 'true')
+    if (state.mixConfig?.autoOpenWorkerDrawer) autoBtn.setAttribute('data-active', 'true')
+    autoBtn.textContent = t("自动展开")
+    autoBtn.title = t("新内部工人启动时自动展开本抽屉")
+    btns.appendChild(autoBtn)
+
     if (curConvId && allList.length > 0) {
       const scopeBtn = document.createElement('button')
       scopeBtn.type = 'button'
@@ -3626,7 +3767,7 @@
       scopeBtn.title = state.workerScope === 'current' ? '点击查看全部对话的历史内部工人' : '点击切回仅看当前对话的内部工人'
       btns.appendChild(scopeBtn)
     }
-    if (det?.status === 'running') {
+    if (det?.status === 'running' && det.kind !== 'ask' && det.kind !== 'parallel') {
       const stopBtn = document.createElement('button')
       stopBtn.type = 'button'
       stopBtn.className = 'agy-sup-wd-btn'
@@ -3637,6 +3778,12 @@
     }
     if (det?.worktree && det.status !== 'running' && !['merged_cleaned', 'discarded'].includes(det.worktree.status)) {
       if (det.status === 'completed') {
+        const preBtn = document.createElement('button')
+        preBtn.type = 'button'
+        preBtn.className = 'agy-sup-wd-btn'
+        preBtn.setAttribute('data-agy-supplier-wd-preview', det.sessionId)
+        preBtn.textContent = t("预检 Diff")
+        btns.appendChild(preBtn)
         const mergeBtn = document.createElement('button')
         mergeBtn.type = 'button'
         mergeBtn.className = 'agy-sup-wd-btn'
@@ -3674,7 +3821,7 @@
     if (list.length) {
       const tabs = document.createElement('div')
       tabs.className = 'agy-sup-wd-tabs'
-      for (const s of list.slice(0, 10)) {
+      for (const s of list.slice(0, 12)) {
         const tab = document.createElement('button')
         tab.type = 'button'
         tab.className = 'agy-sup-wd-tab'
@@ -3706,14 +3853,20 @@
         fb.textContent = `降级自 ${shortWorkerModel(det.fallbackFrom)}`
         metaL.appendChild(fb)
       }
-      const turnSpan = document.createElement('span')
-      turnSpan.textContent = `第 ${det.currentTurn || 0}/${det.maxTurns || 30} 轮`
-      metaL.appendChild(turnSpan)
-      const modeSpan = document.createElement('span')
-      modeSpan.textContent = det.mode === 'workspace_write'
-        ? (det.worktree ? '读写 · worktree' : '读写')
-        : '只读'
-      metaL.appendChild(modeSpan)
+      if (det.kind === 'ask' || det.kind === 'parallel') {
+        const kSpan = document.createElement('span')
+        kSpan.textContent = det.kind === 'parallel' ? '并发盲评' : '单轮直答'
+        metaL.appendChild(kSpan)
+      } else {
+        const turnSpan = document.createElement('span')
+        turnSpan.textContent = `第 ${det.currentTurn || 0}/${det.maxTurns || 30} 轮`
+        metaL.appendChild(turnSpan)
+        const modeSpan = document.createElement('span')
+        modeSpan.textContent = det.mode === 'workspace_write'
+          ? (det.worktree ? '读写 · worktree' : '读写')
+          : '只读'
+        metaL.appendChild(modeSpan)
+      }
       const dur = workerDurationText(det.createdAt, det.updatedAt, det.status === 'running')
       if (dur) {
         const durSpan = document.createElement('span')
@@ -3773,7 +3926,6 @@
       const trace = Array.isArray(det.toolTrace) ? det.toolTrace : []
       let traceCursor = 0
 
-      // Build paired conversation items
       for (let i = 0; i < conv.length; i++) {
         const m = conv[i]
         if (m.role === 'user') {
@@ -3807,6 +3959,7 @@
         }
 
         if (m.role === 'assistant') {
+          const msgIdx = i
           const wrap = document.createElement('div')
           wrap.className = 'agy-sup-w-msg'
           const lbl = document.createElement('div')
@@ -3822,7 +3975,7 @@
             const tb = document.createElement('div')
             tb.className = 'agy-sup-w-think-body'
             tb.textContent = m.reasoning
-            card.appendChild(makeDetailsToggle(`${det.sessionId}:r:${i}`, 'agy-sup-w-think', sum, tb, false))
+            card.appendChild(makeDetailsToggle(`${det.sessionId}:r:${msgIdx}`, 'agy-sup-w-think', sum, tb, false))
           }
           if (m.text) {
             const md = document.createElement('div')
@@ -3831,7 +3984,6 @@
             card.appendChild(md)
           }
           if (Array.isArray(m.toolCalls) && m.toolCalls.length) {
-            // Pair subsequent tool messages
             const pairedOutputs = []
             while (i + 1 < conv.length && conv[i + 1].role === 'tool' && pairedOutputs.length < m.toolCalls.length) {
               pairedOutputs.push(conv[++i])
@@ -3842,7 +3994,7 @@
               const tr = trace[traceCursor++]
               const ok = outMsg?.ok !== undefined ? outMsg.ok : (tr ? tr.ok : true)
               card.appendChild(renderToolCard({
-                key: `${det.sessionId}:tc:${i}:${k}`,
+                key: `${det.sessionId}:tc:${msgIdx}:${k}`,
                 name: tc.name || outMsg?.name || tr?.tool || 'tool',
                 args: tc.args || (tr?.args ? JSON.stringify(tr.args, null, 2) : ''),
                 output: outMsg?.output ?? '',
@@ -3870,7 +4022,6 @@
         }
       }
 
-      // Live in-flight turn card while running
       if (det.status === 'running' && det.live) {
         const live = det.live
         const wrap = document.createElement('div')
@@ -3950,7 +4101,39 @@
         e.textContent = '错误：' + det.lastError
         body.appendChild(e)
       }
-      if (det.filesModified?.length) {
+      if (patchPreview) {
+        const statusTone = patchPreview.ok ? '' : 'error'
+        const pBanner = document.createElement('div')
+        pBanner.className = 'agy-sup-w-banner'
+        if (statusTone) pBanner.setAttribute('data-tone', statusTone)
+        pBanner.textContent = patchPreview.ok
+          ? (patchPreview.empty ? 'Worktree 预检：无净文件变更' : `Worktree 预检通过（可无冲突合入）：${(patchPreview.filesChanged || []).join(', ')}`)
+          : `Worktree 预检冲突：${patchPreview.error || 'git apply --check failed'}`
+        body.appendChild(pBanner)
+        if (patchPreview.patchPreview) {
+          body.appendChild(renderColoredDiffCard({
+            key: `${det.sessionId}:wt-preview`,
+            title: 'Worktree 补丁预览',
+            badgeText: `${(patchPreview.filesChanged || []).length} 文件`,
+            diffText: patchPreview.patchPreview,
+            defaultOpen: true,
+          }))
+        }
+      }
+      if (Array.isArray(det.fileDiffs) && det.fileDiffs.length) {
+        for (let di = 0; di < det.fileDiffs.length; di++) {
+          const fd = det.fileDiffs[di]
+          if (!fd?.path) continue
+          const badge = fd.deleted ? '已删除' : `+${fd.added || 0} / -${fd.removed || 0}`
+          body.appendChild(renderColoredDiffCard({
+            key: `${det.sessionId}:diff:${fd.path}`,
+            title: `变更 Diff · ${fd.path}`,
+            badgeText: badge,
+            diffText: fd.preview || '(无文本预览)',
+            defaultOpen: false,
+          }))
+        }
+      } else if (det.filesModified?.length) {
         const f = document.createElement('div')
         f.className = 'agy-sup-w-banner'
         f.textContent = `修改文件 (${det.filesModified.length})：` + det.filesModified.join(', ')
@@ -3959,23 +4142,60 @@
     }
 
     frag.push(body)
+    mainSlot.replaceChildren(...frag)
 
-    const foot = document.createElement('div')
-    foot.className = 'agy-sup-wd-foot'
-    const footL = document.createElement('span')
-    footL.textContent = det?.cwd ? `工作区：${det.cwd}` : '未绑定工作区'
-    footL.style.overflow = 'hidden'
-    footL.style.textOverflow = 'ellipsis'
-    footL.style.whiteSpace = 'nowrap'
-    const footR = document.createElement('button')
-    footR.type = 'button'
-    footR.className = 'agy-sup-wd-btn'
-    footR.setAttribute('data-agy-supplier-wd-bottom', 'true')
-    footR.textContent = t("回到底部")
-    foot.append(footL, footR)
-    frag.push(foot)
+    // Stable composer & footer (preserves focus/cursor while live streaming updates)
+    if (compSlot) {
+      const canContinue = Boolean(det && det.kind !== 'ask' && det.kind !== 'parallel' && det.status !== 'running')
+      const compKey = `${det?.sessionId || ''}|${canContinue ? 'edit' : 'view'}|${det?.cwd || ''}`
+      if (compSlot.getAttribute('data-comp-key') !== compKey) {
+        compSlot.setAttribute('data-comp-key', compKey)
+        const cNodes = []
+        if (canContinue) {
+          const row = document.createElement('div')
+          row.className = 'agy-sup-wd-compose-row'
+          const inp = document.createElement('textarea')
+          inp.className = 'agy-sup-wd-input'
+          inp.rows = 1
+          inp.placeholder = t("继续追问该内部工人（保留完整上下文与缓存，Enter 发送，Shift+Enter 换行）…")
+          inp.value = state.workerDrafts.get(det.sessionId) || ''
+          inp.addEventListener?.('input', () => { state.workerDrafts.set(det.sessionId, inp.value) })
+          inp.addEventListener?.('keydown', ev => {
+            if (ev.key === 'Enter' && !ev.shiftKey && !ev.isComposing && ev.keyCode !== 229) {
+              ev.preventDefault()
+              ev.stopPropagation?.()
+              submitWorkerFollowUp(det.sessionId, inp)
+            }
+          })
+          const sendBtn = document.createElement('button')
+          sendBtn.type = 'button'
+          sendBtn.className = 'agy-sup-wd-send'
+          sendBtn.setAttribute('data-agy-supplier-wd-send', det.sessionId)
+          sendBtn.textContent = t("追问")
+          row.append(inp, sendBtn)
+          cNodes.push(row)
+        }
+        const foot = document.createElement('div')
+        foot.className = 'agy-sup-wd-foot'
+        foot.style.padding = '0'
+        foot.style.border = '0'
+        foot.style.background = 'transparent'
+        const footL = document.createElement('span')
+        footL.textContent = det?.cwd ? `工作区：${det.cwd}` : (det?.kind === 'ask' || det?.kind === 'parallel' ? '单轮直答 / 并发盲评' : '未绑定工作区')
+        footL.style.overflow = 'hidden'
+        footL.style.textOverflow = 'ellipsis'
+        footL.style.whiteSpace = 'nowrap'
+        const footR = document.createElement('button')
+        footR.type = 'button'
+        footR.className = 'agy-sup-wd-btn'
+        footR.setAttribute('data-agy-supplier-wd-bottom', 'true')
+        footR.textContent = t("回到底部")
+        foot.append(footL, footR)
+        cNodes.push(foot)
+        compSlot.replaceChildren(...cNodes)
+      }
+    }
 
-    drawer.replaceChildren(...frag)
     if (wasNearBottom || state.workerAutoScroll) {
       body.scrollTop = body.scrollHeight
     } else {
@@ -4317,9 +4537,20 @@
     },
     workerSessions(list) {
       state.workerSessions = Array.isArray(list) ? list : []
+      const scoped = scopedWorkerSessions()
+      const runningInScope = scoped.filter(s => s.status === 'running')
+      const newlyStarted = state.workerSessionsBootstrapped
+        ? runningInScope.find(s => !state.seenRunningWorkerIds.has(s.sessionId))
+        : null
+      for (const s of runningInScope) state.seenRunningWorkerIds.add(s.sessionId)
+      state.workerSessionsBootstrapped = true
+      if (newlyStarted && state.mixConfig?.autoOpenWorkerDrawer && !state.workerDrawerOpen) {
+        openWorkerDrawer(newlyStarted.sessionId)
+        return true
+      }
       if (state.workerDrawerOpen) {
-        if (!state.workerActiveId && state.workerSessions.length) {
-          const target = state.workerSessions.find(s => s.status === 'running') || state.workerSessions[0]
+        if (!state.workerActiveId && scoped.length) {
+          const target = scoped.find(s => s.status === 'running') || scoped[0]
           if (target?.sessionId) subscribeWorker(target.sessionId)
         }
         renderWorkerDrawer(false)
@@ -4333,6 +4564,13 @@
       if (!sid || sid !== state.workerActiveId) return false
       state.workerDetail = detail || null
       if (state.workerDrawerOpen) renderWorkerDrawer(false)
+      return true
+    },
+    workerPatchPreview(sessionId, preview) {
+      const sid = String(sessionId || '').trim()
+      if (!sid) return false
+      state.workerPatchPreviews.set(sid, preview || null)
+      if (state.workerDrawerOpen && state.workerActiveId === sid) renderWorkerDrawer(true)
       return true
     },
     openWorkerDrawer(sessionId = '') {
@@ -4542,6 +4780,15 @@
   }
 
   function onClick(event) {
+    const woClear = event.target.closest?.('[data-agy-supplier-wo-clear]')
+    if (woClear) {
+      event.preventDefault()
+      event.stopPropagation?.()
+      event.stopImmediatePropagation()
+      const cid = state.workerScope === 'current' ? currentRealConversationId() : ''
+      bridgeSend({ type: 'clearFinishedWorkers', conversationId: cid })
+      return
+    }
     const woToggle = event.target.closest?.('[data-agy-supplier-wo-toggle]')
     if (woToggle) {
       event.preventDefault()
@@ -4649,6 +4896,40 @@
         wdMerge.disabled = true
         bridgeSend({ type: 'mergeWorkerWorktree', sessionId: sid })
       }
+      return
+    }
+    const wdAuto = event.target.closest?.('[data-agy-supplier-wd-autoopen]')
+    if (wdAuto) {
+      event.preventDefault()
+      event.stopPropagation?.()
+      event.stopImmediatePropagation()
+      const next = !Boolean(state.mixConfig?.autoOpenWorkerDrawer)
+      state.mixConfig = { ...state.mixConfig, autoOpenWorkerDrawer: next }
+      bridgeSend({ type: 'setMixConfig', autoOpenWorkerDrawer: next })
+      renderWorkerDrawer(true)
+      return
+    }
+    const wdPreview = event.target.closest?.('[data-agy-supplier-wd-preview]')
+    if (wdPreview) {
+      event.preventDefault()
+      event.stopPropagation?.()
+      event.stopImmediatePropagation()
+      const sid = wdPreview.getAttribute('data-agy-supplier-wd-preview') || ''
+      if (sid) {
+        wdPreview.disabled = true
+        bridgeSend({ type: 'previewWorkerWorktree', sessionId: sid })
+        setTimeout(() => { wdPreview.disabled = false }, 1200)
+      }
+      return
+    }
+    const wdSend = event.target.closest?.('[data-agy-supplier-wd-send]')
+    if (wdSend) {
+      event.preventDefault()
+      event.stopPropagation?.()
+      event.stopImmediatePropagation()
+      const sid = wdSend.getAttribute('data-agy-supplier-wd-send') || ''
+      const inp = document.querySelector('[data-agy-supplier-worker-drawer] .agy-sup-wd-input')
+      submitWorkerFollowUp(sid, inp)
       return
     }
     const wdDiscard = event.target.closest?.('[data-agy-supplier-wd-discard]')
@@ -5017,6 +5298,7 @@
     hydrateHistory: (convId, turns, selectedRef) => hostApi.hydrateHistory(convId, turns, selectedRef),
     workerSessions: list => hostApi.workerSessions(list),
     workerDetail: (detail, sessionId) => hostApi.workerDetail(detail, sessionId),
+    workerPatchPreview: (sessionId, preview) => hostApi.workerPatchPreview(sessionId, preview),
     openWorkerDrawer: sessionId => hostApi.openWorkerDrawer(sessionId),
     notify: (message, isError) => hostApi.notify(message, isError),
   }

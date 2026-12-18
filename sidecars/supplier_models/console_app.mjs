@@ -369,6 +369,7 @@ function renderAll(d) {
   // Mix & UI switches
   const mixNodes = [
     makeSwitch('隐藏模型下拉菜单配置项', '在左下角模型选择器里只显示外接模型列表，隐藏外接执行/权限/协作开关', Boolean(mix.hideMenuControls), v => patchMix({ hideMenuControls: v })),
+    makeSwitch('运行内部工人时自动展开抽屉', '新内部工人启动时自动在主窗口右侧展开实时对话抽屉', Boolean(mix.autoOpenWorkerDrawer), v => patchMix({ autoOpenWorkerDrawer: v })),
     makeSwitch('交叉复核', '复杂任务自动找其他模型并发盲评把关', Boolean(mix.blindReviewMix), v => patchMix({ blindReviewMix: v })),
     makeSwitch('蜂群协作', '开蜂群时自动让外接模型参与分工', Boolean(mix.swarmMix), v => patchMix({ swarmMix: v })),
   ]

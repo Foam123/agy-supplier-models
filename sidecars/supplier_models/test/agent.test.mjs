@@ -7,6 +7,7 @@ import { after, before, describe, it } from 'node:test'
 import {
   AUTO_CONTINUE_PROMPT,
   captureWorkspaceSnapshot,
+  clearFinishedAgentSessions,
   clearMemorySessionsForTest,
   continueSupplierAgent,
   createAgentSession,
@@ -14,14 +15,17 @@ import {
   ESCALATION_PROTOCOL_SUFFIX,
   extractConversation,
   getAgentSession,
+  getAnyWorkerSession,
   isRecoverableStreamDrop,
   listAgentSessions,
+  listAllWorkerSessions,
   runSupplierAgent,
+  saveLiveAskRecord,
 } from '../agent.mjs'
 import { runGit } from '../worktree.mjs'
 import { buildSafeEnv, checkCommandPolicy, createToolExecutor, resolveSafePath } from '../agent_tools.mjs'
 import { loadActiveWorkspace, readHostPermissions, resolveEffectivePermissions, saveActiveWorkspace, saveMixConfig } from '../mix_settings.mjs'
-import { resolveModelRef } from '../provider.mjs'
+import { formatFetchError, resolveModelRef } from '../provider.mjs'
 
 let server
 let baseUrl = ''
@@ -934,6 +938,71 @@ describe('provider.mjs resolveModelRef and agent.mjs 4-protocol tool loops', () 
     } finally {
       clearMemorySessionsForTest()
       if (srv) await new Promise(resolve => srv.close(resolve))
+      fs.rmSync(tmp, { recursive: true, force: true })
+    }
+  })
+
+  it('surfaces fetch error cause, reconciles zombie running sessions, merges live asks, and clears finished records safely', () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-zombie-'))
+    const sessionsDir = path.join(tmp, 'sessions')
+    const liveAsksDir = path.join(tmp, 'live-asks')
+    fs.mkdirSync(sessionsDir, { recursive: true })
+    try {
+      const cause = Object.assign(new Error('connect ECONNREFUSED 127.0.0.1:8317 sk-secret-999'), { code: 'ECONNREFUSED', address: '127.0.0.1', port: 8317 })
+      const err = new Error('fetch failed', { cause })
+      const msg = formatFetchError(err, [{ apiKey: 'sk-secret-999' }])
+      assert.match(msg, /ECONNREFUSED/)
+      assert.match(msg, /127\.0\.0\.1:8317/)
+      assert.equal(msg.includes('sk-secret-999'), false)
+
+      fs.writeFileSync(path.join(sessionsDir, 'sa_deadpid.json'), JSON.stringify({
+        id: 'sa_deadpid',
+        ref: 'p1::m1',
+        role: 'Dead Worker',
+        parentConversationId: 'conv-z1',
+        status: 'running',
+        ownerPid: 99999999,
+        updatedAt: Date.now(),
+      }))
+      fs.writeFileSync(path.join(sessionsDir, 'sa_alive.json'), JSON.stringify({
+        id: 'sa_alive',
+        ref: 'p1::m1',
+        role: 'Alive Worker',
+        parentConversationId: 'conv-z1',
+        status: 'running',
+        ownerPid: process.pid,
+        updatedAt: Date.now(),
+      }))
+
+      saveLiveAskRecord({
+        id: 'ask_12345678',
+        kind: 'parallel',
+        role: '并发盲评',
+        ref: 'p1::m2',
+        parentConversationId: 'conv-z1',
+        prompt: 'review this',
+        status: 'completed',
+        answer: 'looks solid',
+        updatedAt: Date.now(),
+      }, liveAsksDir)
+
+      const onlyAgents = listAgentSessions({ sessionsDir })
+      assert.equal(onlyAgents.some(s => s.sessionId === 'ask_12345678'), false)
+      assert.equal(onlyAgents.find(s => s.sessionId === 'sa_deadpid').status, 'interrupted')
+      assert.equal(onlyAgents.find(s => s.sessionId === 'sa_alive').status, 'running')
+
+      const combined = listAllWorkerSessions({ sessionsDir, liveAsksDir })
+      assert.equal(combined.length, 3)
+      const askDet = getAnyWorkerSession('ask_12345678', { sessionsDir, liveAsksDir })
+      assert.equal(askDet.kind, 'parallel')
+      assert.equal(askDet.conversation[1].text, 'looks solid')
+
+      const cleared = clearFinishedAgentSessions({ conversationId: 'conv-z1', sessionsDir, liveAsksDir })
+      assert.equal(cleared.removed, 2)
+      const remaining = listAllWorkerSessions({ sessionsDir, liveAsksDir })
+      assert.deepEqual(remaining.map(s => s.sessionId), ['sa_alive'])
+    } finally {
+      clearMemorySessionsForTest()
       fs.rmSync(tmp, { recursive: true, force: true })
     }
   })

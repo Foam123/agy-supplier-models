@@ -1,19 +1,23 @@
+import { randomUUID } from 'node:crypto'
 import { readFileSync } from 'node:fs'
 import {
   cancelSupplierAgent,
+  clearFinishedAgentSessions,
   continueSupplierAgent,
+  defaultLiveAsksDir,
   getAgentSession,
   listAgentSessions,
   mergeSupplierAgentWorktree,
   runSupplierAgent,
+  saveLiveAskRecord,
   startSupplierAgent,
   waitSupplierAgents,
 } from './agent.mjs'
 import { CONSOLE_APP_URI, renderConsoleAppHtml } from './console_app.mjs'
 import { defaultHealthStore, isCoolingDown, loadHealthStore, pickFallbackModel, recordFailure, recordSuccess, resetHealth } from './health.mjs'
 import { defaultMcpBridge, discoverMcpServers, publicMcpCatalog } from './mcp_bridge.mjs'
-import { loadActiveWorkspace, loadMixConfig, pickMixConfigPatch, resolveEffectivePermissions, saveMixConfig } from './mix_settings.mjs'
-import { loadCatalog, probeModel, publicCatalog, redactText, resolveModelRef, streamCompletion } from './provider.mjs'
+import { loadActiveConversation, loadActiveWorkspace, loadMixConfig, normalizeConversationId, pickMixConfigPatch, resolveEffectivePermissions, saveMixConfig } from './mix_settings.mjs'
+import { inferContextWindow, loadCatalog, probeModel, publicCatalog, redactText, resolveModelRef, streamCompletion } from './provider.mjs'
 
 const VERSION = JSON.parse(readFileSync(new URL('./package.json', import.meta.url), 'utf8')).version
 const DEFAULT_CALL_TIMEOUT_MS = 60_000
@@ -269,6 +273,9 @@ async function askSingleWithFallback({
   providers,
   signal,
   healthStore = defaultHealthStore(),
+  kind = 'ask',
+  role = '',
+  liveAsksDir = defaultLiveAsksDir(),
 }) {
   const resolved = resolveModelRef(ref, providers)
   const initialRef = `${resolved.id}::${resolved.model}`
@@ -284,11 +291,85 @@ async function askSingleWithFallback({
     }
   }
 
+  const askId = `ask_${randomUUID().slice(0, 8)}`
+  const parentConversationId = normalizeConversationId(
+    process.env.ANTIGRAVITY_CONVERSATION_ID || loadActiveConversation(),
+  )
+  const createdAt = Date.now()
+  const askRec = {
+    id: askId,
+    kind: kind === 'parallel' ? 'parallel' : 'ask',
+    role: role || (kind === 'parallel' ? '并发盲评' : '单轮直答'),
+    ref: activeRef,
+    fallbackFrom,
+    parentConversationId,
+    prompt: String(prompt || '').slice(0, 6000),
+    status: 'running',
+    reasoning: '',
+    answer: '',
+    lastError: '',
+    metrics: null,
+    live: { turn: 1, phase: 'connecting', thinking: '', text: '', activeTools: [], startedAt: createdAt, updatedAt: createdAt },
+    createdAt,
+    updatedAt: createdAt,
+  }
+  let askPersistTimer = null
+  const flushAsk = () => {
+    if (askPersistTimer) { clearTimeout(askPersistTimer); askPersistTimer = null }
+    askRec.updatedAt = Date.now()
+    if (askRec.live) askRec.live.updatedAt = askRec.updatedAt
+    saveLiveAskRecord(askRec, liveAsksDir)
+  }
+  const scheduleAsk = () => {
+    if (askPersistTimer) return
+    askPersistTimer = setTimeout(() => {
+      askPersistTimer = null
+      if (askRec.status !== 'running') return
+      askRec.updatedAt = Date.now()
+      if (askRec.live) askRec.live.updatedAt = askRec.updatedAt
+      saveLiveAskRecord(askRec, liveAsksDir)
+    }, 320)
+    askPersistTimer.unref?.()
+  }
+  flushAsk()
+
   const runOnce = async targetRef => {
     const perCallTimeout = AbortSignal.timeout(clampTimeout(timeoutMs))
     const combinedSignal = signal ? AbortSignal.any([signal, perCallTimeout]) : perCallTimeout
     const t0 = Date.now()
+    let firstTokenAt = 0
     let fullReasoning = ''
+    let targetProvider = null
+    try { targetProvider = resolveModelRef(targetRef, providers) } catch {}
+    askRec.ref = targetRef
+    askRec.fallbackFrom = fallbackFrom
+    askRec.live = { turn: 1, phase: 'connecting', thinking: '', text: '', activeTools: [], startedAt: t0, updatedAt: t0 }
+    flushAsk()
+
+    let usageObj = null
+    const computeMetrics = () => {
+      if (!usageObj) return null
+      const inp = Number(usageObj.inputTokens) || 0
+      const out = Number(usageObj.outputTokens) || 0
+      const cached = Number(usageObj.cachedTokens) || 0
+      const reas = Number(usageObj.reasoningTokens) || 0
+      const cw = inferContextWindow(targetProvider, targetProvider?.model || targetRef.split('::').slice(1).join('::'))
+      const ctxTok = inp + out
+      const genMs = Math.max(1, Date.now() - (firstTokenAt || t0))
+      return {
+        inputTokens: inp,
+        outputTokens: out,
+        cachedTokens: cached,
+        reasoningTokens: reas,
+        contextTokens: ctxTok,
+        contextWindow: cw,
+        contextPct: cw > 0 && ctxTok > 0 ? Math.round((ctxTok / cw) * 1000) / 10 : 0,
+        cacheHitPct: !usageObj.cacheUnknown && inp > 0 ? Math.min(100, Math.round((cached / inp) * 1000) / 10) : null,
+        tokPerSec: out > 0 ? Math.round((out / Math.max(0.05, genMs / 1000)) * 10) / 10 : 0,
+        genMs,
+      }
+    }
+
     try {
       const answer = await streamCompletion({
         ref: targetRef,
@@ -297,10 +378,38 @@ async function askSingleWithFallback({
         reasoning,
         signal: combinedSignal,
         providers,
-        onReasoning: (_chunk, fullR) => { fullReasoning = fullR },
+        onReasoning: (chunk, fullR) => {
+          if (!firstTokenAt) firstTokenAt = Date.now()
+          fullReasoning = fullR
+          if (askRec.live) {
+            askRec.live.phase = 'thinking'
+            if (askRec.live.thinking.length < 16_000) askRec.live.thinking += chunk
+          }
+          scheduleAsk()
+        },
+        onDelta: chunk => {
+          if (!firstTokenAt) firstTokenAt = Date.now()
+          if (askRec.live) {
+            askRec.live.phase = 'responding'
+            if (askRec.live.text.length < 32_000) askRec.live.text += chunk
+          }
+          scheduleAsk()
+        },
+        onUsage: u => {
+          usageObj = u
+          askRec.metrics = computeMetrics()
+          scheduleAsk()
+        },
       })
       const ms = Date.now() - t0
       recordSuccess(targetRef, ms, healthStore)
+      const metrics = computeMetrics()
+      askRec.status = 'completed'
+      askRec.live = null
+      askRec.reasoning = fullReasoning.slice(0, 16_000)
+      askRec.answer = String(answer || '').slice(0, 32_000)
+      askRec.metrics = metrics
+      flushAsk()
       return {
         ref: targetRef,
         ...(fallbackFrom ? { fallbackFrom } : {}),
@@ -308,10 +417,17 @@ async function askSingleWithFallback({
         answer,
         ...(includeReasoning ? { reasoning: fullReasoning } : {}),
         reasoningChars: fullReasoning.length,
+        ...(metrics ? { metrics } : {}),
         ms,
       }
     } catch (error) {
-      if (signal?.aborted) throw error
+      if (signal?.aborted) {
+        askRec.status = 'cancelled'
+        askRec.live = null
+        askRec.lastError = String(signal.reason || 'cancelled')
+        flushAsk()
+        throw error
+      }
       const errMsg = redactText(error?.message || error, providers)
       recordFailure(targetRef, errMsg, healthStore)
       throw new Error(errMsg)
@@ -328,9 +444,21 @@ async function askSingleWithFallback({
       if (fb) {
         fallbackFrom = activeRef
         excludeRefs.add(fb.ref)
-        return await runOnce(fb.ref)
+        try {
+          return await runOnce(fb.ref)
+        } catch (fbErr) {
+          askRec.status = 'error'
+          askRec.live = null
+          askRec.lastError = redactText(fbErr?.message || fbErr, providers)
+          flushAsk()
+          throw fbErr
+        }
       }
     }
+    askRec.status = 'error'
+    askRec.live = null
+    askRec.lastError = errMsg
+    flushAsk()
     throw new Error(errMsg)
   }
 }
@@ -487,6 +615,7 @@ async function callTool(name, args = {}, { onProgress } = {}) {
           providers,
           signal: controllers[idx].signal,
           healthStore,
+          kind: 'parallel',
         })
         results[idx] = res
         succeeded++

@@ -52,7 +52,47 @@ export function isRecoverableStreamDrop(errorText) {
   if (/\b40[1234]\b|payment required|invalid.*api[-_ ]?key|unrecognized_model|model_not_found/i.test(msg)) {
     return false
   }
-  return /finish_reason:\s*(?:error|length)|connection error|network error|stream.*(?:closed|aborted|error|premature)|terminated|socket hang up|ECONNRESET|ETIMEDOUT|EPIPE|fetch failed|502\b|503\b|504\b|overloaded/i.test(msg)
+  return /finish_reason:\s*(?:error|length)|connection error|network error|stream.*(?:closed|aborted|error|premature)|terminated|socket hang up|ECONNRESET|ETIMEDOUT|EPIPE|UND_ERR_[A-Z0-9_]+|fetch failed|502\b|503\b|504\b|overloaded/i.test(msg)
+}
+
+const ZOMBIE_RUNNING_STALE_MS = 10 * 60_000
+const MAX_LIVE_ASKS = 20
+
+export function isPidAlive(pid) {
+  const n = Number(pid)
+  if (!Number.isInteger(n) || n <= 0) return false
+  try {
+    process.kill(n, 0)
+    return true
+  } catch (err) {
+    return err?.code === 'EPERM'
+  }
+}
+
+function reconcileZombieRecord(raw, filePath, { now = Date.now() } = {}) {
+  if (!raw || raw.status !== 'running') return raw
+  if (raw.id && runningTasks.has(raw.id)) return raw
+  const pid = Number(raw.ownerPid) || 0
+  const stale = (Number(raw.updatedAt) || 0) > 0 && (now - Number(raw.updatedAt)) > ZOMBIE_RUNNING_STALE_MS
+  const deadPid = pid > 0 && pid !== process.pid && !isPidAlive(pid)
+  if (!deadPid && !stale) return raw
+  const next = {
+    ...raw,
+    status: 'interrupted',
+    live: null,
+    lastError: raw.lastError || (deadPid ? `后台进程 (PID ${pid}) 已退出，任务中断` : '长时间无心跳更新，任务可能已中断'),
+    updatedAt: now,
+  }
+  if (filePath) {
+    try {
+      const tmp = `${filePath}.${process.pid}.${now}.tmp`
+      writeFileSync(tmp, JSON.stringify(next, null, 2), 'utf8')
+      renameSync(tmp, filePath)
+    } catch {
+      try { writeFileSync(filePath, JSON.stringify(next, null, 2), 'utf8') } catch {}
+    }
+  }
+  return next
 }
 
 function sleepWithAbort(ms, signal) {
@@ -202,6 +242,13 @@ export function defaultSessionsDir() {
     || path.join(homedir(), '.gemini', 'antigravity', 'plugin_data', 'agy-supplier-models', 'sessions')
 }
 
+export function defaultLiveAsksDir(sessionsDir = '') {
+  if (process.env.AGY_SUPPLIER_LIVE_ASKS_DIR) return process.env.AGY_SUPPLIER_LIVE_ASKS_DIR
+  const baseSessions = sessionsDir || process.env.AGY_SUPPLIER_SESSIONS_DIR
+  if (baseSessions) return path.join(path.dirname(baseSessions), 'live-asks')
+  return path.join(homedir(), '.gemini', 'antigravity', 'plugin_data', 'agy-supplier-models', 'live-asks')
+}
+
 export function clearMemorySessionsForTest() {
   sessions.clear()
   runningTasks.clear()
@@ -252,6 +299,7 @@ function persistSession(session, sessionsDir = defaultSessionsDir()) {
       fileDiffs: mergedFileDiffs(session),
       ...(Array.isArray(session.guardrailWarnings) && session.guardrailWarnings.length ? { guardrailWarnings: session.guardrailWarnings } : {}),
       status: session.status,
+      ...(session.status === 'running' ? { ownerPid: process.pid } : {}),
       currentTurn: session.currentTurn || 0,
       maxTurns: session.maxTurns || 30,
       lastTool: session.lastTool || '',
@@ -290,7 +338,8 @@ function loadRawPersistedSession(sessionId, sessionsDir = defaultSessionsDir()) 
   if (!file || !existsSync(file)) return null
   try {
     const raw = JSON.parse(readFileSync(file, 'utf8'))
-    return raw && typeof raw === 'object' ? raw : null
+    if (!raw || typeof raw !== 'object') return null
+    return reconcileZombieRecord(raw, file)
   } catch {
     return null
   }
@@ -1690,14 +1739,16 @@ export function listAgentSessions({ limit = 20, sessionsDir = defaultSessionsDir
       try {
         const st = statSync(full)
         const cached = sessionSummaryCache.get(full)
-        if (cached && cached.mtimeMs === st.mtimeMs && cached.size === st.size) {
+        if (cached && cached.mtimeMs === st.mtimeMs && cached.size === st.size && cached.summary.status !== 'running') {
           map.set(cached.summary.sessionId, cached.summary)
           continue
         }
-        const raw = JSON.parse(readFileSync(full, 'utf8'))
+        const parsed = JSON.parse(readFileSync(full, 'utf8'))
+        const raw = reconcileZombieRecord(parsed, full)
         if (raw?.id) {
           const summary = {
             sessionId: raw.id,
+            kind: 'agent',
             ref: raw.ref,
             role: String(raw.role || ''),
             parentConversationId: normalizeConversationId(raw.parentConversationId),
@@ -1731,6 +1782,7 @@ export function listAgentSessions({ limit = 20, sessionsDir = defaultSessionsDir
   for (const s of sessions.values()) {
     map.set(s.id, {
       sessionId: s.id,
+      kind: 'agent',
       ref: s.ref,
       role: s.role || '',
       parentConversationId: normalizeConversationId(s.parentConversationId),
@@ -1758,4 +1810,177 @@ export function listAgentSessions({ limit = 20, sessionsDir = defaultSessionsDir
       return (b.updatedAt || 0) - (a.updatedAt || 0)
     })
     .slice(0, Math.max(1, limit))
+}
+
+export function saveLiveAskRecord(record, liveAsksDir = defaultLiveAsksDir()) {
+  if (!record?.id) return
+  const file = sessionFilePath(liveAsksDir, record.id)
+  if (!file) return
+  try {
+    mkdirSync(liveAsksDir, { recursive: true })
+    const data = {
+      ...record,
+      ...(record.status === 'running' ? { ownerPid: process.pid } : {}),
+    }
+    const tmp = `${file}.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 6)}.tmp`
+    const payload = JSON.stringify(data, null, 2)
+    try {
+      writeFileSync(tmp, payload, 'utf8')
+      renameSync(tmp, file)
+    } catch {
+      try { unlinkSync(tmp) } catch {}
+      writeFileSync(file, payload, 'utf8')
+    }
+    const entries = readdirSync(liveAsksDir)
+      .filter(f => f.endsWith('.json'))
+      .map(f => {
+        const full = path.join(liveAsksDir, f)
+        try { return { full, mtime: statSync(full).mtimeMs } } catch { return { full, mtime: 0 } }
+      })
+      .sort((a, b) => b.mtime - a.mtime)
+    for (const stale of entries.slice(MAX_LIVE_ASKS)) {
+      try { unlinkSync(stale.full) } catch {}
+    }
+  } catch {}
+}
+
+export function getLiveAsk(id, { liveAsksDir = defaultLiveAsksDir() } = {}) {
+  const file = sessionFilePath(liveAsksDir, id)
+  if (!file || !existsSync(file)) return null
+  try {
+    const parsed = JSON.parse(readFileSync(file, 'utf8'))
+    const raw = reconcileZombieRecord(parsed, file)
+    if (!raw?.id) return null
+    const conv = []
+    if (raw.prompt) conv.push({ role: 'user', text: String(raw.prompt) })
+    if (raw.status !== 'running' && (raw.answer || raw.reasoning)) {
+      conv.push({
+        role: 'assistant',
+        ...(raw.reasoning ? { reasoning: String(raw.reasoning) } : {}),
+        ...(raw.answer ? { text: String(raw.answer) } : {}),
+      })
+    }
+    return {
+      sessionId: raw.id,
+      kind: raw.kind === 'parallel' ? 'parallel' : 'ask',
+      ref: raw.ref || '',
+      role: String(raw.role || (raw.kind === 'parallel' ? '并发盲评' : '直答')),
+      ...(normalizeConversationId(raw.parentConversationId) ? { parentConversationId: normalizeConversationId(raw.parentConversationId) } : {}),
+      fallbackFrom: String(raw.fallbackFrom || ''),
+      cwd: '',
+      mode: 'read_only',
+      status: raw.status || 'completed',
+      currentTurn: 1,
+      maxTurns: 1,
+      lastTool: '',
+      live: raw.status === 'running' && raw.live && typeof raw.live === 'object' ? raw.live : null,
+      metrics: raw.metrics && typeof raw.metrics === 'object' ? raw.metrics : null,
+      turnsCompleted: raw.status === 'running' ? 0 : 1,
+      filesModified: [],
+      fileDiffs: [],
+      toolTrace: [],
+      conversation: conv,
+      worktree: null,
+      lastAnswer: String(raw.answer || ''),
+      lastError: String(raw.lastError || ''),
+      createdAt: Number(raw.createdAt) || 0,
+      updatedAt: Number(raw.updatedAt) || 0,
+    }
+  } catch {
+    return null
+  }
+}
+
+export function listLiveAsks({ limit = 12, liveAsksDir = defaultLiveAsksDir() } = {}) {
+  const out = []
+  if (!existsSync(liveAsksDir)) return out
+  for (const f of readdirSync(liveAsksDir)) {
+    if (!f.endsWith('.json')) continue
+    const full = path.join(liveAsksDir, f)
+    try {
+      const parsed = JSON.parse(readFileSync(full, 'utf8'))
+      const raw = reconcileZombieRecord(parsed, full)
+      if (!raw?.id) continue
+      out.push({
+        sessionId: raw.id,
+        kind: raw.kind === 'parallel' ? 'parallel' : 'ask',
+        ref: raw.ref || '',
+        role: String(raw.role || (raw.kind === 'parallel' ? '并发盲评' : '直答')),
+        parentConversationId: normalizeConversationId(raw.parentConversationId),
+        cwd: '',
+        mode: 'read_only',
+        status: raw.status || 'completed',
+        currentTurn: 1,
+        maxTurns: 1,
+        lastTool: '',
+        livePhase: raw.status === 'running' ? summarizeLivePhase(raw.live) : '',
+        metrics: raw.metrics && typeof raw.metrics === 'object' ? raw.metrics : null,
+        isolated: false,
+        worktreeStatus: '',
+        toolCalls: 0,
+        filesModified: [],
+        createdAt: Number(raw.createdAt) || 0,
+        updatedAt: Number(raw.updatedAt) || 0,
+      })
+    } catch {}
+  }
+  return out
+    .sort((a, b) => {
+      const aRun = a.status === 'running' ? 1 : 0
+      const bRun = b.status === 'running' ? 1 : 0
+      if (aRun !== bRun) return bRun - aRun
+      return (b.updatedAt || 0) - (a.updatedAt || 0)
+    })
+    .slice(0, Math.max(1, limit))
+}
+
+export function listAllWorkerSessions({ limit = 16, sessionsDir = defaultSessionsDir(), liveAsksDir = defaultLiveAsksDir(sessionsDir) } = {}) {
+  const agents = listAgentSessions({ limit, sessionsDir })
+  const asks = listLiveAsks({ limit, liveAsksDir })
+  return [...agents, ...asks]
+    .sort((a, b) => {
+      const aRun = a.status === 'running' ? 1 : 0
+      const bRun = b.status === 'running' ? 1 : 0
+      if (aRun !== bRun) return bRun - aRun
+      return (b.updatedAt || 0) - (a.updatedAt || 0)
+    })
+    .slice(0, Math.max(1, limit))
+}
+
+export function getAnyWorkerSession(sessionId, { sessionsDir = defaultSessionsDir(), liveAsksDir = defaultLiveAsksDir(sessionsDir), includeConversation = true } = {}) {
+  const id = String(sessionId || '').trim()
+  if (!id) return null
+  if (id.startsWith('ask_')) {
+    return getLiveAsk(id, { liveAsksDir })
+  }
+  return getAgentSession(id, { sessionsDir, includeConversation }) || getLiveAsk(id, { liveAsksDir })
+}
+
+export function clearFinishedAgentSessions({ conversationId = '', sessionsDir = defaultSessionsDir(), liveAsksDir = defaultLiveAsksDir(sessionsDir) } = {}) {
+  const scopeCid = normalizeConversationId(conversationId)
+  let removed = 0
+  const cleanDir = (dir, isMemSessions) => {
+    if (!dir || !existsSync(dir)) return
+    for (const f of readdirSync(dir)) {
+      if (!f.endsWith('.json')) continue
+      const full = path.join(dir, f)
+      try {
+        const raw = reconcileZombieRecord(JSON.parse(readFileSync(full, 'utf8')), full)
+        if (!raw || raw.status === 'running') continue
+        if (scopeCid && normalizeConversationId(raw.parentConversationId) !== scopeCid) continue
+        unlinkSync(full)
+        sessionSummaryCache.delete(full)
+        if (isMemSessions && raw.id && !runningTasks.has(raw.id)) sessions.delete(raw.id)
+        removed++
+      } catch {}
+    }
+  }
+  cleanDir(sessionsDir, true)
+  cleanDir(liveAsksDir, false)
+  for (const [id, s] of [...sessions.entries()]) {
+    if (s.status === 'running' || runningTasks.has(id)) continue
+    if (scopeCid && normalizeConversationId(s.parentConversationId) !== scopeCid) continue
+    sessions.delete(id)
+  }
+  return { ok: true, removed }
 }
