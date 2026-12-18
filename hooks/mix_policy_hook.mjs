@@ -1,7 +1,7 @@
 import { mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
-import { buildMixPolicyMessage, loadMixConfig } from '../sidecars/supplier_models/mix_settings.mjs'
+import { buildMixPolicyMessage, loadMixConfig, normalizeConversationId, saveActiveConversation } from '../sidecars/supplier_models/mix_settings.mjs'
 import { loadCatalog } from '../sidecars/supplier_models/provider.mjs'
 
 function hookStatePath(input = {}) {
@@ -62,6 +62,11 @@ async function main() {
   } catch {
     process.stdout.write('{}')
     return
+  }
+
+  const rawConvId = normalizeConversationId(input?.conversationId)
+  if (rawConvId && !process.env.AGY_SUPPLIER_HOOK_STATE) {
+    try { saveActiveConversation(rawConvId) } catch {}
   }
 
   if (typeof input?.invocationNum === 'number' && input.invocationNum > 0) {

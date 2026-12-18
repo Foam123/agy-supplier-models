@@ -55,6 +55,16 @@
     nativeCountCache: new Map(),
     nativeCountInflight: new Set(),
     lastDomNativeCount: new Map(),
+    workerSessions: [],
+    workerDrawerOpen: false,
+    workerActiveId: '',
+    workerDetail: null,
+    workerDetailSig: '',
+    workerOverviewOpen: true,
+    workerScope: 'current',
+    workerPillDismissedAt: 0,
+    workerAutoScroll: true,
+    workerOpenDetails: new Set(),
   }
 
   const conversationId = () => {
@@ -878,6 +888,86 @@
       .agy-supplier-status-text{flex:1;min-width:0}
       .agy-supplier-status-close{appearance:none;border:0;background:transparent;color:var(--muted-foreground,#71717a);cursor:pointer;font-size:14px;line-height:1;padding:0 2px;flex:none}
       .agy-supplier-status-close:hover{color:var(--foreground,inherit)}
+      /* Internal Worker Overview, Live Pill & Conversation Drawer */
+      [data-agy-supplier-worker-overview]{width:100%;padding:6px 8px 4px;border-top:1px solid var(--border,color-mix(in srgb,var(--foreground,#888) 12%,transparent));display:flex;flex-direction:column;gap:4px;font-family:"Segoe UI","Microsoft YaHei UI",-apple-system,BlinkMacSystemFont,sans-serif}
+      .agy-sup-wo-head{appearance:none;border:0;background:transparent;width:100%;display:flex;align-items:center;justify-content:space-between;gap:6px;padding:3px 4px;border-radius:6px;cursor:pointer;color:var(--foreground,#111);font-size:12px;line-height:17px;font-weight:600;text-align:left}
+      .agy-sup-wo-head:hover{background:var(--secondary,color-mix(in srgb,var(--foreground,#888) 8%,transparent))}
+      .agy-sup-wo-head-l{display:flex;align-items:center;gap:6px;min-width:0}
+      .agy-sup-wo-chev{font-size:10px;opacity:.7;transition:transform .12s ease;display:inline-block}
+      [data-agy-supplier-worker-overview][data-open="true"] .agy-sup-wo-chev{transform:rotate(90deg)}
+      .agy-sup-wo-badge{font-size:11px;line-height:16px;padding:0 6px;border-radius:999px;background:var(--secondary,color-mix(in srgb,var(--foreground,#888) 10%,transparent));color:var(--foreground,#111);font-weight:500;font-variant-numeric:tabular-nums}
+      .agy-sup-wo-badge[data-running="true"]{background:color-mix(in srgb,#d97706 18%,transparent);color:#b45309}
+      .agy-sup-wo-list{display:flex;flex-direction:column;gap:2px}
+      .agy-sup-wo-row{appearance:none;border:1px solid transparent;background:transparent;width:100%;display:flex;align-items:center;justify-content:space-between;gap:8px;padding:5px 7px;border-radius:7px;cursor:pointer;text-align:left;color:var(--foreground,#111);font-size:12px;line-height:16px;transition:background-color .12s ease,border-color .12s ease}
+      .agy-sup-wo-row:hover{background:var(--secondary,color-mix(in srgb,var(--foreground,#888) 8%,transparent))}
+      .agy-sup-wo-row[data-active="true"]{background:var(--secondary,color-mix(in srgb,var(--foreground,#888) 12%,transparent));border-color:var(--border,color-mix(in srgb,var(--foreground,#888) 20%,transparent))}
+      .agy-sup-wo-row-l{display:flex;align-items:center;gap:7px;min-width:0;flex:1}
+      .agy-sup-wo-title{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-weight:500;font-size:12px}
+      .agy-sup-wo-sub{font-size:11px;line-height:15px;color:var(--muted-foreground,#52525b);white-space:nowrap;flex:none;font-variant-numeric:tabular-nums}
+      .agy-sup-w-dot{width:7px;height:7px;border-radius:50%;flex:none;background:#71717a}
+      .agy-sup-w-dot[data-status="running"]{background:#d97706;animation:agySupplierPulse 1.3s ease-in-out infinite}
+      .agy-sup-w-dot[data-status="completed"]{background:#16a34a}
+      .agy-sup-w-dot[data-status="error"],.agy-sup-w-dot[data-status="cancelled"]{background:#dc2626}
+      [data-agy-supplier-worker-pill]{position:fixed;right:18px;bottom:18px;z-index:2147483625;display:inline-flex;align-items:center;gap:6px;padding:0;border-radius:999px;border:1px solid var(--border,color-mix(in srgb,var(--foreground,#888) 22%,transparent));background:var(--card,var(--popover,#fff));color:var(--foreground,#111);box-shadow:0 6px 20px rgba(0,0,0,.16);font-family:"Segoe UI","Microsoft YaHei UI",-apple-system,BlinkMacSystemFont,sans-serif;font-size:12px;line-height:17px}
+      .agy-sup-wp-main{appearance:none;border:0;background:transparent;color:inherit;display:inline-flex;align-items:center;gap:7px;padding:6px 11px;cursor:pointer;font-size:12px;line-height:17px;font-weight:500;border-radius:999px}
+      .agy-sup-wp-main:hover{background:var(--secondary,color-mix(in srgb,var(--foreground,#888) 8%,transparent))}
+      .agy-sup-wp-close{appearance:none;border:0;background:transparent;color:var(--muted-foreground,#71717a);cursor:pointer;padding:4px 8px 4px 2px;font-size:14px;line-height:1}
+      .agy-sup-wp-close:hover{color:var(--foreground,#111)}
+      [data-agy-supplier-worker-drawer]{position:fixed;top:40px;right:12px;bottom:14px;width:min(580px,48vw);min-width:340px;z-index:2147483630;display:flex;flex-direction:column;border-radius:12px;border:1px solid var(--border,color-mix(in srgb,var(--foreground,#888) 22%,transparent));background:var(--card,var(--background,#fff));color:var(--foreground,#111);box-shadow:0 16px 44px rgba(0,0,0,.24);overflow:hidden;font-family:"Segoe UI","Microsoft YaHei UI",-apple-system,BlinkMacSystemFont,sans-serif;font-size:13px;line-height:1.55}
+      .agy-sup-wd-head{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:10px 13px 8px;border-bottom:1px solid var(--border,color-mix(in srgb,var(--foreground,#888) 14%,transparent));background:var(--secondary,color-mix(in srgb,var(--foreground,#888) 5%,transparent));flex:none}
+      .agy-sup-wd-head-l{display:flex;align-items:center;gap:8px;min-width:0}
+      .agy-sup-wd-title{font-size:13.5px;line-height:19px;font-weight:600;color:var(--foreground,#111);white-space:nowrap}
+      .agy-sup-wd-badge{font-size:11px;line-height:17px;padding:0 7px;border-radius:999px;background:var(--card,var(--background,#fff));border:1px solid var(--border,color-mix(in srgb,var(--foreground,#888) 18%,transparent));color:var(--foreground,#111);font-weight:500;white-space:nowrap}
+      .agy-sup-wd-badge[data-status="running"]{border-color:color-mix(in srgb,#d97706 45%,transparent);color:#b45309}
+      .agy-sup-wd-badge[data-status="completed"]{border-color:color-mix(in srgb,#16a34a 45%,transparent);color:#15803d}
+      .agy-sup-wd-badge[data-status="error"],.agy-sup-wd-badge[data-status="cancelled"]{border-color:color-mix(in srgb,#dc2626 45%,transparent);color:#dc2626}
+      .agy-sup-wd-btns{display:flex;align-items:center;gap:5px;flex:none}
+      .agy-sup-wd-btn{appearance:none;border:1px solid var(--border,color-mix(in srgb,var(--foreground,#888) 20%,transparent));background:var(--card,var(--background,#fff));color:var(--foreground,#111);border-radius:6px;padding:3px 9px;font-size:11.5px;line-height:16px;font-weight:500;cursor:pointer;white-space:nowrap}
+      .agy-sup-wd-btn:hover{background:var(--secondary,color-mix(in srgb,var(--foreground,#888) 10%,transparent))}
+      .agy-sup-wd-btn[data-danger="true"]{color:#dc2626;border-color:color-mix(in srgb,#dc2626 38%,transparent)}
+      .agy-sup-wd-btn[disabled]{opacity:.55;cursor:default}
+      .agy-sup-wd-tabs{display:flex;align-items:center;gap:5px;padding:7px 12px;border-bottom:1px solid var(--border,color-mix(in srgb,var(--foreground,#888) 12%,transparent));overflow-x:auto;flex:none;scrollbar-width:thin}
+      .agy-sup-wd-tab{appearance:none;border:1px solid var(--border,color-mix(in srgb,var(--foreground,#888) 16%,transparent));background:transparent;color:var(--muted-foreground,#52525b);border-radius:999px;padding:3px 10px;font-size:11.5px;line-height:17px;display:inline-flex;align-items:center;gap:6px;cursor:pointer;white-space:nowrap;flex:none}
+      .agy-sup-wd-tab:hover{color:var(--foreground,#111);background:var(--secondary,color-mix(in srgb,var(--foreground,#888) 7%,transparent))}
+      .agy-sup-wd-tab[data-active="true"]{background:var(--foreground,#111);color:var(--background,#fff);border-color:var(--foreground,#111);font-weight:500}
+      .agy-sup-wd-meta{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;padding:6px 13px;border-bottom:1px solid var(--border,color-mix(in srgb,var(--foreground,#888) 12%,transparent));font-size:11.5px;line-height:16px;color:var(--muted-foreground,#52525b);background:color-mix(in srgb,var(--secondary,rgba(128,128,128,.08)) 50%,transparent);flex:none}
+      .agy-sup-wd-meta-l{display:flex;align-items:center;gap:8px;flex-wrap:wrap;min-width:0}
+      .agy-sup-wd-meta code{font-family:ui-monospace,Consolas,monospace;font-size:11px;color:var(--foreground,#111);background:var(--secondary,rgba(128,128,128,.12));padding:1px 5px;border-radius:4px}
+      .agy-sup-wd-metrics{display:flex;align-items:center;gap:6px;flex-wrap:wrap;padding:5px 13px;border-bottom:1px solid var(--border,color-mix(in srgb,var(--foreground,#888) 12%,transparent));font-size:11.5px;line-height:16px;color:var(--foreground,#111);background:color-mix(in srgb,var(--secondary,rgba(128,128,128,.06)) 65%,transparent);font-variant-numeric:tabular-nums;flex:none}
+      .agy-sup-wd-metric{display:inline-flex;align-items:center;gap:4px;padding:1px 7px;border-radius:999px;background:var(--card,var(--background,#fff));border:1px solid var(--border,color-mix(in srgb,var(--foreground,#888) 16%,transparent));font-size:11px;line-height:16px;font-weight:500;white-space:nowrap}
+      .agy-sup-wd-metric[data-tone="warn"]{border-color:color-mix(in srgb,#d97706 45%,transparent);color:#b45309}
+      .agy-sup-wd-metric[data-tone="bad"]{border-color:color-mix(in srgb,#dc2626 45%,transparent);color:#dc2626}
+      .agy-sup-wd-body{flex:1;min-height:0;overflow-y:auto;padding:12px 14px 18px;display:flex;flex-direction:column;gap:11px;overscroll-behavior:contain;user-select:text}
+      .agy-sup-w-msg{display:flex;flex-direction:column;gap:6px}
+      .agy-sup-w-role{font-size:11px;line-height:15px;font-weight:600;color:var(--muted-foreground,#52525b);display:flex;align-items:center;gap:6px}
+      .agy-sup-w-user{padding:9px 12px;border-radius:9px;background:var(--secondary,color-mix(in srgb,var(--foreground,#888) 9%,transparent));border:1px solid var(--border,color-mix(in srgb,var(--foreground,#888) 12%,transparent));color:var(--foreground,#111);white-space:pre-wrap;word-break:break-word;font-size:12.5px;line-height:1.58}
+      .agy-sup-w-user-details{border-radius:9px;background:var(--secondary,color-mix(in srgb,var(--foreground,#888) 9%,transparent));border:1px solid var(--border,color-mix(in srgb,var(--foreground,#888) 12%,transparent));overflow:hidden}
+      .agy-sup-w-user-details summary{cursor:pointer;list-style:none;padding:8px 11px;font-size:12.5px;line-height:1.5;color:var(--foreground,#111);display:flex;flex-direction:column;gap:3px}
+      .agy-sup-w-user-details summary::-webkit-details-marker{display:none}
+      .agy-sup-w-user-details .agy-sup-w-user-full{padding:0 11px 10px;border-top:1px solid var(--border,color-mix(in srgb,var(--foreground,#888) 12%,transparent));padding-top:8px;white-space:pre-wrap;word-break:break-word;font-size:12.5px;line-height:1.58;color:var(--foreground,#111)}
+      .agy-sup-w-asst{display:flex;flex-direction:column;gap:7px;padding:9px 12px;border-radius:9px;border:1px solid var(--border,color-mix(in srgb,var(--foreground,#888) 14%,transparent));background:var(--card,var(--background,#fff))}
+      .agy-sup-w-asst[data-live="true"]{border-color:color-mix(in srgb,#d97706 42%,transparent);background:color-mix(in srgb,#d97706 4%,var(--card,var(--background,#fff)))}
+      .agy-sup-w-asst .agy-supplier-body{font-size:13px;line-height:1.62;color:var(--foreground,#111)}
+      .agy-sup-w-think{border:1px solid var(--border,color-mix(in srgb,var(--foreground,#888) 16%,transparent));border-radius:7px;background:var(--secondary,color-mix(in srgb,var(--foreground,#888) 6%,transparent));overflow:hidden}
+      .agy-sup-w-think summary{cursor:pointer;list-style:none;padding:5px 9px;font-size:11.5px;line-height:16px;color:var(--muted-foreground,#52525b);display:flex;align-items:center;gap:6px;user-select:none;font-weight:500}
+      .agy-sup-w-think summary::-webkit-details-marker{display:none}
+      .agy-sup-w-think summary::before{content:'▸';font-size:10px;transition:transform .12s;display:inline-block}
+      .agy-sup-w-think[open] summary::before{transform:rotate(90deg)}
+      .agy-sup-w-think-body{max-height:240px;overflow:auto;padding:6px 10px 8px;border-top:1px solid var(--border,color-mix(in srgb,var(--foreground,#888) 12%,transparent));font-size:12px;line-height:1.55;white-space:pre-wrap;word-break:break-word;color:var(--muted-foreground,#52525b)}
+      .agy-sup-w-tool{border:1px solid var(--border,color-mix(in srgb,var(--foreground,#888) 16%,transparent));border-radius:7px;background:var(--secondary,color-mix(in srgb,var(--foreground,#888) 5%,transparent));overflow:hidden}
+      .agy-sup-w-tool summary{cursor:pointer;list-style:none;padding:5px 9px;font-size:11.5px;line-height:16px;color:var(--foreground,#111);display:flex;align-items:center;justify-content:space-between;gap:8px;user-select:none}
+      .agy-sup-w-tool summary::-webkit-details-marker{display:none}
+      .agy-sup-w-tool-l{display:flex;align-items:center;gap:6px;min-width:0;flex:1}
+      .agy-sup-w-tool-name{font-family:ui-monospace,Consolas,monospace;font-size:11.5px;font-weight:600;flex:none}
+      .agy-sup-w-tool-sum{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--muted-foreground,#52525b);font-size:11px}
+      .agy-sup-w-tool-ms{font-size:11px;color:var(--muted-foreground,#52525b);flex:none;font-variant-numeric:tabular-nums}
+      .agy-sup-w-tool-body{border-top:1px solid var(--border,color-mix(in srgb,var(--foreground,#888) 12%,transparent));padding:7px 9px;display:flex;flex-direction:column;gap:6px}
+      .agy-sup-w-tool-pre{margin:0;padding:6px 8px;border-radius:5px;background:var(--card,var(--background,#fff));border:1px solid var(--border,color-mix(in srgb,var(--foreground,#888) 14%,transparent));font:11.5px/16px ui-monospace,Consolas,monospace;white-space:pre-wrap;word-break:break-word;max-height:220px;overflow:auto;color:var(--foreground,#111)}
+      .agy-sup-w-banner{padding:8px 10px;border-radius:8px;font-size:12px;line-height:1.5;white-space:pre-wrap;word-break:break-word;border:1px solid var(--border,rgba(128,128,128,.2));background:var(--secondary,rgba(128,128,128,.08))}
+      .agy-sup-w-banner[data-tone="error"]{color:#dc2626;border-color:color-mix(in srgb,#dc2626 35%,transparent);background:color-mix(in srgb,#dc2626 8%,transparent)}
+      .agy-sup-w-banner[data-tone="warn"]{color:#b45309;border-color:color-mix(in srgb,#d97706 35%,transparent);background:color-mix(in srgb,#d97706 8%,transparent)}
+      .agy-sup-wd-foot{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:7px 13px;border-top:1px solid var(--border,color-mix(in srgb,var(--foreground,#888) 12%,transparent));font-size:11.5px;color:var(--muted-foreground,#52525b);background:var(--secondary,color-mix(in srgb,var(--foreground,#888) 4%,transparent));flex:none}
+      @keyframes agySupplierPulse{0%,100%{opacity:1;transform:scale(1)}50%{opacity:.4;transform:scale(.82)}}
       @keyframes agySupplierBlink{50%{opacity:0}}
       @media (prefers-reduced-motion: reduce){
         [data-agy-supplier-menu] .agy-sup-mix-row,[data-agy-supplier-menu] .agy-sup-switch,[data-agy-supplier-menu] .agy-sup-switch-thumb,[data-agy-supplier-chat-tools],[data-agy-supplier-effort],[data-agy-supplier-item],.agy-supplier-tools summary::before,.agy-supplier-thinking-label::before,.agy-supplier-caret{transition:none!important;animation:none!important}
@@ -2296,6 +2386,9 @@
     syncNativeModelMarks()
     syncTurns()
     syncComposerGenerating()
+    syncWorkerOverview()
+    syncWorkerPill()
+    if (state.workerDrawerOpen) renderWorkerDrawer(false)
     return true
   }
 
@@ -3093,6 +3186,803 @@
     setTimeout(() => { btn.textContent = originalText }, 1500)
   }
 
+  function shortWorkerModel(ref) {
+    const raw = String(ref || '').trim()
+    if (!raw) return ''
+    const afterProv = raw.includes('::') ? raw.split('::').slice(1).join('::') : raw
+    const parts = afterProv.split('/')
+    return parts[parts.length - 1] || afterProv
+  }
+
+  function workerTitle(s) {
+    if (!s) return t("内部工人")
+    const model = shortWorkerModel(s.ref)
+    if (s.role && model) return `${s.role} · ${model}`
+    return s.role || model || s.sessionId || t("内部工人")
+  }
+
+  function workerStatusText(status) {
+    if (status === 'running') return t("运行中")
+    if (status === 'completed') return t("已完成")
+    if (status === 'cancelled') return t("已取消")
+    if (status === 'max_turns') return t("达轮次上限")
+    if (status === 'error') return t("失败")
+    return String(status || '')
+  }
+
+  function workerDurationText(createdAt, updatedAt, running) {
+    const start = Number(createdAt) || 0
+    if (!start) return ''
+    const end = running ? Date.now() : (Number(updatedAt) || Date.now())
+    const sec = Math.max(0, Math.round((end - start) / 1000))
+    if (sec >= 60) return `${Math.floor(sec / 60)}m ${sec % 60}s`
+    return `${sec}s`
+  }
+
+  function currentRealConversationId() {
+    const match = String(location.pathname || '').match(/\/c\/([a-zA-Z0-9_-]+)/)
+    return match ? match[1] : ''
+  }
+
+  function scopedWorkerSessions() {
+    const all = Array.isArray(state.workerSessions) ? state.workerSessions : []
+    const cur = currentRealConversationId()
+    if (!cur || state.workerScope === 'all') return all
+    return all.filter(s => s.parentConversationId === cur || (s.status === 'running' && !s.parentConversationId))
+  }
+
+  function formatWorkerTokCount(n) {
+    const v = Number(n) || 0
+    if (v >= 1_000_000) return `${(v / 1_000_000).toFixed(1)}M`
+    if (v >= 100_000) return `${Math.round(v / 1000)}k`
+    if (v >= 1000) return `${(v / 1000).toFixed(1)}k`
+    return String(v)
+  }
+
+  function formatWorkerMetricsText(m) {
+    if (!m || typeof m !== 'object') return ''
+    const parts = []
+    if (m.tokPerSec > 0) parts.push(`${Number(m.tokPerSec).toFixed(1)} tok/s`)
+    if (m.cacheHitPct !== null && m.cacheHitPct !== undefined) parts.push(`缓存 ${Number(m.cacheHitPct).toFixed(1)}%`)
+    if (m.contextTokens > 0 && m.contextWindow > 0) {
+      parts.push(`上下文 ${formatWorkerTokCount(m.contextTokens)}/${formatWorkerTokCount(m.contextWindow)} (${Number(m.contextPct || 0).toFixed(1)}%)`)
+    } else if (m.inputTokens > 0 || m.outputTokens > 0) {
+      parts.push(`Token ${formatWorkerTokCount(m.inputTokens)}入/${formatWorkerTokCount(m.outputTokens)}出`)
+    }
+    return parts.join(' · ')
+  }
+
+  function workerRowSubtext(s) {
+    if (s.status === 'running') {
+      const turn = `T${s.currentTurn || 1}/${s.maxTurns || 30}`
+      const spd = s.metrics?.tokPerSec > 0 ? ` · ${Math.round(s.metrics.tokPerSec)} tok/s` : ''
+      const ctx = s.metrics?.contextPct > 0 ? ` · ${Number(s.metrics.contextPct).toFixed(0)}%` : ''
+      return s.livePhase ? `${turn} · ${s.livePhase}${ctx}` : (s.lastTool ? `${turn} · ${s.lastTool}${spd}` : `${turn}${spd}${ctx}`)
+    }
+    const m = s.metrics
+    if (m && (m.tokPerSec > 0 || m.contextPct > 0)) {
+      const bits = []
+      if (m.tokPerSec > 0) bits.push(`${Math.round(m.tokPerSec)} tok/s`)
+      if (m.contextPct > 0) bits.push(`${Number(m.contextPct).toFixed(1)}%`)
+      return bits.join(' · ')
+    }
+    const steps = `${s.toolCalls || 0}步`
+    const files = (s.filesModified || []).length ? ` · 改${s.filesModified.length}文件` : ''
+    return `${workerStatusText(s.status)} · ${steps}${files}`
+  }
+
+  function bridgeSend(payload) {
+    if (!ensureBindings()) return false
+    try {
+      globalThis.__agySupplierBridge(JSON.stringify(payload))
+      return true
+    } catch {
+      return false
+    }
+  }
+
+  function subscribeWorker(sessionId) {
+    const sid = String(sessionId || '').trim()
+    state.workerActiveId = sid
+    state.workerDetailSig = ''
+    bridgeSend({ type: 'subscribeWorkerDetail', sessionId: sid })
+  }
+
+  function openWorkerDrawer(sessionId = '') {
+    const list = scopedWorkerSessions()
+    const fallbackList = Array.isArray(state.workerSessions) ? state.workerSessions : []
+    const targetId = String(sessionId || '').trim()
+      || (list.some(s => s.sessionId === state.workerActiveId) ? state.workerActiveId : '')
+      || list.find(s => s.status === 'running')?.sessionId
+      || list[0]?.sessionId
+      || fallbackList[0]?.sessionId
+      || ''
+    state.workerDrawerOpen = true
+    state.workerAutoScroll = true
+    if (targetId && (!state.workerDetail || state.workerDetail.sessionId !== targetId)) {
+      state.workerDetail = null
+    }
+    subscribeWorker(targetId)
+    syncWorkerOverview()
+    syncWorkerPill()
+    renderWorkerDrawer(true)
+  }
+
+  function closeWorkerDrawer() {
+    if (!state.workerDrawerOpen) return
+    state.workerDrawerOpen = false
+    subscribeWorker('')
+    document.querySelectorAll('[data-agy-supplier-worker-drawer]').forEach(el => el.remove())
+    syncWorkerOverview()
+    syncWorkerPill()
+  }
+
+  function findOverviewContentHost() {
+    const panel = document.querySelector('[data-testid="overview-panel"]')
+    if (!panel) return null
+    const existing = panel.querySelector('[data-agy-supplier-worker-overview]')
+    if (existing?.parentElement && panel.contains(existing.parentElement)) {
+      return { panel, host: existing.parentElement }
+    }
+    const ptExt = panel.querySelector('[data-agy-powertools-root="overview-external-workers"]')
+    if (ptExt?.parentElement) return { panel, host: ptExt.parentElement, after: ptExt }
+    const ptQuota = panel.querySelector('[data-agy-powertools-root="overview-quota"]')
+    if (ptQuota?.parentElement) return { panel, host: ptQuota.parentElement, before: ptQuota }
+    const nativeScroll = panel.querySelector('[data-agy-ov-native-scroll]')
+    if (nativeScroll) return { panel, host: nativeScroll }
+    const row = panel.querySelector('[data-testid^="overview-panel-row-"], [data-testid="subagent-group-collapsible"]')
+    if (row?.parentElement) return { panel, host: row.parentElement }
+    return { panel, host: panel }
+  }
+
+  function syncWorkerOverview() {
+    const list = scopedWorkerSessions()
+    const existing = document.querySelector('[data-agy-supplier-worker-overview]')
+    if (!list.length) {
+      existing?.remove()
+      return
+    }
+    const target = findOverviewContentHost()
+    if (!target?.host) {
+      existing?.remove()
+      return
+    }
+    let box = existing
+    if (!box) {
+      box = document.createElement('section')
+      box.setAttribute('data-agy-supplier-worker-overview', 'true')
+      box.setAttribute('data-agy-ext-root', 'true')
+      box.setAttribute('translate', 'no')
+    }
+    if (box.parentElement !== target.host) {
+      if (target.after && target.after.parentElement === target.host) {
+        target.host.insertBefore(box, target.after.nextSibling)
+      } else if (target.before && target.before.parentElement === target.host) {
+        target.host.insertBefore(box, target.before)
+      } else {
+        target.host.appendChild(box)
+      }
+    }
+    const runningCount = list.filter(s => s.status === 'running').length
+    const sig = JSON.stringify([state.workerOverviewOpen, state.workerScope, currentRealConversationId(), state.workerDrawerOpen ? state.workerActiveId : '', list.slice(0, 6)])
+    if (box.getAttribute('data-sig') === sig) return
+    box.setAttribute('data-sig', sig)
+    box.setAttribute('data-open', state.workerOverviewOpen ? 'true' : 'false')
+
+    const head = document.createElement('button')
+    head.type = 'button'
+    head.className = 'agy-sup-wo-head'
+    head.setAttribute('data-agy-supplier-wo-toggle', 'true')
+    const headL = document.createElement('span')
+    headL.className = 'agy-sup-wo-head-l'
+    const chev = document.createElement('span')
+    chev.className = 'agy-sup-wo-chev'
+    chev.textContent = '▸'
+    const hTxt = document.createElement('span')
+    hTxt.textContent = t("内部工人 (Supplier)")
+    headL.append(chev, hTxt)
+    const badge = document.createElement('span')
+    badge.className = 'agy-sup-wo-badge'
+    if (runningCount > 0) badge.setAttribute('data-running', 'true')
+    badge.textContent = runningCount > 0 ? `${runningCount} 运行中 / ${list.length}` : String(list.length)
+    head.append(headL, badge)
+
+    const children = [head]
+    if (state.workerOverviewOpen) {
+      const ul = document.createElement('div')
+      ul.className = 'agy-sup-wo-list'
+      for (const s of list.slice(0, 6)) {
+        const row = document.createElement('button')
+        row.type = 'button'
+        row.className = 'agy-sup-wo-row'
+        row.setAttribute('data-agy-supplier-worker-open', s.sessionId)
+        if (state.workerDrawerOpen && state.workerActiveId === s.sessionId) row.setAttribute('data-active', 'true')
+        const mTxt = formatWorkerMetricsText(s.metrics)
+        row.title = `${workerTitle(s)} (${s.sessionId})\n${workerRowSubtext(s)}${mTxt ? '\n' + mTxt : ''}`
+        const left = document.createElement('span')
+        left.className = 'agy-sup-wo-row-l'
+        const dot = document.createElement('span')
+        dot.className = 'agy-sup-w-dot'
+        dot.setAttribute('data-status', s.status || 'completed')
+        const titleEl = document.createElement('span')
+        titleEl.className = 'agy-sup-wo-title'
+        titleEl.textContent = workerTitle(s)
+        left.append(dot, titleEl)
+        const sub = document.createElement('span')
+        sub.className = 'agy-sup-wo-sub'
+        sub.textContent = workerRowSubtext(s)
+        row.append(left, sub)
+        ul.appendChild(row)
+      }
+      children.push(ul)
+    }
+    box.replaceChildren(...children)
+  }
+
+  function syncWorkerPill() {
+    const list = scopedWorkerSessions()
+    const existing = document.querySelector('[data-agy-supplier-worker-pill]')
+    const running = list.filter(s => s.status === 'running')
+    const latest = list[0]
+    const recentActive = latest && (Date.now() - (Number(latest.updatedAt) || 0) < 15 * 60 * 1000)
+    const overviewVisible = Boolean(document.querySelector('[data-agy-supplier-worker-overview]'))
+    const dismissed = !running.length && state.workerPillDismissedAt && latest && state.workerPillDismissedAt >= (Number(latest.updatedAt) || 0)
+    const shouldShow = !state.workerDrawerOpen && list.length > 0 && (running.length > 0 || (recentActive && !overviewVisible && !dismissed))
+    if (!shouldShow) {
+      existing?.remove()
+      return
+    }
+    let pill = existing
+    if (!pill) {
+      pill = document.createElement('div')
+      pill.setAttribute('data-agy-supplier-worker-pill', 'true')
+      pill.setAttribute('data-agy-ext-root', 'true')
+      pill.setAttribute('translate', 'no')
+      document.body.appendChild(pill)
+    }
+    const target = running[0] || latest
+    const label = running.length > 0
+      ? `内部工人 · ${running.length} 运行中${target?.livePhase ? ' · ' + target.livePhase : ''} · 查看对话`
+      : `内部工人 · ${workerTitle(target)} · 查看对话`
+    const sig = `${target?.sessionId}|${target?.status}|${label}`
+    if (pill.getAttribute('data-sig') === sig) return
+    pill.setAttribute('data-sig', sig)
+    const mainBtn = document.createElement('button')
+    mainBtn.type = 'button'
+    mainBtn.className = 'agy-sup-wp-main'
+    mainBtn.setAttribute('data-agy-supplier-worker-open', target.sessionId)
+    const dot = document.createElement('span')
+    dot.className = 'agy-sup-w-dot'
+    dot.setAttribute('data-status', running.length > 0 ? 'running' : (target.status || 'completed'))
+    const span = document.createElement('span')
+    span.textContent = label
+    mainBtn.append(dot, span)
+    const parts = [mainBtn]
+    if (!running.length) {
+      const closeBtn = document.createElement('button')
+      closeBtn.type = 'button'
+      closeBtn.className = 'agy-sup-wp-close'
+      closeBtn.setAttribute('data-agy-supplier-wp-dismiss', 'true')
+      closeBtn.title = t("隐藏浮标")
+      closeBtn.textContent = '×'
+      parts.push(closeBtn)
+    }
+    pill.replaceChildren(...parts)
+  }
+
+  function formatWorkerTranscriptText(det) {
+    if (!det) return ''
+    const out = []
+    out.push(`# ${workerTitle(det)} (${det.sessionId})`)
+    out.push(`状态: ${workerStatusText(det.status)} | 模型: ${det.ref} | 轮次: ${det.currentTurn || 0}/${det.maxTurns || 30}`)
+    if (det.cwd) out.push(`目录: ${det.cwd}`)
+    for (const m of (det.conversation || [])) {
+      if (m.role === 'user') {
+        out.push(`\n[主控指令]\n${m.text || ''}`)
+      } else if (m.role === 'assistant') {
+        if (m.reasoning) out.push(`\n[思考过程]\n${m.reasoning}`)
+        if (m.text) out.push(`\n[内部工人]\n${m.text}`)
+        if (m.toolCalls?.length) {
+          out.push('\n[调用工具]\n' + m.toolCalls.map(tc => `${tc.name}(${tc.args || ''})`).join('\n'))
+        }
+      } else if (m.role === 'tool') {
+        out.push(`\n[工具返回${m.name ? ' · ' + m.name : ''}]\n${m.output || ''}`)
+      }
+    }
+    if (det.status === 'running' && det.live) {
+      if (det.live.thinking) out.push(`\n[实时思考]\n${det.live.thinking}`)
+      if (det.live.text) out.push(`\n[实时回复]\n${det.live.text}`)
+    }
+    return out.join('\n')
+  }
+
+  function makeDetailsToggle(key, cls, summaryEl, bodyEl, defaultOpen = false) {
+    const det = document.createElement('details')
+    det.className = cls
+    det.setAttribute('data-agy-supplier-wdet', key)
+    if (state.workerOpenDetails.has(key) || (defaultOpen && !state.workerOpenDetails.has(`closed:${key}`))) {
+      det.open = true
+    }
+    det.addEventListener?.('toggle', () => {
+      if (det.open) {
+        state.workerOpenDetails.add(key)
+        state.workerOpenDetails.delete(`closed:${key}`)
+      } else {
+        state.workerOpenDetails.delete(key)
+        state.workerOpenDetails.add(`closed:${key}`)
+      }
+    })
+    det.append(summaryEl, bodyEl)
+    return det
+  }
+
+  function renderToolCard({ key, name, args, output, status, ms, summary }) {
+    const sum = document.createElement('summary')
+    const left = document.createElement('span')
+    left.className = 'agy-sup-w-tool-l'
+    const dot = document.createElement('span')
+    dot.className = 'agy-sup-w-dot'
+    dot.setAttribute('data-status', status === 'running' ? 'running' : (status === 'error' ? 'error' : 'completed'))
+    const nameEl = document.createElement('span')
+    nameEl.className = 'agy-sup-w-tool-name'
+    nameEl.textContent = name || 'tool'
+    const sumEl = document.createElement('span')
+    sumEl.className = 'agy-sup-w-tool-sum'
+    sumEl.textContent = summary || (args ? String(args).replace(/\s+/g, ' ').slice(0, 80) : '')
+    left.append(dot, nameEl, sumEl)
+    const msEl = document.createElement('span')
+    msEl.className = 'agy-sup-w-tool-ms'
+    msEl.textContent = status === 'running' ? '执行中…' : (ms ? `${ms}ms` : '')
+    sum.append(left, msEl)
+
+    const body = document.createElement('div')
+    body.className = 'agy-sup-w-tool-body'
+    if (args) {
+      const aLbl = document.createElement('div')
+      aLbl.className = 'agy-sup-w-role'
+      aLbl.textContent = '参数'
+      const aPre = document.createElement('pre')
+      aPre.className = 'agy-sup-w-tool-pre'
+      aPre.textContent = String(args)
+      body.append(aLbl, aPre)
+    }
+    if (output !== undefined && output !== '') {
+      const oLbl = document.createElement('div')
+      oLbl.className = 'agy-sup-w-role'
+      oLbl.textContent = '输出'
+      const oPre = document.createElement('pre')
+      oPre.className = 'agy-sup-w-tool-pre'
+      oPre.textContent = String(output)
+      body.append(oLbl, oPre)
+    }
+    return makeDetailsToggle(key, 'agy-sup-w-tool', sum, body, false)
+  }
+
+  function renderWorkerDrawer(force = false) {
+    if (!state.workerDrawerOpen) {
+      document.querySelectorAll('[data-agy-supplier-worker-drawer]').forEach(el => el.remove())
+      return
+    }
+    const allList = Array.isArray(state.workerSessions) ? state.workerSessions : []
+    const list = scopedWorkerSessions()
+    const curConvId = currentRealConversationId()
+    const det = state.workerDetail && state.workerDetail.sessionId === state.workerActiveId ? state.workerDetail : null
+    const sig = JSON.stringify([
+      state.workerActiveId,
+      state.workerScope,
+      curConvId,
+      allList.length,
+      list.map(s => [s.sessionId, s.status, s.role, s.ref, s.currentTurn, s.livePhase, s.metrics?.tokPerSec, s.metrics?.contextPct]),
+      det ? [det.status, det.currentTurn, det.maxTurns, det.updatedAt, det.live, det.metrics, det.conversation?.length, det.toolTrace?.length, det.lastAnswer?.length, det.lastError, det.worktree?.status, det.filesModified?.length] : null,
+    ])
+    let drawer = document.querySelector('[data-agy-supplier-worker-drawer]')
+    if (!force && drawer && state.workerDetailSig === sig) return
+    state.workerDetailSig = sig
+
+    let prevScrollTop = 0
+    let wasNearBottom = state.workerAutoScroll
+    if (drawer) {
+      const oldBody = drawer.querySelector('.agy-sup-wd-body')
+      if (oldBody) {
+        prevScrollTop = oldBody.scrollTop
+        wasNearBottom = (oldBody.scrollHeight - oldBody.scrollTop - oldBody.clientHeight) < 60
+      }
+    } else {
+      drawer = document.createElement('aside')
+      drawer.setAttribute('data-agy-supplier-worker-drawer', 'true')
+      drawer.setAttribute('data-agy-ext-root', 'true')
+      drawer.setAttribute('translate', 'no')
+      document.body.appendChild(drawer)
+    }
+
+    // Header
+    const head = document.createElement('div')
+    head.className = 'agy-sup-wd-head'
+    const headL = document.createElement('div')
+    headL.className = 'agy-sup-wd-head-l'
+    const hDot = document.createElement('span')
+    hDot.className = 'agy-sup-w-dot'
+    hDot.setAttribute('data-status', det?.status || list.find(s => s.sessionId === state.workerActiveId)?.status || 'completed')
+    const hTitle = document.createElement('span')
+    hTitle.className = 'agy-sup-wd-title'
+    hTitle.textContent = t("内部工人对话")
+    const hBadge = document.createElement('span')
+    hBadge.className = 'agy-sup-wd-badge'
+    const st = det?.status || list.find(s => s.sessionId === state.workerActiveId)?.status || ''
+    if (st) hBadge.setAttribute('data-status', st)
+    hBadge.textContent = st ? workerStatusText(st) : t("暂无会话")
+    headL.append(hDot, hTitle, hBadge)
+
+    const btns = document.createElement('div')
+    btns.className = 'agy-sup-wd-btns'
+    if (curConvId && allList.length > 0) {
+      const scopeBtn = document.createElement('button')
+      scopeBtn.type = 'button'
+      scopeBtn.className = 'agy-sup-wd-btn'
+      scopeBtn.setAttribute('data-agy-supplier-wd-scope', state.workerScope === 'current' ? 'all' : 'current')
+      scopeBtn.textContent = state.workerScope === 'current'
+        ? `当前对话 (${list.length}/${allList.length})`
+        : `全部会话 (${allList.length})`
+      scopeBtn.title = state.workerScope === 'current' ? '点击查看全部对话的历史内部工人' : '点击切回仅看当前对话的内部工人'
+      btns.appendChild(scopeBtn)
+    }
+    if (det?.status === 'running') {
+      const stopBtn = document.createElement('button')
+      stopBtn.type = 'button'
+      stopBtn.className = 'agy-sup-wd-btn'
+      stopBtn.setAttribute('data-danger', 'true')
+      stopBtn.setAttribute('data-agy-supplier-wd-cancel', det.sessionId)
+      stopBtn.textContent = t("停止")
+      btns.appendChild(stopBtn)
+    }
+    if (det?.worktree && det.status !== 'running' && !['merged_cleaned', 'discarded'].includes(det.worktree.status)) {
+      if (det.status === 'completed') {
+        const mergeBtn = document.createElement('button')
+        mergeBtn.type = 'button'
+        mergeBtn.className = 'agy-sup-wd-btn'
+        mergeBtn.setAttribute('data-agy-supplier-wd-merge', det.sessionId)
+        mergeBtn.textContent = t("合入")
+        btns.appendChild(mergeBtn)
+      }
+      const discBtn = document.createElement('button')
+      discBtn.type = 'button'
+      discBtn.className = 'agy-sup-wd-btn'
+      discBtn.setAttribute('data-agy-supplier-wd-discard', det.sessionId)
+      discBtn.textContent = t("丢弃")
+      btns.appendChild(discBtn)
+    }
+    if (det) {
+      const copyBtn = document.createElement('button')
+      copyBtn.type = 'button'
+      copyBtn.className = 'agy-sup-wd-btn'
+      copyBtn.setAttribute('data-agy-supplier-wd-copy', det.sessionId)
+      copyBtn.textContent = t("复制")
+      btns.appendChild(copyBtn)
+    }
+    const closeBtn = document.createElement('button')
+    closeBtn.type = 'button'
+    closeBtn.className = 'agy-sup-wd-btn'
+    closeBtn.setAttribute('data-agy-supplier-wd-close', 'true')
+    closeBtn.textContent = '×'
+    closeBtn.title = t("关闭 (Esc)")
+    btns.appendChild(closeBtn)
+    head.append(headL, btns)
+
+    const frag = [head]
+
+    // Worker switcher tabs
+    if (list.length) {
+      const tabs = document.createElement('div')
+      tabs.className = 'agy-sup-wd-tabs'
+      for (const s of list.slice(0, 10)) {
+        const tab = document.createElement('button')
+        tab.type = 'button'
+        tab.className = 'agy-sup-wd-tab'
+        tab.setAttribute('data-agy-supplier-worker-tab', s.sessionId)
+        if (s.sessionId === state.workerActiveId) tab.setAttribute('data-active', 'true')
+        const td = document.createElement('span')
+        td.className = 'agy-sup-w-dot'
+        td.setAttribute('data-status', s.status || 'completed')
+        const tl = document.createElement('span')
+        tl.textContent = workerTitle(s)
+        tab.append(td, tl)
+        tabs.appendChild(tab)
+      }
+      frag.push(tabs)
+    }
+
+    // Meta bar
+    if (det) {
+      const meta = document.createElement('div')
+      meta.className = 'agy-sup-wd-meta'
+      const metaL = document.createElement('div')
+      metaL.className = 'agy-sup-wd-meta-l'
+      const mCode = document.createElement('code')
+      mCode.textContent = shortWorkerModel(det.ref) || det.ref
+      mCode.title = det.ref
+      metaL.appendChild(mCode)
+      if (det.fallbackFrom) {
+        const fb = document.createElement('span')
+        fb.textContent = `降级自 ${shortWorkerModel(det.fallbackFrom)}`
+        metaL.appendChild(fb)
+      }
+      const turnSpan = document.createElement('span')
+      turnSpan.textContent = `第 ${det.currentTurn || 0}/${det.maxTurns || 30} 轮`
+      metaL.appendChild(turnSpan)
+      const modeSpan = document.createElement('span')
+      modeSpan.textContent = det.mode === 'workspace_write'
+        ? (det.worktree ? '读写 · worktree' : '读写')
+        : '只读'
+      metaL.appendChild(modeSpan)
+      const dur = workerDurationText(det.createdAt, det.updatedAt, det.status === 'running')
+      if (dur) {
+        const durSpan = document.createElement('span')
+        durSpan.textContent = dur
+        metaL.appendChild(durSpan)
+      }
+      const metaR = document.createElement('span')
+      metaR.textContent = det.sessionId
+      meta.append(metaL, metaR)
+      frag.push(meta)
+
+      const m = det.metrics
+      if (m && typeof m === 'object' && (m.tokPerSec > 0 || m.contextTokens > 0 || m.inputTokens > 0 || m.outputTokens > 0)) {
+        const mBar = document.createElement('div')
+        mBar.className = 'agy-sup-wd-metrics'
+        mBar.setAttribute('data-agy-supplier-wd-metrics', 'true')
+        const tipBits = []
+        if (m.inputTokens > 0) tipBits.push(`累计输入 ${m.inputTokens}`)
+        if (m.outputTokens > 0) tipBits.push(`累计输出 ${m.outputTokens}`)
+        if (m.cachedTokens > 0) tipBits.push(`命中缓存 ${m.cachedTokens}`)
+        if (m.reasoningTokens > 0) tipBits.push(`思考 Token ${m.reasoningTokens}`)
+        if (tipBits.length) mBar.title = tipBits.join(' · ')
+        const addChip = (text, tone = '') => {
+          const c = document.createElement('span')
+          c.className = 'agy-sup-wd-metric'
+          if (tone) c.setAttribute('data-tone', tone)
+          c.textContent = text
+          mBar.appendChild(c)
+        }
+        if (m.tokPerSec > 0) addChip(`速度 ${Number(m.tokPerSec).toFixed(1)} tok/s`)
+        if (m.cacheHitPct !== null && m.cacheHitPct !== undefined) addChip(`缓存 ${Number(m.cacheHitPct).toFixed(1)}%`)
+        if (m.contextTokens > 0 && m.contextWindow > 0) {
+          const pct = Number(m.contextPct || 0)
+          const tone = pct >= 90 ? 'bad' : (pct >= 75 ? 'warn' : '')
+          addChip(`上下文 ${formatWorkerTokCount(m.contextTokens)}/${formatWorkerTokCount(m.contextWindow)} (${pct.toFixed(1)}%)`, tone)
+        } else if (m.inputTokens > 0 || m.outputTokens > 0) {
+          addChip(`Token ${formatWorkerTokCount(m.inputTokens)}入 / ${formatWorkerTokCount(m.outputTokens)}出`)
+        }
+        frag.push(mBar)
+      }
+    }
+
+    // Body conversation stream
+    const body = document.createElement('div')
+    body.className = 'agy-sup-wd-body'
+    body.addEventListener?.('scroll', () => {
+      state.workerAutoScroll = (body.scrollHeight - body.scrollTop - body.clientHeight) < 60
+    })
+
+    if (!det) {
+      const empty = document.createElement('div')
+      empty.className = 'agy-sup-w-banner'
+      empty.textContent = state.workerActiveId ? t("正在读取内部工人对话…") : t("暂无内部工人会话记录")
+      body.appendChild(empty)
+    } else {
+      const conv = Array.isArray(det.conversation) ? det.conversation : []
+      const trace = Array.isArray(det.toolTrace) ? det.toolTrace : []
+      let traceCursor = 0
+
+      // Build paired conversation items
+      for (let i = 0; i < conv.length; i++) {
+        const m = conv[i]
+        if (m.role === 'user') {
+          const wrap = document.createElement('div')
+          wrap.className = 'agy-sup-w-msg'
+          const lbl = document.createElement('div')
+          lbl.className = 'agy-sup-w-role'
+          lbl.textContent = i === 0 ? '主控派发指令' : '主控追问'
+          wrap.appendChild(lbl)
+          const txt = String(m.text || '')
+          if (txt.length > 500) {
+            const sum = document.createElement('summary')
+            const preview = document.createElement('span')
+            preview.textContent = txt.slice(0, 260).replace(/\s+/g, ' ') + '…'
+            const hint = document.createElement('span')
+            hint.className = 'agy-sup-w-role'
+            hint.textContent = `展开完整指令（共 ${txt.length} 字）`
+            sum.append(preview, hint)
+            const full = document.createElement('div')
+            full.className = 'agy-sup-w-user-full'
+            full.textContent = txt
+            wrap.appendChild(makeDetailsToggle(`${det.sessionId}:u:${i}`, 'agy-sup-w-user-details', sum, full, false))
+          } else {
+            const box = document.createElement('div')
+            box.className = 'agy-sup-w-user'
+            box.textContent = txt
+            wrap.appendChild(box)
+          }
+          body.appendChild(wrap)
+          continue
+        }
+
+        if (m.role === 'assistant') {
+          const wrap = document.createElement('div')
+          wrap.className = 'agy-sup-w-msg'
+          const lbl = document.createElement('div')
+          lbl.className = 'agy-sup-w-role'
+          lbl.textContent = det.role ? `${det.role} (${shortWorkerModel(det.ref)})` : shortWorkerModel(det.ref)
+          wrap.appendChild(lbl)
+
+          const card = document.createElement('div')
+          card.className = 'agy-sup-w-asst'
+          if (m.reasoning) {
+            const sum = document.createElement('summary')
+            sum.textContent = `思考过程 · ${m.reasoning.length} 字`
+            const tb = document.createElement('div')
+            tb.className = 'agy-sup-w-think-body'
+            tb.textContent = m.reasoning
+            card.appendChild(makeDetailsToggle(`${det.sessionId}:r:${i}`, 'agy-sup-w-think', sum, tb, false))
+          }
+          if (m.text) {
+            const md = document.createElement('div')
+            md.className = 'agy-supplier-body'
+            md.innerHTML = renderMarkdown(m.text)
+            card.appendChild(md)
+          }
+          if (Array.isArray(m.toolCalls) && m.toolCalls.length) {
+            // Pair subsequent tool messages
+            const pairedOutputs = []
+            while (i + 1 < conv.length && conv[i + 1].role === 'tool' && pairedOutputs.length < m.toolCalls.length) {
+              pairedOutputs.push(conv[++i])
+            }
+            for (let k = 0; k < m.toolCalls.length; k++) {
+              const tc = m.toolCalls[k]
+              const outMsg = pairedOutputs[k]
+              const tr = trace[traceCursor++]
+              const ok = outMsg?.ok !== undefined ? outMsg.ok : (tr ? tr.ok : true)
+              card.appendChild(renderToolCard({
+                key: `${det.sessionId}:tc:${i}:${k}`,
+                name: tc.name || outMsg?.name || tr?.tool || 'tool',
+                args: tc.args || (tr?.args ? JSON.stringify(tr.args, null, 2) : ''),
+                output: outMsg?.output ?? '',
+                status: ok ? 'ok' : 'error',
+                ms: tr?.ms || 0,
+                summary: tr?.summary || '',
+              }))
+            }
+          }
+          wrap.appendChild(card)
+          body.appendChild(wrap)
+          continue
+        }
+
+        if (m.role === 'tool') {
+          body.appendChild(renderToolCard({
+            key: `${det.sessionId}:to:${i}`,
+            name: m.name || 'tool',
+            args: '',
+            output: m.output || '',
+            status: m.ok === false ? 'error' : 'ok',
+            ms: 0,
+            summary: '',
+          }))
+        }
+      }
+
+      // Live in-flight turn card while running
+      if (det.status === 'running' && det.live) {
+        const live = det.live
+        const wrap = document.createElement('div')
+        wrap.className = 'agy-sup-w-msg'
+        const lbl = document.createElement('div')
+        lbl.className = 'agy-sup-w-role'
+        const lDot = document.createElement('span')
+        lDot.className = 'agy-sup-w-dot'
+        lDot.setAttribute('data-status', 'running')
+        const phaseMap = {
+          connecting: '正在请求模型…',
+          thinking: '正在思考…',
+          responding: '正在输出回复…',
+          tool_args: `正在构造工具参数 (${live.toolName || 'tool'} · ${live.toolArgsChars || 0}字)…`,
+          running_tool: `正在执行工具 (${live.toolName || 'tool'})…`,
+        }
+        const lTxt = document.createElement('span')
+        lTxt.textContent = `第 ${live.turn || det.currentTurn || 1} 轮 · ${phaseMap[live.phase] || '运行中…'}`
+        lbl.append(lDot, lTxt)
+        wrap.appendChild(lbl)
+
+        const card = document.createElement('div')
+        card.className = 'agy-sup-w-asst'
+        card.setAttribute('data-live', 'true')
+
+        if (live.thinking) {
+          const sum = document.createElement('summary')
+          sum.textContent = `实时思考 · ${live.thinking.length} 字`
+          const tb = document.createElement('div')
+          tb.className = 'agy-sup-w-think-body'
+          tb.textContent = live.thinking
+          card.appendChild(makeDetailsToggle(`${det.sessionId}:live-think:${live.turn}`, 'agy-sup-w-think', sum, tb, true))
+        }
+        if (live.text) {
+          const md = document.createElement('div')
+          md.className = 'agy-supplier-body'
+          md.innerHTML = renderMarkdown(live.text)
+          const caret = document.createElement('span')
+          caret.className = 'agy-supplier-caret'
+          md.appendChild(caret)
+          card.appendChild(md)
+        } else if (!live.thinking && !(live.activeTools?.length)) {
+          const wait = document.createElement('div')
+          wait.className = 'agy-sup-w-role'
+          wait.textContent = phaseMap[live.phase] || '等待内部工人响应…'
+          card.appendChild(wait)
+        }
+        if (Array.isArray(live.activeTools) && live.activeTools.length) {
+          for (let k = 0; k < live.activeTools.length; k++) {
+            const at = live.activeTools[k]
+            card.appendChild(renderToolCard({
+              key: `${det.sessionId}:live-tc:${live.turn}:${k}`,
+              name: at.name,
+              args: at.args,
+              output: at.outputPreview || '',
+              status: at.status || 'running',
+              ms: at.ms || 0,
+              summary: at.summary || '',
+            }))
+          }
+        }
+        wrap.appendChild(card)
+        body.appendChild(wrap)
+      }
+
+      if (det.guardrailWarnings?.length) {
+        const w = document.createElement('div')
+        w.className = 'agy-sup-w-banner'
+        w.setAttribute('data-tone', 'warn')
+        w.textContent = '护栏提示：' + det.guardrailWarnings.join(' | ')
+        body.appendChild(w)
+      }
+      if (det.lastError) {
+        const e = document.createElement('div')
+        e.className = 'agy-sup-w-banner'
+        e.setAttribute('data-tone', 'error')
+        e.textContent = '错误：' + det.lastError
+        body.appendChild(e)
+      }
+      if (det.filesModified?.length) {
+        const f = document.createElement('div')
+        f.className = 'agy-sup-w-banner'
+        f.textContent = `修改文件 (${det.filesModified.length})：` + det.filesModified.join(', ')
+        body.appendChild(f)
+      }
+    }
+
+    frag.push(body)
+
+    const foot = document.createElement('div')
+    foot.className = 'agy-sup-wd-foot'
+    const footL = document.createElement('span')
+    footL.textContent = det?.cwd ? `工作区：${det.cwd}` : '未绑定工作区'
+    footL.style.overflow = 'hidden'
+    footL.style.textOverflow = 'ellipsis'
+    footL.style.whiteSpace = 'nowrap'
+    const footR = document.createElement('button')
+    footR.type = 'button'
+    footR.className = 'agy-sup-wd-btn'
+    footR.setAttribute('data-agy-supplier-wd-bottom', 'true')
+    footR.textContent = t("回到底部")
+    foot.append(footL, footR)
+    frag.push(foot)
+
+    drawer.replaceChildren(...frag)
+    if (wasNearBottom || state.workerAutoScroll) {
+      body.scrollTop = body.scrollHeight
+    } else {
+      body.scrollTop = prevScrollTop
+    }
+  }
+
   const hostApi = {
     version: VERSION,
     locale,
@@ -3421,6 +4311,34 @@
       return { version: VERSION, conversationId: conversationId(), selected: state.selected, reasoning: state.reasoning, pendingReasoning: state.pendingReasoning, mixConfig: { ...state.mixConfig }, models: allModels().length, pending: [...state.pending], bridgeReady: state.bridgeReady, creating: state.creating }
     },
     ping() { ensureBindings(); return true },
+    notify(message, isError = false) {
+      showLandingStatus(String(message || ''), Boolean(isError))
+      return true
+    },
+    workerSessions(list) {
+      state.workerSessions = Array.isArray(list) ? list : []
+      if (state.workerDrawerOpen) {
+        if (!state.workerActiveId && state.workerSessions.length) {
+          const target = state.workerSessions.find(s => s.status === 'running') || state.workerSessions[0]
+          if (target?.sessionId) subscribeWorker(target.sessionId)
+        }
+        renderWorkerDrawer(false)
+      }
+      syncWorkerOverview()
+      syncWorkerPill()
+      return true
+    },
+    workerDetail(detail, sessionId = '') {
+      const sid = String(detail?.sessionId || sessionId || '').trim()
+      if (!sid || sid !== state.workerActiveId) return false
+      state.workerDetail = detail || null
+      if (state.workerDrawerOpen) renderWorkerDrawer(false)
+      return true
+    },
+    openWorkerDrawer(sessionId = '') {
+      openWorkerDrawer(sessionId)
+      return true
+    },
     dispose() {
       clearInterval(state.timer)
       if (state.observerTimer) { clearTimeout(state.observerTimer); state.observerTimer = null }
@@ -3471,7 +4389,7 @@
       document.querySelectorAll('[data-agy-supplier-effort-host]').forEach(el => {
         el.removeAttribute('data-agy-supplier-effort-host')
       })
-      document.querySelectorAll('[data-agy-supplier-menu],[data-agy-supplier-portal],[data-agy-supplier-effort-portal],[data-agy-supplier-trigger-effort],[data-agy-supplier-thread],[data-agy-supplier-turn],[data-agy-supplier-status],[data-agy-supplier-composer-stop],[data-agy-supplier-send],#agy-supplier-style').forEach(el => el.remove())
+      document.querySelectorAll('[data-agy-supplier-menu],[data-agy-supplier-portal],[data-agy-supplier-effort-portal],[data-agy-supplier-trigger-effort],[data-agy-supplier-thread],[data-agy-supplier-turn],[data-agy-supplier-status],[data-agy-supplier-composer-stop],[data-agy-supplier-send],[data-agy-supplier-worker-overview],[data-agy-supplier-worker-pill],[data-agy-supplier-worker-drawer],#agy-supplier-style').forEach(el => el.remove())
       delete globalThis.__agySupplier
       delete globalThis.__agySupplierHost
     },
@@ -3532,6 +4450,15 @@
   function onKeyDown(event) {
     if ((event.key === 'Enter' || event.key === ' ') && isNativeModelPanelSelection(event.target)) {
       clearSupplierSelection()
+      return
+    }
+    if (
+      event.key === 'Escape'
+      && state.workerDrawerOpen
+    ) {
+      event.preventDefault()
+      event.stopImmediatePropagation()
+      closeWorkerDrawer()
       return
     }
     if (
@@ -3615,6 +4542,127 @@
   }
 
   function onClick(event) {
+    const woToggle = event.target.closest?.('[data-agy-supplier-wo-toggle]')
+    if (woToggle) {
+      event.preventDefault()
+      event.stopPropagation?.()
+      event.stopImmediatePropagation()
+      state.workerOverviewOpen = !state.workerOverviewOpen
+      syncWorkerOverview()
+      return
+    }
+    const wOpen = event.target.closest?.('[data-agy-supplier-worker-open]')
+    if (wOpen) {
+      event.preventDefault()
+      event.stopPropagation?.()
+      event.stopImmediatePropagation()
+      openWorkerDrawer(wOpen.getAttribute('data-agy-supplier-worker-open') || '')
+      return
+    }
+    const wTab = event.target.closest?.('[data-agy-supplier-worker-tab]')
+    if (wTab) {
+      event.preventDefault()
+      event.stopPropagation?.()
+      event.stopImmediatePropagation()
+      const sid = wTab.getAttribute('data-agy-supplier-worker-tab') || ''
+      if (sid && sid !== state.workerActiveId) {
+        state.workerDetail = null
+        state.workerAutoScroll = true
+        subscribeWorker(sid)
+        renderWorkerDrawer(true)
+        syncWorkerOverview()
+      }
+      return
+    }
+    const wpDismiss = event.target.closest?.('[data-agy-supplier-wp-dismiss]')
+    if (wpDismiss) {
+      event.preventDefault()
+      event.stopPropagation?.()
+      event.stopImmediatePropagation()
+      state.workerPillDismissedAt = Date.now()
+      syncWorkerPill()
+      return
+    }
+    const wdClose = event.target.closest?.('[data-agy-supplier-wd-close]')
+    if (wdClose) {
+      event.preventDefault()
+      event.stopPropagation?.()
+      event.stopImmediatePropagation()
+      closeWorkerDrawer()
+      return
+    }
+    const wdScope = event.target.closest?.('[data-agy-supplier-wd-scope]')
+    if (wdScope) {
+      event.preventDefault()
+      event.stopPropagation?.()
+      event.stopImmediatePropagation()
+      const next = wdScope.getAttribute('data-agy-supplier-wd-scope') === 'all' ? 'all' : 'current'
+      state.workerScope = next
+      const visible = scopedWorkerSessions()
+      if (visible.length && !visible.some(s => s.sessionId === state.workerActiveId)) {
+        state.workerDetail = null
+        subscribeWorker(visible[0].sessionId)
+      }
+      syncWorkerOverview()
+      syncWorkerPill()
+      renderWorkerDrawer(true)
+      return
+    }
+    const wdBottom = event.target.closest?.('[data-agy-supplier-wd-bottom]')
+    if (wdBottom) {
+      event.preventDefault()
+      event.stopPropagation?.()
+      event.stopImmediatePropagation()
+      state.workerAutoScroll = true
+      const b = document.querySelector('[data-agy-supplier-worker-drawer] .agy-sup-wd-body')
+      if (b) b.scrollTop = b.scrollHeight
+      return
+    }
+    const wdCopy = event.target.closest?.('[data-agy-supplier-wd-copy]')
+    if (wdCopy) {
+      event.preventDefault()
+      event.stopPropagation?.()
+      event.stopImmediatePropagation()
+      const txt = formatWorkerTranscriptText(state.workerDetail)
+      if (txt) void copyTextWithFallback(txt).then(ok => flashButtonLabel(wdCopy, t("已复制"), t("复制失败"), t("复制"), ok))
+      return
+    }
+    const wdCancel = event.target.closest?.('[data-agy-supplier-wd-cancel]')
+    if (wdCancel) {
+      event.preventDefault()
+      event.stopPropagation?.()
+      event.stopImmediatePropagation()
+      const sid = wdCancel.getAttribute('data-agy-supplier-wd-cancel') || ''
+      if (sid) {
+        wdCancel.disabled = true
+        bridgeSend({ type: 'cancelWorker', sessionId: sid })
+      }
+      return
+    }
+    const wdMerge = event.target.closest?.('[data-agy-supplier-wd-merge]')
+    if (wdMerge) {
+      event.preventDefault()
+      event.stopPropagation?.()
+      event.stopImmediatePropagation()
+      const sid = wdMerge.getAttribute('data-agy-supplier-wd-merge') || ''
+      if (sid) {
+        wdMerge.disabled = true
+        bridgeSend({ type: 'mergeWorkerWorktree', sessionId: sid })
+      }
+      return
+    }
+    const wdDiscard = event.target.closest?.('[data-agy-supplier-wd-discard]')
+    if (wdDiscard) {
+      event.preventDefault()
+      event.stopPropagation?.()
+      event.stopImmediatePropagation()
+      const sid = wdDiscard.getAttribute('data-agy-supplier-wd-discard') || ''
+      if (sid) {
+        wdDiscard.disabled = true
+        bridgeSend({ type: 'discardWorkerWorktree', sessionId: sid })
+      }
+      return
+    }
     const triggerEffortBtn = event.target.closest?.('[data-agy-supplier-trigger-effort]')
     if (triggerEffortBtn) {
       event.preventDefault()
@@ -3846,6 +4894,8 @@
     syncNativeModelMarks()
     syncTurns()
     syncComposerGenerating()
+    syncWorkerOverview()
+    syncWorkerPill()
   }
 
   let lastLinkOpen = { url: '', at: 0 }
@@ -3965,6 +5015,10 @@
     complete: (id, text, convId, trace, metrics) => hostApi.complete(id, text, convId, trace, metrics),
     error: (id, message, convId) => hostApi.error(id, message, convId),
     hydrateHistory: (convId, turns, selectedRef) => hostApi.hydrateHistory(convId, turns, selectedRef),
+    workerSessions: list => hostApi.workerSessions(list),
+    workerDetail: (detail, sessionId) => hostApi.workerDetail(detail, sessionId),
+    openWorkerDrawer: sessionId => hostApi.openWorkerDrawer(sessionId),
+    notify: (message, isError) => hostApi.notify(message, isError),
   }
   state.lastConversationId = conversationId()
   state.mixConfig = loadMixConfigLocal()

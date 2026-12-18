@@ -75,6 +75,9 @@ export function parseCooldownUntil(errorText, now = Date.now()) {
   if (/\b(?:429|503)\b|no_available_account|冷却|rate[ _-]?limit|overloaded|too many requests|quota/i.test(text)) {
     return now + DEFAULT_COOLDOWN_MS
   }
+  if (/\b404\b|not_found_error|model_not_found|unrecognized_model|switched off|is not served/i.test(text)) {
+    return now + DEFAULT_COOLDOWN_MS
+  }
   return 0
 }
 
@@ -169,10 +172,14 @@ export function pickFallbackModel(failedRef, providers, { excludeRefs = new Set(
       if (ref === failedRef || excludeRefs.has(ref)) continue
       const h = store[ref]
       if (h?.cooldownUntil > now) continue
+      if (h?.status === 'error' && /\b(?:401|403|404)\b|not_found|model_not_found|unrecognized_model|switched off|is not served/i.test(String(h.lastError || ''))) {
+        continue
+      }
       candidates.push({
         ...p,
         model,
         ref,
+        notError: h?.status !== 'error',
         sameFamily: normalizeFamily(model) === targetFamily,
         healthy: h?.status === 'ok',
         ewmaMs: h?.ewmaMs > 0 ? h.ewmaMs : 999_999,
@@ -181,11 +188,12 @@ export function pickFallbackModel(failedRef, providers, { excludeRefs = new Set(
   }
   if (!candidates.length) return null
   candidates.sort((a, b) => {
+    if (a.notError !== b.notError) return a.notError ? -1 : 1
     if (a.sameFamily !== b.sameFamily) return a.sameFamily ? -1 : 1
     if (a.healthy !== b.healthy) return a.healthy ? -1 : 1
     return a.ewmaMs - b.ewmaMs
   })
   const best = candidates[0]
-  const { sameFamily: _sf, healthy: _h, ewmaMs: _ew, ref: _r, ...providerModel } = best
+  const { notError: _ne, sameFamily: _sf, healthy: _h, ewmaMs: _ew, ref: _r, ...providerModel } = best
   return { ...providerModel, ref: best.ref }
 }

@@ -90,6 +90,11 @@ export function defaultActiveWorkspacePath() {
     || join(homedir(), '.gemini', 'antigravity', 'plugin_data', 'agy-supplier-models', 'active-workspace.json')
 }
 
+export function defaultActiveConversationPath() {
+  return process.env.AGY_SUPPLIER_ACTIVE_CONVERSATION_STORE
+    || join(homedir(), '.gemini', 'antigravity', 'plugin_data', 'agy-supplier-models', 'active-conversation.json')
+}
+
 export function readHostPermissions(configPath = defaultHostConfigPath()) {
   try {
     const raw = JSON.parse(readFileSync(configPath, 'utf8'))
@@ -120,6 +125,45 @@ export function saveActiveWorkspace(cwd, storePath = defaultActiveWorkspacePath(
   mkdirSync(dir, { recursive: true })
   const tmp = `${storePath}.${process.pid}.${Date.now()}.tmp`
   const payload = JSON.stringify({ cwd: clean, updatedAt: new Date().toISOString() }, null, 2)
+  try {
+    writeFileSync(tmp, payload, 'utf8')
+    renameSync(tmp, storePath)
+  } catch {
+    try { unlinkSync(tmp) } catch {}
+    writeFileSync(storePath, payload, 'utf8')
+  }
+  return clean
+}
+
+const VALID_CONVERSATION_ID_RE = /^[a-zA-Z0-9][a-zA-Z0-9_-]{2,127}$/
+
+export function normalizeConversationId(raw) {
+  const clean = String(raw || '').trim()
+  return VALID_CONVERSATION_ID_RE.test(clean) ? clean : ''
+}
+
+export function loadActiveConversation(storePath = defaultActiveConversationPath(), { maxAgeMs = 30 * 60_000 } = {}) {
+  try {
+    const parsed = JSON.parse(readFileSync(storePath, 'utf8'))
+    const cid = normalizeConversationId(parsed?.conversationId)
+    if (!cid) return ''
+    if (maxAgeMs > 0 && parsed?.updatedAt) {
+      const ts = Date.parse(parsed.updatedAt)
+      if (Number.isFinite(ts) && Date.now() - ts > maxAgeMs) return ''
+    }
+    return cid
+  } catch {
+    return ''
+  }
+}
+
+export function saveActiveConversation(conversationId, storePath = defaultActiveConversationPath()) {
+  const clean = normalizeConversationId(conversationId)
+  if (!clean) return ''
+  const dir = dirname(storePath)
+  mkdirSync(dir, { recursive: true })
+  const tmp = `${storePath}.${process.pid}.${Date.now()}.tmp`
+  const payload = JSON.stringify({ conversationId: clean, updatedAt: new Date().toISOString() }, null, 2)
   try {
     writeFileSync(tmp, payload, 'utf8')
     renameSync(tmp, storePath)

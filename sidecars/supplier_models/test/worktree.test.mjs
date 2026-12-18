@@ -44,7 +44,7 @@ describe('worktree.mjs git worktree isolation, dryRun, conflict guard, and clean
     assert.equal(mergedA.cleaned, true)
     assert.equal(fs.existsSync(wtA.worktreePath), false)
     assert.match(fs.readFileSync(path.join(repoDir, 'shared.txt'), 'utf8'), /line 2 from A/)
-    assert.equal(fs.readFileSync(path.join(repoDir, 'new-a.txt'), 'utf8'), 'created by A\n')
+    assert.equal(fs.readFileSync(path.join(repoDir, 'new-a.txt'), 'utf8').replace(/\r\n/g, '\n'), 'created by A\n')
 
     const conflictB = await applyWorktreeChanges({ ...wtB, dryRun: false, cleanup: true })
     assert.equal(conflictB.ok, false)
@@ -55,6 +55,18 @@ describe('worktree.mjs git worktree isolation, dryRun, conflict guard, and clean
 
     await removeIsolatedWorktree(wtB)
     assert.equal(fs.existsSync(wtB.worktreePath), false)
+
+    // 2. Transient __pycache__/*.pyc files in worktree are excluded from patch & merge
+    const wtC = await createIsolatedWorktree({ cwd: repoDir, sessionId: 'wt_pyc', worktreesDir })
+    fs.mkdirSync(path.join(wtC.effectiveCwd, 'src', '__pycache__'), { recursive: true })
+    fs.writeFileSync(path.join(wtC.effectiveCwd, 'src', 'mod.py'), 'def ok(): return 1\n')
+    fs.writeFileSync(path.join(wtC.effectiveCwd, 'src', '__pycache__', 'mod.cpython-314.pyc'), 'binary-pyc')
+    const mergedC = await applyWorktreeChanges({ ...wtC, dryRun: false, cleanup: true })
+    assert.equal(mergedC.ok, true)
+    assert.ok(mergedC.filesChanged.some(l => l.includes('src/mod.py')))
+    assert.equal(mergedC.filesChanged.some(l => l.includes('__pycache__') || l.includes('.pyc')), false)
+    assert.equal(fs.existsSync(path.join(repoDir, 'src', 'mod.py')), true)
+    assert.equal(fs.existsSync(path.join(repoDir, 'src', '__pycache__', 'mod.cpython-314.pyc')), false)
 
     fs.rmSync(tmp, { recursive: true, force: true })
   })

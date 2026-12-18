@@ -3,12 +3,13 @@ import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { dirname, extname, join } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
-import { appendToolRoundToProtocol, compactProtocolToolOutputs } from './agent.mjs'
+import { appendToolRoundToProtocol, cancelSupplierAgent, compactProtocolToolOutputs, defaultSessionsDir, getAgentSession, listAgentSessions, mergeSupplierAgentWorktree } from './agent.mjs'
 import { createToolExecutor } from './agent_tools.mjs'
 import { defaultHealthStore, recordFailure, recordSuccess } from './health.mjs'
 import { defaultMcpBridge } from './mcp_bridge.mjs'
 import { defaultHistoryDir, defaultUiStatePath, loadConversationHistory, loadUiState, saveConversationHistory, saveUiState } from './history_store.mjs'
 import {
+  defaultActiveConversationPath,
   defaultActiveWorkspacePath,
   defaultHostConfigPath,
   defaultMixStore,
@@ -18,8 +19,10 @@ import {
   hostMixStorePath,
   loadActiveWorkspace,
   loadMixConfig,
+  normalizeConversationId,
   pickMixConfigPatch,
   resolveEffectivePermissions,
+  saveActiveConversation,
   saveActiveWorkspace,
   saveHostMixConfig,
   saveMixConfig,
@@ -420,17 +423,23 @@ export function createSupplierInjector({
   portFile = defaultPortFile(),
   mixStore = defaultMixStore(),
   activeWorkspaceStore = defaultActiveWorkspacePath(),
+  activeConversationStore = defaultActiveConversationPath(),
   hostConfigPath = defaultHostConfigPath(),
   healthStore = defaultHealthStore(),
   historyDir = defaultHistoryDir(),
   uiStatePath = defaultUiStatePath(),
+  sessionsDir = defaultSessionsDir(),
   auditLog,
 } = {}) {
   const sockets = new Map()
   const catalogSignature = new Map()
   const mixSignature = new Map()
+  const workerSessionsSignature = new Map()
+  const workerDetailSignature = new Map()
   let stopped = false
   let busy = false
+  let workerPollBusy = false
+  let lastWorkerIdlePollAt = 0
   let cdpState = 'unknown'
   let lastError = ''
   let lastRequest = null
@@ -517,6 +526,53 @@ export function createSupplierInjector({
     await evaluate(entry, `globalThis.__agySupplier?.hydrateUiState?.(${JSON.stringify(uiState)}) ?? null`).catch(() => {})
   }
 
+  async function pushWorkerSessions(entry, force = false) {
+    const list = listAgentSessions({ limit: 12, sessionsDir })
+    const signature = JSON.stringify(list)
+    if (!force && workerSessionsSignature.get(entry.id) === signature) return list
+    await evaluate(entry, `globalThis.__agySupplierHost?.workerSessions?.(${JSON.stringify(list)}) ?? null`).catch(() => {})
+    workerSessionsSignature.set(entry.id, signature)
+    return list
+  }
+
+  async function pushWorkerDetail(entry, force = false) {
+    const sid = String(entry?.subscribedWorkerId || '').trim()
+    if (!sid) return
+    const detail = getAgentSession(sid, { sessionsDir, includeConversation: true })
+    const signature = detail ? JSON.stringify([detail.status, detail.currentTurn, detail.updatedAt, detail.live, detail.metrics, detail.conversation?.length, detail.toolTrace?.length, detail.lastAnswer?.length, detail.lastError, detail.worktree?.status]) : `missing:${sid}`
+    if (!force && workerDetailSignature.get(entry.id) === signature) return
+    await evaluate(entry, `globalThis.__agySupplierHost?.workerDetail?.(${JSON.stringify(detail)}, ${JSON.stringify(sid)}) ?? null`).catch(() => {})
+    workerDetailSignature.set(entry.id, signature)
+  }
+
+  async function pollWorkerUpdates() {
+    if (stopped || workerPollBusy || sockets.size === 0) return
+    const injectedEntries = [...sockets.values()].filter(e => e.injected)
+    if (!injectedEntries.length) return
+    const hasSubscribers = injectedEntries.some(e => Boolean(e.subscribedWorkerId))
+    const list = listAgentSessions({ limit: 12, sessionsDir })
+    const hasRunning = list.some(s => s.status === 'running')
+    const now = Date.now()
+    if (!hasRunning && !hasSubscribers && now - lastWorkerIdlePollAt < 2200) return
+    lastWorkerIdlePollAt = now
+    workerPollBusy = true
+    try {
+      const listSig = JSON.stringify(list)
+      for (const entry of injectedEntries) {
+        if (stopped || !entry.injected) continue
+        if (workerSessionsSignature.get(entry.id) !== listSig) {
+          await evaluate(entry, `globalThis.__agySupplierHost?.workerSessions?.(${JSON.stringify(list)}) ?? null`).catch(() => {})
+          workerSessionsSignature.set(entry.id, listSig)
+        }
+        if (entry.subscribedWorkerId) {
+          await pushWorkerDetail(entry, false)
+        }
+      }
+    } finally {
+      workerPollBusy = false
+    }
+  }
+
   const runtime = renderSupplierRuntime(preferredLocale)
   const expectedSetting = JSON.stringify(normalizePreferredLocale(preferredLocale))
   const expectedHash = JSON.stringify(runtimeSourceHash())
@@ -532,6 +588,7 @@ export function createSupplierInjector({
     await pushCatalog(entry, true)
     await pushMixConfig(entry, true)
     await pushUiState(entry)
+    await pushWorkerSessions(entry, true)
     entry.injected = true
     installedPages = [...sockets.values()].filter(x => x.injected).length
   }
@@ -547,6 +604,8 @@ export function createSupplierInjector({
     sockets.delete(id)
     catalogSignature.delete(id)
     mixSignature.delete(id)
+    workerSessionsSignature.delete(id)
+    workerDetailSignature.delete(id)
     installedPages = [...sockets.values()].filter(x => x.injected).length
   }
 
@@ -587,6 +646,10 @@ export function createSupplierInjector({
     }
     if (payload.type === 'loadHistory') {
       const cid = String(payload.conversationId || '').slice(0, 120)
+      const cleanCid = normalizeConversationId(cid)
+      if (cleanCid) {
+        try { saveActiveConversation(cleanCid, activeConversationStore) } catch {}
+      }
       const turns = loadConversationHistory(cid, historyDir)
       const ui = loadUiState(uiStatePath)
       await evaluate(entry, `globalThis.__agySupplierHost?.hydrateHistory?.(${JSON.stringify(cid)}, ${JSON.stringify(turns)}, ${JSON.stringify(ui.selections?.[cid] || '')}) ?? null`).catch(() => {})
@@ -594,6 +657,55 @@ export function createSupplierInjector({
     }
     if (payload.type === 'saveUiState') {
       saveUiState(payload, uiStatePath)
+      return
+    }
+    if (payload.type === 'setActiveConversation') {
+      const cid = normalizeConversationId(payload.conversationId)
+      if (cid) saveActiveConversation(cid, activeConversationStore)
+      return
+    }
+    if (payload.type === 'loadWorkerSessions') {
+      await pushWorkerSessions(entry, true)
+      return
+    }
+    if (payload.type === 'subscribeWorkerDetail') {
+      entry.subscribedWorkerId = String(payload.sessionId || '').trim().slice(0, 80)
+      workerDetailSignature.delete(entry.id)
+      if (entry.subscribedWorkerId) {
+        await pushWorkerDetail(entry, true)
+      }
+      return
+    }
+    if (payload.type === 'cancelWorker') {
+      const sid = String(payload.sessionId || '').trim().slice(0, 80)
+      if (!sid) return
+      try {
+        await cancelSupplierAgent(sid, { sessionsDir })
+        await evaluate(entry, `globalThis.__agySupplierHost?.notify?.(${JSON.stringify('已发送中止指令给内部工人')}, false)`).catch(() => {})
+      } catch (err) {
+        await evaluate(entry, `globalThis.__agySupplierHost?.notify?.(${JSON.stringify('中止失败：' + (err?.message || err))}, true)`).catch(() => {})
+      }
+      await pushWorkerSessions(entry, true)
+      if (entry.subscribedWorkerId === sid) await pushWorkerDetail(entry, true)
+      return
+    }
+    if (payload.type === 'mergeWorkerWorktree' || payload.type === 'discardWorkerWorktree') {
+      const sid = String(payload.sessionId || '').trim().slice(0, 80)
+      if (!sid) return
+      const isDiscard = payload.type === 'discardWorkerWorktree'
+      try {
+        const res = await mergeSupplierAgentWorktree(sid, isDiscard
+          ? { discard: true, sessionsDir }
+          : { dryRun: Boolean(payload.dryRun), cleanup: payload.cleanup !== false, sessionsDir })
+        const msg = isDiscard
+          ? '已丢弃隔离工作树'
+          : (res.ok ? '已合入主工作区并清理工作树' : (res.error || '合入冲突'))
+        await evaluate(entry, `globalThis.__agySupplierHost?.notify?.(${JSON.stringify(msg)}, ${JSON.stringify(!res.ok)})`).catch(() => {})
+      } catch (err) {
+        await evaluate(entry, `globalThis.__agySupplierHost?.notify?.(${JSON.stringify((isDiscard ? '丢弃失败：' : '合入失败：') + (err?.message || err))}, true)`).catch(() => {})
+      }
+      await pushWorkerSessions(entry, true)
+      if (entry.subscribedWorkerId === sid) await pushWorkerDetail(entry, true)
       return
     }
     if (payload.type === 'openLocalLink') {
@@ -1161,6 +1273,7 @@ export function createSupplierInjector({
       aborts: new Map(),
       requestMeta: new Map(),
       lastCatalogRevision: -1,
+      subscribedWorkerId: '',
     }
     entry.cdp.onEvent(message => {
       if (message.method !== 'Runtime.bindingCalled' || message.params?.name !== '__agySupplierBridge') return
@@ -1172,6 +1285,10 @@ export function createSupplierInjector({
       if (sockets.get(target.id) === entry) cleanupEntry(target.id)
     })
     sockets.set(target.id, entry)
+    const urlConvMatch = String(target.url || '').match(/\/c\/([a-zA-Z0-9_-]+)/)
+    if (urlConvMatch?.[1]) {
+      try { saveActiveConversation(urlConvMatch[1], activeConversationStore) } catch {}
+    }
     await install(entry)
     return entry
   }
@@ -1218,6 +1335,10 @@ export function createSupplierInjector({
           }
           entry.title = target.title || entry.title
           entry.url = target.url || entry.url
+          const tickConvMatch = String(entry.url || '').match(/\/c\/([a-zA-Z0-9_-]+)/)
+          if (tickConvMatch?.[1]) {
+            try { saveActiveConversation(tickConvMatch[1], activeConversationStore) } catch {}
+          }
           const marker = await evaluate(entry, runtimeMarker).catch(() => null)
           if (marker !== VERSION) {
             entry.injected = false
@@ -1244,6 +1365,8 @@ export function createSupplierInjector({
 
   const timer = setInterval(() => void tick(), pollIntervalMs)
   timer.unref?.()
+  const workerPollTimer = setInterval(() => void pollWorkerUpdates(), 450)
+  workerPollTimer.unref?.()
   void tick()
 
   return {
@@ -1279,6 +1402,7 @@ export function createSupplierInjector({
     stop() {
       stopped = true
       clearInterval(timer)
+      clearInterval(workerPollTimer)
       for (const entry of [...sockets.values()]) {
         for (const [id, controller] of entry.aborts.entries()) {
           const convId = entry.requestMeta.get(id)?.convId || ''
@@ -1292,6 +1416,8 @@ export function createSupplierInjector({
       sockets.clear()
       catalogSignature.clear()
       mixSignature.clear()
+      workerSessionsSignature.clear()
+      workerDetailSignature.clear()
       installedPages = 0
       defaultMcpBridge.closeAll()
     },

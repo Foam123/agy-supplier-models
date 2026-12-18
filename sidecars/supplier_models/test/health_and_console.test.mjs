@@ -15,6 +15,7 @@ import {
   resetHealth,
 } from '../health.mjs'
 import { SIDE_PANEL_HTML } from '../main.mjs'
+import { renderConsoleAppHtml } from '../console_app.mjs'
 import { buildMixPolicyMessage } from '../mix_settings.mjs'
 import { probeModel } from '../provider.mjs'
 
@@ -61,6 +62,7 @@ describe('health.mjs circuit breaker, EWMA latency, fallback, and console UI', (
 
     const ts3 = parseCooldownUntil('HTTP 503 overloaded', now)
     assert.equal(ts3, now + 300_000)
+    assert.equal(parseCooldownUntil('HTTP 404: JoyCode is switched off in Magpie', now), now + 300_000)
 
     assert.equal(parseCooldownUntil('invalid JSON body', now), 0)
   })
@@ -88,6 +90,18 @@ describe('health.mjs circuit breaker, EWMA latency, fallback, and console UI', (
     ]
     const fb = pickFallbackModel('p1::kimi-k3.1-pro', providers, { storePath: store })
     assert.equal(fb.ref, 'p2::kimi-k31')
+
+    const dsProviders = [
+      { id: 'm', name: 'Magpie', protocol: 'openai', baseUrl: `${baseUrl}/v1`, apiKey: 'k1', models: ['group/deepseek-v4-flash', 'joycode/deepseek-v4.1-flash', 'auto/minimax-m4'] },
+    ]
+    recordSuccess('m::auto/minimax-m4', 1500, store)
+    recordFailure('m::joycode/deepseek-v4.1-flash', 'HTTP 404: JoyCode is switched off', store)
+    const rawStore = loadHealthStore(store)
+    rawStore['m::joycode/deepseek-v4.1-flash'].cooldownUntil = 0
+    rawStore['m::joycode/deepseek-v4.1-flash'].status = 'error'
+    fs.writeFileSync(store, JSON.stringify(rawStore, null, 2), 'utf8')
+    const fb2 = pickFallbackModel('m::group/deepseek-v4-flash', dsProviders, { storePath: store })
+    assert.equal(fb2.ref, 'm::auto/minimax-m4')
 
     resetHealth('p1::kimi-k3.1-pro', store)
     assert.equal(isCoolingDown('p1::kimi-k3.1-pro', store).cooling, false)
@@ -130,5 +144,20 @@ describe('health.mjs circuit breaker, EWMA latency, fallback, and console UI', (
     assert.ok(SIDE_PANEL_HTML.includes('orchBox'))
     assert.equal(SIDE_PANEL_HTML.includes('<select'), false)
     assert.ok(SIDE_PANEL_HTML.includes('onWorkspaceChange'))
+    assert.ok(SIDE_PANEL_HTML.includes('完整对话'))
+    assert.ok(SIDE_PANEL_HTML.includes('工具轨迹'))
+    assert.ok(SIDE_PANEL_HTML.includes('实时输出'))
+
+    const sideScript = SIDE_PANEL_HTML.match(/<script>([\s\S]*)<\/script>/)?.[1] || ''
+    assert.doesNotThrow(() => new Function(sideScript))
+
+    const consoleHtml = renderConsoleAppHtml('1.7.6')
+    assert.equal(consoleHtml.includes('.innerHTML'), false)
+    assert.ok(consoleHtml.includes('完整对话'))
+    assert.ok(consoleHtml.includes('工具轨迹'))
+    assert.ok(consoleHtml.includes('refreshExpandedDetails'))
+    assert.ok(consoleHtml.includes('supplier_app_session_cancel'))
+    const appScript = consoleHtml.match(/<script>([\s\S]*)<\/script>/)?.[1] || ''
+    assert.doesNotThrow(() => new Function(appScript))
   })
 })

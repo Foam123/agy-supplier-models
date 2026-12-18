@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto'
 import { readdirSync, readFileSync, realpathSync, watch } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { getAgentSession, listAgentSessions, mergeSupplierAgentWorktree } from './agent.mjs'
+import { cancelSupplierAgent, getAgentSession, listAgentSessions, mergeSupplierAgentWorktree } from './agent.mjs'
 import { loadHealthStore, resetHealth } from './health.mjs'
 import { createSupplierInjector } from './injector.mjs'
 import { discoverMcpServers, publicMcpCatalog } from './mcp_bridge.mjs'
@@ -545,9 +545,42 @@ function renderSessions(d) {
     if (expandedSessions.has(s.sessionId)) {
       const det = sessionDetails.get(s.sessionId)
       const lines = []
+      const m = det?.metrics || s.metrics
+      if (m && (m.tokPerSec > 0 || m.contextTokens > 0)) {
+        const fmtK = n => (n >= 1000 ? (n >= 100000 ? Math.round(n / 1000) + 'k' : (n / 1000).toFixed(1) + 'k') : String(n || 0))
+        const mp = []
+        if (m.tokPerSec > 0) mp.push('速度 ' + Number(m.tokPerSec).toFixed(1) + ' tok/s')
+        if (m.cacheHitPct !== null && m.cacheHitPct !== undefined) mp.push('缓存 ' + Number(m.cacheHitPct).toFixed(1) + '%')
+        if (m.contextTokens > 0 && m.contextWindow > 0) mp.push('上下文 ' + fmtK(m.contextTokens) + '/' + fmtK(m.contextWindow) + ' (' + Number(m.contextPct || 0).toFixed(1) + '%)')
+        if (mp.length) lines.push('遥测: ' + mp.join(' · '))
+      }
       if (det?.lastError) lines.push('Error: ' + det.lastError)
       if (det?.filesModified?.length) lines.push('Files: ' + det.filesModified.join(', '))
-      if (det?.lastAnswer) lines.push(det.lastAnswer.slice(0, 1200))
+      if (det?.guardrailWarnings?.length) lines.push('Warnings: ' + det.guardrailWarnings.join(' | '))
+      if (det?.toolTrace?.length) {
+        lines.push('--- 工具轨迹 (' + det.toolTrace.length + '步) ---\\n' + det.toolTrace.map(tr =>
+          '[T' + (tr.turn || '?') + '] ' + tr.tool + ' -> ' + (tr.ok ? 'OK' : 'FAIL') + ' (' + (tr.ms || 0) + 'ms) ' + (tr.summary || '')
+        ).join('\\n'))
+      }
+      if (det?.conversation?.length) {
+        lines.push('--- 完整对话 (' + det.conversation.length + '条) ---\\n' + det.conversation.map(m => {
+          const roleLabel = m.role === 'user' ? '[指令]' : (m.role === 'assistant' ? '[工人]' : '[工具返回]')
+          const parts = []
+          if (m.reasoning) parts.push('[思考] ' + m.reasoning)
+          if (m.text) parts.push(m.text)
+          if (m.toolCalls?.length) parts.push(m.toolCalls.map(tc => '调用 ' + tc.name + '(' + (tc.args || '') + ')').join('\\n'))
+          if (m.role === 'tool') parts.push((m.name ? m.name + ': ' : '') + (m.output || ''))
+          return roleLabel + ' ' + parts.join('\\n')
+        }).join('\\n\\n'))
+      } else if (det?.lastAnswer) {
+        lines.push(det.lastAnswer.slice(0, 3000))
+      }
+      if (det?.status === 'running' && det?.live) {
+        const liveParts = ['--- 实时输出 (第 ' + (det.live.turn || det.currentTurn || 1) + ' 轮 · ' + (det.live.phase || 'running') + ') ---']
+        if (det.live.thinking) liveParts.push('[实时思考]\\n' + det.live.thinking)
+        if (det.live.text) liveParts.push('[实时回复]\\n' + det.live.text)
+        lines.push(liveParts.join('\\n\\n'))
+      }
       if (!lines.length) lines.push(t("暂无输出内容"))
       card.appendChild(el('pre', 'session-detail', lines.join('\\n\\n')))
     }
@@ -559,9 +592,23 @@ async function tick(force = false) {
   syncTheme()
   try {
     const d = await (await fetch('/api/status', { cache: 'no-store' })).json()
+    let detailUpdated = false
+    if (expandedSessions.size > 0 && Array.isArray(d.sessions)) {
+      const byId = new Map(d.sessions.map(s => [s.sessionId, s]))
+      for (const sid of [...expandedSessions]) {
+        const summary = byId.get(sid)
+        const cached = sessionDetails.get(sid)
+        if (summary && (summary.status === 'running' || !cached || Number(cached.updatedAt || 0) !== Number(summary.updatedAt || 0))) {
+          try {
+            const res = await postApi('/api/session/detail', { sessionId: sid })
+            if (res?.session) { sessionDetails.set(sid, res.session); detailUpdated = true }
+          } catch {}
+        }
+      }
+    }
     const nowMin = Math.floor(Date.now() / 60000)
     const sig = JSON.stringify([d.version, d.cdpState, d.installedPages, d.activeWorkspace, d.remoteContext, d.models, d.lastRequest, d.lastError, d.mixConfig, d.effectivePermissions, d.availableMcpServers, d.catalog, d.health, d.sessions, sshSyncNoteText, nowMin])
-    if (!force && sig === lastSig) return
+    if (!force && !detailUpdated && sig === lastSig) return
     lastSig = sig
 
     document.getElementById('ver').textContent = 'v' + (d.version || '')
@@ -752,7 +799,7 @@ if (isMain) {
         return { ok: true, health }
       }, 'POST')
       app.api('/api/session/detail', data => {
-        const session = getAgentSession(String(data?.sessionId || ''))
+        const session = getAgentSession(String(data?.sessionId || ''), { includeConversation: true })
         return { ok: Boolean(session), session }
       }, 'POST')
       app.api('/api/session/merge-worktree', async data => {
@@ -763,6 +810,9 @@ if (isMain) {
       }, 'POST')
       app.api('/api/session/discard-worktree', async data => {
         return mergeSupplierAgentWorktree(String(data?.sessionId || ''), { discard: true })
+      }, 'POST')
+      app.api('/api/session/cancel', async data => {
+        return cancelSupplierAgent(String(data?.sessionId || ''))
       }, 'POST')
       app.run()
     } catch (error) {

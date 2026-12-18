@@ -99,7 +99,7 @@ code.row-val{font-family:ui-monospace,Consolas,monospace;font-size:11.5px}
 .note{min-height:16px}.note:empty{display:none}
 .session-card{display:flex;flex-direction:column;gap:4px;padding:5px 0;border-bottom:1px solid color-mix(in srgb,var(--border) 60%,transparent)}
 .session-card:last-child{border-bottom:0}
-.session-detail{margin:2px 0 4px;padding:7px 9px;border-radius:6px;background:var(--surface);border:1px solid var(--border);font:11.5px/16px ui-monospace,Consolas,monospace;white-space:pre-wrap;word-break:break-word;max-height:220px;overflow:auto}
+.session-detail{margin:2px 0 4px;padding:7px 9px;border-radius:6px;background:var(--surface);border:1px solid var(--border);font:11.5px/16px ui-monospace,Consolas,monospace;white-space:pre-wrap;word-break:break-word;max-height:420px;overflow:auto}
 </style>
 </head>
 <body>
@@ -282,6 +282,18 @@ function makeSwitch(title, note, checked, onToggle) {
 
 async function patchMix(patch) {
   await bridge.callTool('supplier_app_mix', patch)
+}
+
+function formatMetricsLine(m) {
+  if (!m || typeof m !== 'object') return ''
+  const fmtK = n => (n >= 1000 ? (n >= 100000 ? Math.round(n / 1000) + 'k' : (n / 1000).toFixed(1) + 'k') : String(n || 0))
+  const parts = []
+  if (m.tokPerSec > 0) parts.push('速度 ' + Number(m.tokPerSec).toFixed(1) + ' tok/s')
+  if (m.cacheHitPct !== null && m.cacheHitPct !== undefined) parts.push('缓存 ' + Number(m.cacheHitPct).toFixed(1) + '%')
+  if (m.contextTokens > 0 && m.contextWindow > 0) {
+    parts.push('上下文 ' + fmtK(m.contextTokens) + '/' + fmtK(m.contextWindow) + ' (' + Number(m.contextPct || 0).toFixed(1) + '%)')
+  }
+  return parts.join(' · ')
 }
 
 function renderAll(d) {
@@ -475,12 +487,23 @@ function renderAll(d) {
     const card = el('div', 'session-card')
     const dotCls = s.status === 'completed' ? 'ok' : ((s.status === 'error' || s.status === 'cancelled') ? 'bad' : 'warn')
     let desc = s.status === 'running'
-      ? ('运行中 · 第 ' + (s.currentTurn || 1) + '/' + (s.maxTurns || 30) + ' 轮' + (s.lastTool ? ' · ' + s.lastTool : ''))
+      ? ('运行中 · 第 ' + (s.currentTurn || 1) + '/' + (s.maxTurns || 30) + ' 轮' + (s.livePhase ? ' · ' + s.livePhase : (s.lastTool ? ' · ' + s.lastTool : '')))
       : (s.status + ' · ' + (s.toolCalls || 0) + '步 · 改' + ((s.filesModified || []).length) + '文件')
     if (s.isolated) desc += ' · ' + (s.worktreeStatus || 'worktree')
     const label = (s.role ? s.role + ' · ' : '') + (s.ref || s.sessionId)
     const row = makeRow(label, desc, dotCls, s.sessionId)
     const actions = el('div', 'btns')
+    if (s.status === 'running') {
+      const cancelBtn = el('button', 'btn', '停止')
+      cancelBtn.type = 'button'
+      cancelBtn.addEventListener('click', async () => {
+        cancelBtn.disabled = true
+        try { await bridge.callTool('supplier_app_session_cancel', { sessionId: s.sessionId }); setNote('已发送停止指令'); await tick(true) }
+        catch (e) { setNote('停止失败：' + e.message, true) }
+        finally { cancelBtn.disabled = false }
+      })
+      actions.appendChild(cancelBtn)
+    }
     const detBtn = el('button', 'btn', expandedSessions.has(s.sessionId) ? '收起' : '详情')
     detBtn.type = 'button'
     detBtn.addEventListener('click', async () => {
@@ -532,10 +555,39 @@ function renderAll(d) {
     if (expandedSessions.has(s.sessionId)) {
       const det = sessionDetails.get(s.sessionId)
       const lines = []
+      const metricsLine = formatMetricsLine(det?.metrics || s.metrics)
+      if (metricsLine) lines.push('遥测: ' + metricsLine)
       if (det?.mcpServers?.length) lines.push('MCP: ' + det.mcpServers.join(', '))
       if (det?.lastError) lines.push('Error: ' + det.lastError)
       if (det?.filesModified?.length) lines.push('Files: ' + det.filesModified.join(', '))
-      if (det?.lastAnswer) lines.push(det.lastAnswer.slice(0, 1500))
+      if (det?.guardrailWarnings?.length) lines.push('Warnings: ' + det.guardrailWarnings.join(' | '))
+      if (det?.toolTrace?.length) {
+        lines.push('--- 工具轨迹 (' + det.toolTrace.length + '步) ---\\n' + det.toolTrace.map(tr =>
+          '[T' + (tr.turn || '?') + '] ' + tr.tool + ' -> ' + (tr.ok ? 'OK' : 'FAIL') + ' (' + (tr.ms || 0) + 'ms) ' + (tr.summary || '')
+        ).join('\\n'))
+      }
+      if (det?.conversation?.length) {
+        lines.push('--- 完整对话 (' + det.conversation.length + '条) ---\\n' + det.conversation.map(m => {
+          const roleLabel = m.role === 'user' ? '[指令]' : (m.role === 'assistant' ? '[工人]' : '[工具返回]')
+          const parts = []
+          if (m.reasoning) parts.push('[思考] ' + m.reasoning)
+          if (m.text) parts.push(m.text)
+          if (m.toolCalls?.length) parts.push(m.toolCalls.map(tc => '调用 ' + tc.name + '(' + (tc.args || '') + ')').join('\\n'))
+          if (m.role === 'tool') parts.push((m.name ? m.name + ': ' : '') + (m.output || ''))
+          return roleLabel + ' ' + parts.join('\\n')
+        }).join('\\n\\n'))
+      } else if (det?.lastAnswer) {
+        lines.push(det.lastAnswer.slice(0, 3000))
+      }
+      if (det?.status === 'running' && det?.live) {
+        const liveParts = ['--- 实时输出 (第 ' + (det.live.turn || det.currentTurn || 1) + ' 轮 · ' + (det.live.phase || 'running') + ') ---']
+        if (det.live.thinking) liveParts.push('[实时思考]\\n' + det.live.thinking)
+        if (det.live.text) liveParts.push('[实时回复]\\n' + det.live.text)
+        if (det.live.activeTools?.length) {
+          liveParts.push('[进行中工具]\\n' + det.live.activeTools.map(t => t.name + ' [' + t.status + '] ' + (t.summary || t.args || '')).join('\\n'))
+        }
+        lines.push(liveParts.join('\\n\\n'))
+      }
       if (!lines.length) lines.push('暂无输出内容')
       card.appendChild(el('pre', 'session-detail', lines.join('\\n\\n')))
     }
@@ -544,11 +596,32 @@ function renderAll(d) {
   document.getElementById('sessionList').replaceChildren(...sNodes)
 }
 
+async function refreshExpandedDetails(sessions) {
+  let updated = false
+  const byId = new Map((Array.isArray(sessions) ? sessions : []).map(s => [s.sessionId, s]))
+  for (const sid of [...expandedSessions]) {
+    const summary = byId.get(sid)
+    const cached = sessionDetails.get(sid)
+    if (!summary) continue
+    if (summary.status === 'running' || !cached || Number(cached.updatedAt || 0) !== Number(summary.updatedAt || 0)) {
+      try {
+        const res = await bridge.callTool('supplier_app_session_detail', { sessionId: sid })
+        if (res?.session) {
+          sessionDetails.set(sid, res.session)
+          updated = true
+        }
+      } catch {}
+    }
+  }
+  return updated
+}
+
 async function tick(force = false) {
   try {
     const d = await bridge.callTool('supplier_app_status', {})
+    const detailUpdated = expandedSessions.size > 0 ? await refreshExpandedDetails(d.sessions) : false
     const sig = JSON.stringify([d.version, d.activeWorkspace, d.mixConfig, d.effectivePermissions, d.availableMcpServers, d.catalog, d.health, d.sessions])
-    if (!force && sig === lastSig) return
+    if (!force && !detailUpdated && sig === lastSig) return
     lastSig = sig
     document.getElementById('connDot').className = 'dot ok'
     renderAll(d)
@@ -582,7 +655,7 @@ document.getElementById('resetHealthBtn').addEventListener('click', async () => 
 })
 
 tick(true)
-setInterval(() => { if (!document.hidden) void tick(false) }, 4000)
+setInterval(() => { if (!document.hidden) void tick(false) }, 1500)
 </script>
 </body>
 </html>`

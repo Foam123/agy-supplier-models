@@ -157,6 +157,12 @@ export async function removeIsolatedWorktree({ repoRoot, worktreePath } = {}) {
   return { ok: true }
 }
 
+const TRANSIENT_ARTIFACT_RE = /(?:^|[/\\])__pycache__(?:[/\\]|$)|\.py[co]$/i
+
+export function isTransientArtifactPath(relPath) {
+  return TRANSIENT_ARTIFACT_RE.test(String(relPath || ''))
+}
+
 export async function applyWorktreeChanges({
   repoRoot,
   worktreePath,
@@ -177,6 +183,18 @@ export async function applyWorktreeChanges({
   }
 
   const base = baseCommit || 'HEAD'
+  const preStatusRes = await runGit(['-C', worktreePath, 'diff', '--cached', '--name-status', base])
+  const transientAdded = preStatusRes.stdout
+    .split(/\r?\n/)
+    .map(l => l.trim())
+    .filter(Boolean)
+    .map(l => l.split(/\t+/))
+    .filter(([st, p]) => st === 'A' && p && isTransientArtifactPath(p))
+    .map(([, p]) => p)
+  if (transientAdded.length) {
+    await runGit(['-C', worktreePath, 'reset', '-q', '--', ...transientAdded])
+  }
+
   const nameStatusRes = await runGit(['-C', worktreePath, 'diff', '--cached', '--name-status', base])
   const statRes = await runGit(['-C', worktreePath, 'diff', '--cached', '--stat', base])
   const patchRes = await runGit(['-C', worktreePath, 'diff', '--cached', '--binary', base])

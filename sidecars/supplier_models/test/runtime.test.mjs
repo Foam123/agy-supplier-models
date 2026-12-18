@@ -1652,4 +1652,119 @@ describe('runtime.js DOM, routing, streaming, context, and UX fixes', () => {
       env.cleanup()
     }
   })
+
+  it('renders internal worker overview section, live floating pill, and real-time conversation drawer', () => {
+    const env = createHarness({ preferredLocale: 'zh-CN' })
+    try {
+      const ovPanel = env.doc.body.appendChild(env.doc.createElement('div'))
+      ovPanel.setAttribute('data-testid', 'overview-panel')
+
+      const now = Date.now()
+      env.sandbox.__agySupplierHost.workerSessions([
+        {
+          sessionId: 'sa_worker1',
+          ref: 'prov_a39a818a8c96::group/deepseek-v4-flash',
+          role: '内部工人1',
+          parentConversationId: 'convA',
+          mode: 'read_only',
+          status: 'running',
+          currentTurn: 2,
+          maxTurns: 10,
+          lastTool: 'read_file',
+          livePhase: '思考中 (42字)',
+          metrics: { inputTokens: 12000, outputTokens: 800, cachedTokens: 9600, contextTokens: 12800, contextWindow: 128000, contextPct: 10.0, cacheHitPct: 80.0, tokPerSec: 125.4 },
+          toolCalls: 1,
+          filesModified: [],
+          createdAt: now - 3000,
+          updatedAt: now,
+        },
+        {
+          sessionId: 'sa_other_conv',
+          ref: 'prov_a39a818a8c96::auto/minimax-m4',
+          role: '别的对话工人',
+          parentConversationId: 'convOther',
+          mode: 'read_only',
+          status: 'completed',
+          currentTurn: 1,
+          maxTurns: 5,
+          toolCalls: 1,
+          filesModified: [],
+          createdAt: now - 5000,
+          updatedAt: now - 4000,
+        },
+      ])
+
+      const ovBox = env.doc.querySelector('[data-agy-supplier-worker-overview]')
+      assert.ok(ovBox, 'overview worker section should mount inside overview-panel')
+      assert.match(ovBox.textContent, /内部工人 \(Supplier\)/)
+      assert.match(ovBox.textContent, /内部工人1/)
+      assert.equal(ovBox.textContent.includes('别的对话工人'), false, 'default current-conversation scope must hide finished workers from other conversations')
+
+      const pill = env.doc.querySelector('[data-agy-supplier-worker-pill]')
+      assert.ok(pill, 'live floating pill should appear when a worker is running')
+      assert.match(pill.textContent, /1 运行中/)
+
+      // Click worker row to open live conversation drawer
+      const openBtn = ovBox.querySelector('[data-agy-supplier-worker-open="sa_worker1"]')
+      assert.ok(openBtn)
+      env.clickEl(openBtn)
+      assert.ok(env.bridgeCalls.some(c => c.type === 'subscribeWorkerDetail' && c.sessionId === 'sa_worker1'))
+
+      env.sandbox.__agySupplierHost.workerDetail({
+        sessionId: 'sa_worker1',
+        ref: 'prov_a39a818a8c96::group/deepseek-v4-flash',
+        role: '内部工人1',
+        parentConversationId: 'convA',
+        cwd: 'H:\\Study\\2026\\AI Test',
+        mode: 'read_only',
+        status: 'running',
+        currentTurn: 2,
+        maxTurns: 10,
+        metrics: { inputTokens: 12000, outputTokens: 800, cachedTokens: 9600, contextTokens: 12800, contextWindow: 128000, contextPct: 10.0, cacheHitPct: 80.0, tokPerSec: 125.4 },
+        toolTrace: [{ turn: 1, tool: 'read_file', args: { path: 'README.md' }, ok: true, ms: 12, summary: 'read 4 lines' }],
+        conversation: [
+          { role: 'user', text: '请检查仓库结构' },
+          { role: 'assistant', reasoning: '先读 README', toolCalls: [{ id: 'c1', name: 'read_file', args: '{"path":"README.md"}' }] },
+          { role: 'tool', name: 'read_file', output: '# Hello' },
+        ],
+        live: {
+          turn: 2,
+          phase: 'responding',
+          thinking: '正在总结结果',
+          text: '**实时回复内容**',
+          activeTools: [],
+        },
+        createdAt: now - 3000,
+        updatedAt: now,
+      }, 'sa_worker1')
+
+      const drawer = env.doc.querySelector('[data-agy-supplier-worker-drawer]')
+      assert.ok(drawer, 'worker conversation drawer should render')
+      assert.match(drawer.textContent, /当前对话 \(1\/2\)/)
+      assert.match(drawer.textContent, /速度 125\.4 tok\/s/)
+      assert.match(drawer.textContent, /缓存 80\.0%/)
+      assert.match(drawer.textContent, /上下文 12\.8k\/128k \(10\.0%\)/)
+      assert.match(drawer.textContent, /请检查仓库结构/)
+      assert.match(drawer.textContent, /先读 README/)
+      assert.match(drawer.textContent, /read_file/)
+      assert.match(drawer.textContent, /正在总结结果/)
+      assert.match(drawer.querySelector('.agy-supplier-body').innerHTML, /<strong>实时回复内容<\/strong>/)
+
+      // Toggle scope to 'all' reveals worker from other conversation
+      const scopeBtn = drawer.querySelector('[data-agy-supplier-wd-scope="all"]')
+      assert.ok(scopeBtn)
+      env.clickEl(scopeBtn)
+      assert.match(drawer.textContent, /别的对话工人/)
+      assert.match(drawer.textContent, /全部会话 \(2\)/)
+
+      // Close drawer via close button
+      const closeBtn = drawer.querySelector('[data-agy-supplier-wd-close]')
+      assert.ok(closeBtn)
+      env.clickEl(closeBtn)
+      assert.equal(env.doc.querySelector('[data-agy-supplier-worker-drawer]'), null)
+      assert.ok(env.bridgeCalls.some(c => c.type === 'subscribeWorkerDetail' && c.sessionId === ''))
+    } finally {
+      env.cleanup()
+    }
+  })
 })

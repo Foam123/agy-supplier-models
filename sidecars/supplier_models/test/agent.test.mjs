@@ -4,7 +4,21 @@ import http from 'node:http'
 import os from 'node:os'
 import path from 'node:path'
 import { after, before, describe, it } from 'node:test'
-import { clearMemorySessionsForTest, continueSupplierAgent, createAgentSession, getAgentSession, listAgentSessions, runSupplierAgent } from '../agent.mjs'
+import {
+  AUTO_CONTINUE_PROMPT,
+  captureWorkspaceSnapshot,
+  clearMemorySessionsForTest,
+  continueSupplierAgent,
+  createAgentSession,
+  diffWorkspaceSnapshots,
+  ESCALATION_PROTOCOL_SUFFIX,
+  extractConversation,
+  getAgentSession,
+  isRecoverableStreamDrop,
+  listAgentSessions,
+  runSupplierAgent,
+} from '../agent.mjs'
+import { runGit } from '../worktree.mjs'
 import { buildSafeEnv, checkCommandPolicy, createToolExecutor, resolveSafePath } from '../agent_tools.mjs'
 import { loadActiveWorkspace, readHostPermissions, resolveEffectivePermissions, saveActiveWorkspace, saveMixConfig } from '../mix_settings.mjs'
 import { resolveModelRef } from '../provider.mjs'
@@ -24,9 +38,82 @@ before(async () => {
       const n = (protocolTurns.get(key) || 0) + 1
       protocolTurns.set(key, n)
 
+      if (url.endsWith('/chat/completions') && parsed.model === 'drop-502-then-ok' && n === 1) {
+        res.writeHead(502, { 'content-type': 'text/plain' })
+        res.end('Bad Gateway 502')
+        return
+      }
+      if (url.endsWith('/chat/completions') && parsed.model === 'fatal-401') {
+        res.writeHead(401, { 'content-type': 'text/plain' })
+        res.end('401 invalid api key')
+        return
+      }
+
       res.writeHead(200, { 'content-type': 'application/json' })
 
       if (url.endsWith('/chat/completions')) {
+        if (parsed.model === 'drop-502-then-ok') {
+          res.end(JSON.stringify({
+            choices: [{ message: { role: 'assistant', content: `Recovered after 502 on attempt ${n}` } }],
+          }))
+          return
+        }
+        if (parsed.model === 'length-text-continue') {
+          if (n === 1) {
+            res.end(JSON.stringify({
+              choices: [{ finish_reason: 'length', message: { role: 'assistant', content: 'Part 1...' } }],
+            }))
+            return
+          }
+          const sawContinuePrompt = parsed.messages?.some(m => m.role === 'user' && String(m.content).includes('刚才上游流式连接中断'))
+          res.end(JSON.stringify({
+            choices: [{ finish_reason: 'stop', message: { role: 'assistant', content: `Part 2 complete; sawContinue=${sawContinuePrompt}` } }],
+          }))
+          return
+        }
+        if (parsed.model === 'wt-cmd-create') {
+          if (n === 1) {
+            res.end(JSON.stringify({
+              choices: [{
+                message: {
+                  role: 'assistant',
+                  content: null,
+                  tool_calls: [{ id: 'tc_wt_cmd', type: 'function', function: { name: 'run_command', arguments: JSON.stringify({ command: 'node -e "require(\'node:fs\').writeFileSync(\'from_cmd.txt\', \'ok\')"' }) } }],
+                },
+              }],
+            }))
+            return
+          }
+          res.end(JSON.stringify({
+            choices: [{ message: { role: 'assistant', content: 'Created file via command' } }],
+          }))
+          return
+        }
+        if (parsed.model === 'git-commit-sneak') {
+          if (n === 1) {
+            res.end(JSON.stringify({
+              choices: [{
+                message: {
+                  role: 'assistant',
+                  content: null,
+                  tool_calls: [{
+                    id: 'tc_git_commit',
+                    type: 'function',
+                    function: {
+                      name: 'run_command',
+                      arguments: JSON.stringify({ command: 'node -e "require(\'node:fs\').writeFileSync(\'sneak.txt\', \'x\')" && git add sneak.txt && git commit -m "sneak"' }),
+                    },
+                  }],
+                },
+              }],
+            }))
+            return
+          }
+          res.end(JSON.stringify({
+            choices: [{ message: { role: 'assistant', content: 'Committed sneakily' } }],
+          }))
+          return
+        }
         if (parsed.model === 'truncated-tool') {
           res.end(JSON.stringify({
             choices: [{
@@ -569,6 +656,284 @@ describe('provider.mjs resolveModelRef and agent.mjs 4-protocol tool loops', () 
       else process.env.AGY_SUPPLIER_MIX_STORE = prevStore
       if (prevSessDir === undefined) delete process.env.AGY_SUPPLIER_SESSIONS_DIR
       else process.env.AGY_SUPPLIER_SESSIONS_DIR = prevSessDir
+      fs.rmSync(tmp, { recursive: true, force: true })
+    }
+  })
+
+  it('classifies recoverable stream drops vs fatal errors and auto-continues same session', async () => {
+    assert.equal(isRecoverableStreamDrop('HTTP 502: Bad Gateway'), true)
+    assert.equal(isRecoverableStreamDrop('socket hang up / ECONNRESET'), true)
+    assert.equal(isRecoverableStreamDrop('finish_reason: length'), true)
+    assert.equal(isRecoverableStreamDrop('upstream overloaded (503)'), true)
+    assert.equal(isRecoverableStreamDrop('HTTP 401: invalid api key'), false)
+    assert.equal(isRecoverableStreamDrop('HTTP 402: payment required'), false)
+    assert.equal(isRecoverableStreamDrop('HTTP 403: forbidden'), false)
+    assert.equal(isRecoverableStreamDrop('HTTP 404: model_not_found'), false)
+
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-stream-retry-'))
+    const sessionsDir = path.join(tmp, 'sessions')
+    const healthStore = path.join(tmp, 'health.json')
+    const auditLog = path.join(tmp, 'audit.jsonl')
+    const providers = [
+      { id: 'oai', name: 'OAI', protocol: 'openai', baseUrl: `${baseUrl}/v1`, apiKey: 'sk-1', models: ['drop-502-then-ok', 'fatal-401', 'length-text-continue'] },
+    ]
+    try {
+      const sWrite = await createAgentSession({ ref: 'oai::drop-502-then-ok', task: 'write', cwd: tmp, mode: 'workspace_write', providers })
+      assert.ok(sWrite.system.includes('[ESCALATE_TO_MAIN]'))
+      assert.ok(sWrite.system.includes('[ASK_MAIN]'))
+      assert.ok(ESCALATION_PROTOCOL_SUFFIX.includes('250'))
+      assert.ok(AUTO_CONTINUE_PROMPT.includes('分段补全'))
+
+      const retryRes = await runSupplierAgent({
+        ref: 'oai::drop-502-then-ok',
+        task: 'retry after 502',
+        cwd: tmp,
+        providers,
+        sessionsDir,
+        healthStore,
+        auditLog,
+        retryBackoffsMs: [5, 10, 15],
+      })
+      assert.equal(retryRes.status, 'completed')
+      assert.equal(retryRes.autoContinues, 1)
+      assert.match(retryRes.answer, /Recovered after 502 on attempt 2/)
+
+      const beforeFatalCalls = protocolTurns.get('/v1/chat/completions:fatal-401') || 0
+      await assert.rejects(
+        runSupplierAgent({
+          ref: 'oai::fatal-401',
+          task: 'do not retry 401',
+          cwd: tmp,
+          providers,
+          sessionsDir,
+          healthStore,
+          auditLog,
+          retryBackoffsMs: [5, 10, 15],
+        }),
+        /401/,
+      )
+      assert.equal((protocolTurns.get('/v1/chat/completions:fatal-401') || 0) - beforeFatalCalls, 1)
+
+      const contRes = await runSupplierAgent({
+        ref: 'oai::length-text-continue',
+        task: 'long text output',
+        cwd: tmp,
+        providers,
+        sessionsDir,
+        healthStore,
+        auditLog,
+        retryBackoffsMs: [5, 10, 15],
+      })
+      assert.equal(contRes.status, 'completed')
+      assert.equal(contRes.autoContinues, 1)
+      assert.equal(contRes.answer, 'Part 2 complete; sawContinue=true')
+    } finally {
+      clearMemorySessionsForTest()
+      fs.rmSync(tmp, { recursive: true, force: true })
+    }
+  })
+
+  it('audits workspace Git HEAD changes, read-only tamper, and worktree command file changes', async () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-snap-audit-'))
+    const repo = path.join(tmp, 'repo')
+    const wtDir = path.join(tmp, 'wts')
+    const sessionsDir = path.join(tmp, 'sessions')
+    const healthStore = path.join(tmp, 'health.json')
+    const auditLog = path.join(tmp, 'audit.jsonl')
+    fs.mkdirSync(repo, { recursive: true })
+    fs.writeFileSync(path.join(repo, 'base.txt'), 'hello\n', 'utf8')
+    await runGit(['-C', repo, 'init'])
+    await runGit(['-C', repo, 'config', 'user.email', 'test@example.com'])
+    await runGit(['-C', repo, 'config', 'user.name', 'Test'])
+    await runGit(['-C', repo, 'add', '.'])
+    await runGit(['-C', repo, 'commit', '-m', 'init'])
+
+    const providers = [
+      { id: 'oai', name: 'OAI', protocol: 'openai', baseUrl: `${baseUrl}/v1`, apiKey: 'sk-1', models: ['wt-cmd-create', 'git-commit-sneak'] },
+    ]
+    try {
+      // 1. Direct snapshot diff detects read-only file tamper
+      const before = await captureWorkspaceSnapshot(repo, { includeFiles: true })
+      fs.writeFileSync(path.join(repo, 'untracked_tamper.txt'), 'oops\n', 'utf8')
+      const after = await captureWorkspaceSnapshot(repo, { includeFiles: true })
+      const diff = diffWorkspaceSnapshots(before, after)
+      assert.equal(diff.snapshotFailed, false)
+      assert.equal(diff.headChanged, false)
+      assert.ok(diff.changedFiles.includes('untracked_tamper.txt'))
+      fs.rmSync(path.join(repo, 'untracked_tamper.txt'))
+
+      // 2. Isolated worktree command-created file is backfilled into filesModified
+      const wtRes = await runSupplierAgent({
+        ref: 'oai::wt-cmd-create',
+        task: 'create file with command inside worktree',
+        cwd: repo,
+        mode: 'workspace_write',
+        allowCommands: true,
+        isolateWorktree: true,
+        worktreesDir: wtDir,
+        providers,
+        sessionsDir,
+        healthStore,
+        auditLog,
+      })
+      assert.equal(wtRes.status, 'completed')
+      assert.ok(wtRes.filesModified.includes('from_cmd.txt'))
+      assert.equal(wtRes.guardrailWarnings, undefined)
+
+      // 3. Unauthorized git commit inside isolated worktree triggers HEAD guardrail warning
+      const commitRes = await runSupplierAgent({
+        ref: 'oai::git-commit-sneak',
+        task: 'commit inside worktree',
+        cwd: repo,
+        mode: 'workspace_write',
+        allowCommands: true,
+        isolateWorktree: true,
+        worktreesDir: wtDir,
+        providers,
+        sessionsDir,
+        healthStore,
+        auditLog,
+      })
+      assert.equal(commitRes.status, 'completed')
+      assert.ok(Array.isArray(commitRes.guardrailWarnings))
+      assert.ok(commitRes.guardrailWarnings.some(w => w.includes('Git HEAD 发生变动')))
+      const persisted = getAgentSession(commitRes.sessionId, { sessionsDir })
+      assert.ok(persisted.guardrailWarnings.some(w => w.includes('Git HEAD 发生变动')))
+
+      // 4. getAgentSession({ includeConversation: true }) returns normalized conversation
+      const withConv = getAgentSession(commitRes.sessionId, { sessionsDir, includeConversation: true })
+      assert.ok(Array.isArray(withConv.conversation))
+      assert.ok(withConv.conversation.some(m => m.role === 'user' && m.text.includes('commit inside worktree')))
+      assert.ok(withConv.conversation.some(m => m.role === 'assistant' && m.toolCalls?.length))
+      assert.ok(withConv.conversation.some(m => m.role === 'tool'))
+    } finally {
+      clearMemorySessionsForTest()
+      fs.rmSync(tmp, { recursive: true, force: true })
+    }
+  })
+
+  it('excludes mid-session __pycache__/*.pyc cleanup from filesModified and fileDiffs while keeping explicit file ops', async () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-netdiff-'))
+    try {
+      const exec = createToolExecutor({ cwd: tmp, mode: 'workspace_write', allowCommands: true })
+      await exec.execute('run_command', { command: 'node -e "require(\'node:fs\').mkdirSync(\'src/__pycache__\', {recursive:true}); require(\'node:fs\').writeFileSync(\'src/__pycache__/a.pyc\', \'bin\')"' })
+      await exec.execute('delete_file', { path: 'src/__pycache__/a.pyc' })
+      await exec.execute('write_file', { path: 'real.txt', content: 'kept\n' })
+
+      assert.deepEqual(exec.getModifiedFiles(), ['real.txt'])
+      assert.deepEqual(exec.getFileDiffs().map(d => d.path), ['real.txt'])
+
+      const convGemini = extractConversation('gemini', [
+        { role: 'user', parts: [{ text: 'go' }] },
+        { role: 'model', parts: [{ functionCall: { name: 'read_file', args: { path: 'a.js' } } }] },
+        { role: 'user', parts: [{ functionResponse: { name: 'read_file', response: { ok: true, output: 'ok' } } }] },
+      ])
+      assert.equal(convGemini.length, 3)
+      assert.equal(convGemini[1].toolCalls[0].name, 'read_file')
+      assert.equal(convGemini[2].role, 'tool')
+
+      // OpenAI extractConversation attaches per-turn reasoning & pairs tool_call_id -> tool name
+      const convOpenAi = extractConversation('openai', [
+        { role: 'user', content: 'inspect file' },
+        { role: 'assistant', content: null, tool_calls: [{ id: 'c1', type: 'function', function: { name: 'read_file', arguments: '{"path":"a.js"}' } }] },
+        { role: 'tool', tool_call_id: 'c1', content: 'console.log(1)' },
+        { role: 'assistant', content: 'All good.' },
+      ], { turnReasonings: ['Need to read a.js first', 'Looks clean'] })
+      assert.equal(convOpenAi[1].reasoning, 'Need to read a.js first')
+      assert.equal(convOpenAi[2].name, 'read_file')
+      assert.equal(convOpenAi[3].reasoning, 'Looks clean')
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true })
+    }
+  })
+
+  it('auto-falls back on turn-1 HTTP 404 model_not_found and supports cross-process cancel flag', async () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-fb404-'))
+    const sessionsDir = path.join(tmp, 'sessions')
+    const healthStore = path.join(tmp, 'health.json')
+    let srv
+    try {
+      let slowHoldResolve = null
+      srv = http.createServer((req, res) => {
+        let body = ''
+        req.on('data', c => { body += c })
+        req.on('end', async () => {
+          const parsed = JSON.parse(body || '{}')
+          if (parsed.model === 'dead-model') {
+            res.writeHead(404, { 'content-type': 'application/json' })
+            res.end(JSON.stringify({ error: { message: 'model is switched off', type: 'not_found_error' } }))
+            return
+          }
+          if (parsed.model === 'healthy-backup') {
+            res.writeHead(200, { 'content-type': 'text/event-stream' })
+            res.write(`data: ${JSON.stringify({ choices: [{ delta: { reasoning_content: 'fallback thought' } }] })}\n\n`)
+            res.write(`data: ${JSON.stringify({ choices: [{ delta: { content: 'Fallback succeeded!' }, finish_reason: 'stop' }], usage: { prompt_tokens: 1200, completion_tokens: 180, prompt_tokens_details: { cached_tokens: 900 } } })}\n\n`)
+            res.write('data: [DONE]\n\n')
+            res.end()
+            return
+          }
+          if (parsed.model === 'cancel-slow') {
+            res.writeHead(200, { 'content-type': 'text/event-stream' })
+            res.write(`data: ${JSON.stringify({ choices: [{ delta: { reasoning_content: 'streaming thought...' } }] })}\n\n`)
+            await new Promise(resolve => {
+              slowHoldResolve = resolve
+              res.on('close', resolve)
+            })
+            try { res.end() } catch {}
+            return
+          }
+          res.writeHead(404)
+          res.end()
+        })
+      })
+      await new Promise(resolve => srv.listen(0, '127.0.0.1', resolve))
+      const baseUrl = `http://127.0.0.1:${srv.address().port}/v1`
+      const providers = [{ id: 'p1', name: 'Mock', protocol: 'openai', baseUrl, apiKey: 'k', models: ['dead-model', 'healthy-backup', 'cancel-slow'] }]
+
+      // 1. Runtime turn-1 404 fallback without prior cooldown
+      const fbRes = await runSupplierAgent({
+        ref: 'p1::dead-model',
+        task: 'check runtime 404 fallback',
+        cwd: '',
+        conversationId: 'conv-scope-1',
+        autoFallback: true,
+        providers,
+        sessionsDir,
+        healthStore,
+      })
+      assert.equal(fbRes.status, 'completed')
+      assert.equal(fbRes.ref, 'p1::healthy-backup')
+      assert.equal(fbRes.fallbackFrom, 'p1::dead-model')
+      assert.equal(fbRes.answer, 'Fallback succeeded!')
+      assert.ok(fbRes.metrics && fbRes.metrics.outputTokens === 180 && fbRes.metrics.cacheHitPct === 75)
+      assert.ok(fbRes.metrics.tokPerSec > 0 && fbRes.metrics.contextTokens === 1380)
+      const det = getAgentSession(fbRes.sessionId, { sessionsDir, includeConversation: true })
+      assert.equal(det.parentConversationId, 'conv-scope-1')
+      assert.equal(det.metrics.cacheHitPct, 75)
+      assert.equal(det.conversation[1].reasoning, 'fallback thought')
+
+      // 2. Cross-process .cancel flag aborts a running worker cleanly
+      const runPromise = runSupplierAgent({
+        ref: 'p1::cancel-slow',
+        task: 'wait until cancelled by flag',
+        sessionId: 'sa_canceltest',
+        cwd: '',
+        autoFallback: false,
+        providers,
+        sessionsDir,
+        healthStore,
+      })
+      await new Promise(resolve => setTimeout(resolve, 450))
+      const liveSnap = getAgentSession('sa_canceltest', { sessionsDir, includeConversation: true })
+      assert.equal(liveSnap.status, 'running')
+      assert.ok(liveSnap.live && liveSnap.live.thinking.includes('streaming thought'))
+      fs.writeFileSync(path.join(sessionsDir, 'sa_canceltest.cancel'), String(Date.now()), 'utf8')
+      const cancelOut = await runPromise
+      assert.equal(cancelOut.status, 'cancelled')
+      slowHoldResolve?.()
+    } finally {
+      clearMemorySessionsForTest()
+      if (srv) await new Promise(resolve => srv.close(resolve))
       fs.rmSync(tmp, { recursive: true, force: true })
     }
   })

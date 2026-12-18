@@ -96,6 +96,7 @@ const TOOLS = [
         allowWeb: { type: 'boolean', description: '是否启用联网工具 web_search 与 web_fetch（默认 true）。' },
         allowExternalPaths: { type: 'boolean', description: '是否允许跨工作区读写全盘文件（省略时自动跟随主会话 Turbo/跨目录权限）。' },
         mcpServers: { type: 'array', items: { type: 'string' }, description: '可选：挂载给该子 Agent 的外部 MCP 服务名或别名列表（如 ["labview"]、["labview","mnemon"] 或 ["*"]；传 [] 禁用；省略时继承控制台默认配置）。' },
+        autoFallback: { type: 'boolean', description: '所选模型处于冷却或首轮不可用（404/429/503）时是否自动降级到健康备选模型（默认 true）。' },
         reasoning: { type: 'string', enum: ['', 'off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'], description: '可选推理强度。' },
         system: { type: 'string', description: '可选覆盖默认系统提示词。' },
         maxTurns: { type: 'integer', description: '最大工具调用轮次（1-100，默认 30）。' },
@@ -235,6 +236,12 @@ const TOOLS = [
   {
     name: 'supplier_app_session_discard',
     description: 'Internal console worktree discard.',
+    inputSchema: { type: 'object', properties: { sessionId: { type: 'string' } }, required: ['sessionId'] },
+    _meta: APP_ONLY_META,
+  },
+  {
+    name: 'supplier_app_session_cancel',
+    description: 'Internal console worker cancel.',
     inputSchema: { type: 'object', properties: { sessionId: { type: 'string' } }, required: ['sessionId'] },
     _meta: APP_ONLY_META,
   },
@@ -383,7 +390,7 @@ async function callTool(name, args = {}, { onProgress } = {}) {
     return { ok: true, health: resetHealth(String(args.ref || ''), healthStore) }
   }
   if (name === 'supplier_app_session_detail') {
-    const session = getAgentSession(String(args.sessionId || ''))
+    const session = getAgentSession(String(args.sessionId || ''), { includeConversation: true })
     return { ok: Boolean(session), session }
   }
   if (name === 'supplier_app_session_merge') {
@@ -394,6 +401,9 @@ async function callTool(name, args = {}, { onProgress } = {}) {
   }
   if (name === 'supplier_app_session_discard') {
     return mergeSupplierAgentWorktree(String(args.sessionId || ''), { discard: true })
+  }
+  if (name === 'supplier_app_session_cancel') {
+    return cancelSupplierAgent(String(args.sessionId || ''))
   }
   if (name === 'supplier_list_models') {
     const healthMap = loadHealthStore(healthStore)
@@ -502,6 +512,7 @@ async function callTool(name, args = {}, { onProgress } = {}) {
     return runSupplierAgent({
       ...args,
       allowExternalPaths: typeof args.allowExternalPaths === 'boolean' ? args.allowExternalPaths : undefined,
+      autoFallback: args.autoFallback !== false,
       includeReasoning: Boolean(args.includeReasoning),
       providers,
       onProgress,

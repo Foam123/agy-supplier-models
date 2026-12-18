@@ -270,6 +270,7 @@ describe('mcp.mjs stdio MCP server end-to-end (v1.5.0)', () => {
 
     const list = await client.request('tools/list')
     assert.deepEqual(list.result.tools.map(t => t.name), [
+      'supplier_open_console',
       'supplier_list_models',
       'supplier_ask',
       'supplier_parallel',
@@ -280,6 +281,14 @@ describe('mcp.mjs stdio MCP server end-to-end (v1.5.0)', () => {
       'supplier_agent_wait',
       'supplier_agent_merge',
       'supplier_agent_cancel',
+      'supplier_app_status',
+      'supplier_app_mix',
+      'supplier_app_probe',
+      'supplier_app_health_reset',
+      'supplier_app_session_detail',
+      'supplier_app_session_merge',
+      'supplier_app_session_discard',
+      'supplier_app_session_cancel',
     ])
 
     // Default slim output omits reasoning string but returns reasoningChars
@@ -448,8 +457,8 @@ describe('mcp.mjs stdio MCP server end-to-end (v1.5.0)', () => {
     assert.equal(mergeA.cleaned, true)
     assert.equal(mergeB.ok, true)
     assert.equal(mergeB.cleaned, true)
-    assert.equal(fs.readFileSync(path.join(gitRepo, 'a.js'), 'utf8'), 'exports.a = 11;\n')
-    assert.equal(fs.readFileSync(path.join(gitRepo, 'b.js'), 'utf8'), 'exports.b = 22;\n')
+    assert.equal(fs.readFileSync(path.join(gitRepo, 'a.js'), 'utf8').replace(/\r\n/g, '\n'), 'exports.a = 11;\n')
+    assert.equal(fs.readFileSync(path.join(gitRepo, 'b.js'), 'utf8').replace(/\r\n/g, '\n'), 'exports.b = 22;\n')
     assert.equal(fs.existsSync(aJson.worktreePath), false)
     assert.equal(fs.existsSync(bJson.worktreePath), false)
 

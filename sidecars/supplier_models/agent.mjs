@@ -4,9 +4,147 @@ import { homedir } from 'node:os'
 import path from 'node:path'
 import { createToolExecutor } from './agent_tools.mjs'
 import { defaultHealthStore, isCoolingDown, pickFallbackModel, recordFailure, recordSuccess } from './health.mjs'
-import { loadActiveWorkspace, loadMixConfig, resolveEffectivePermissions } from './mix_settings.mjs'
-import { loadCatalog, redactText, resolveModelRef, streamTurnWithTools } from './provider.mjs'
-import { applyWorktreeChanges, createIsolatedWorktree, removeIsolatedWorktree } from './worktree.mjs'
+import { loadActiveConversation, loadActiveWorkspace, loadMixConfig, normalizeConversationId, resolveEffectivePermissions } from './mix_settings.mjs'
+import { inferContextWindow, loadCatalog, redactText, resolveModelRef, streamTurnWithTools } from './provider.mjs'
+import { applyWorktreeChanges, createIsolatedWorktree, isTransientArtifactPath, removeIsolatedWorktree, runGit } from './worktree.mjs'
+
+export const ESCALATION_PROTOCOL_SUFFIX = [
+  '',
+  '[Orchestrator 协作与防断流规范]',
+  '1. 大文件分步写入：若需新建超过 250 行的长文件（如完整单页 HTML/SVG 动画或大型源码），严禁在单次 write 工具调用里一次性输出数万字符（会触发网关流超时断连）；必须先用 write 写入基础骨架（控制在 180 行内），再用 edit 工具分 2～3 步依次填入样式、图形与交互脚本。',
+  '2. 遇难自动退回：若遇到同一编译/测试报错连续尝试 2 次仍未解决、实际代码结构与假设严重冲突、或缺少关键权限，请立即停止盲改，保持代码干净，在最终回复首行输出 `[ESCALATE_TO_MAIN]` 并简述卡点，交回主脑模型接手。',
+  '3. 需求歧义反问确认：若并非技术卡死，而是遇到关键需求歧义、破坏性变更或方案二选一需要主脑拍板，切勿盲猜硬改；请保持代码干净，在最终回复首行输出 `[ASK_MAIN]`，简洁列出待确认问题、备选方案与你的推荐项，等待主脑带原会话回复后继续执行。',
+  '4. 闭环优先防内耗：优先推进核心功能实现、构建验证、自动化测试与临时文件清理闭环；文档中的单文件行数上限等属于软性参考，切勿为了凑行数或微调非关键排版反复编辑已成型文件而耗尽执行时长。',
+].join('\n')
+
+export const REVIEW_PROTOCOL_RUBRIC = [
+  '',
+  '[代码审查标准（只看不改）]',
+  '1. 只审查本次改动及其直接上下文：提出疑点前先核对项目里的调用方、设计取舍、文档与已有检查，勿凭空猜测或报纯代码风格问题。',
+  '2. 仅输出真实可触发的问题，按 [高/中/低] 分级，每条写明「文件:行号 + 怎么发生 + 后果/同类位置」，同源问题合并为一条；若未发现问题请明确写“没有发现问题”。',
+  '3. 严格保持只读：不得修改文件、不得执行 git commit / checkout / reset。',
+].join('\n')
+
+export const AUTO_CONTINUE_PROMPT = '刚才上游流式连接中断（可能是单次输出过长触发网关截断）。请基于当前会话已保存的上下文接着上一步继续完成剩余任务；若需写入体积较大的文件（如长 HTML/SVG/长源码），请先用 write 写入基础骨架，再用 edit 工具分 2~3 次分段补全，避免单次超长输出再次断流。'
+const MAX_AUTO_CONTINUES = 3
+const DEFAULT_RETRY_BACKOFFS_MS = Object.freeze([2500, 6000, 12000])
+
+export function isAgentFallbackEligible(errorText) {
+  return /\b(?:404|429|500|502|503|504)\b|not_found_error|model_not_found|unrecognized_model|switched off|is not served|no_available_account|冷却|rate[ _-]?limit|overloaded/i.test(String(errorText || ''))
+}
+
+function cancelFlagPath(sessionsDir, sessionId) {
+  const clean = String(sessionId || '').trim()
+  if (!/^[a-zA-Z0-9_-]{3,80}$/.test(clean)) return null
+  return path.join(sessionsDir, `${clean}.cancel`)
+}
+
+function clearCancelFlag(sessionsDir, sessionId) {
+  const flag = cancelFlagPath(sessionsDir, sessionId)
+  if (flag && existsSync(flag)) {
+    try { unlinkSync(flag) } catch {}
+  }
+}
+
+export function isRecoverableStreamDrop(errorText) {
+  const msg = String(errorText || '')
+  if (!msg) return false
+  if (/\b40[1234]\b|payment required|invalid.*api[-_ ]?key|unrecognized_model|model_not_found/i.test(msg)) {
+    return false
+  }
+  return /finish_reason:\s*(?:error|length)|connection error|network error|stream.*(?:closed|aborted|error|premature)|terminated|socket hang up|ECONNRESET|ETIMEDOUT|EPIPE|fetch failed|502\b|503\b|504\b|overloaded/i.test(msg)
+}
+
+function sleepWithAbort(ms, signal) {
+  if (!ms || ms <= 0) return Promise.resolve()
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) return reject(signal.reason || new Error('Aborted'))
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort)
+      resolve()
+    }, ms)
+    timer.unref?.()
+    const onAbort = () => {
+      clearTimeout(timer)
+      reject(signal.reason || new Error('Aborted'))
+    }
+    signal?.addEventListener('abort', onAbort, { once: true })
+  })
+}
+
+function normalizeAuditPath(p) {
+  const s = String(p || '').replace(/^"|"$/g, '').trim()
+  return process.platform === 'win32' ? s.replace(/\//g, '\\').toLowerCase() : s
+}
+
+export async function captureWorkspaceSnapshot(cwd, { includeFiles = true } = {}) {
+  const dir = String(cwd || '').trim()
+  if (!dir || !existsSync(dir)) return { skipped: true }
+  const probe = await runGit(['-C', dir, 'rev-parse', '--is-inside-work-tree'], { timeoutMs: 8000 })
+  if (!probe.ok || probe.stdout.trim() !== 'true') {
+    if (probe.code === 'TIMEOUT') return { skipped: false, failed: true, includeFiles, head: '', files: new Map() }
+    return { skipped: true }
+  }
+  const headRes = await runGit(['-C', dir, 'rev-parse', 'HEAD'], { timeoutMs: 8000 })
+  if (!headRes.ok) {
+    if (headRes.code === 'TIMEOUT') return { skipped: false, failed: true, includeFiles, head: '', files: new Map() }
+    return { skipped: false, failed: false, includeFiles, head: '', files: new Map() }
+  }
+  const head = headRes.stdout.trim()
+  const files = new Map()
+  if (includeFiles) {
+    const statusRes = await runGit(['-C', dir, 'status', '--porcelain=v1', '-uall'], { timeoutMs: 10000 })
+    if (!statusRes.ok) {
+      return { skipped: false, failed: true, includeFiles, head, files }
+    }
+    for (const rawLine of statusRes.stdout.split(/\r?\n/)) {
+      if (!rawLine || rawLine.length < 4) continue
+      const xy = rawLine.slice(0, 2)
+      let rel = rawLine.slice(3).trim()
+      if (rel.includes(' -> ')) rel = rel.split(' -> ').pop().trim()
+      rel = rel.replace(/^"|"$/g, '')
+      if (!rel) continue
+      let sig = xy
+      try {
+        const st = statSync(path.join(dir, rel))
+        sig = `${xy}|${st.size}|${Math.round(st.mtimeMs)}`
+      } catch {
+        sig = `${xy}|missing`
+      }
+      files.set(rel, sig)
+    }
+  }
+  return { skipped: false, failed: false, includeFiles, head, files }
+}
+
+export function diffWorkspaceSnapshots(beforeSnap, afterSnap) {
+  if (!beforeSnap || beforeSnap.skipped || !afterSnap || afterSnap.skipped) {
+    return { skipped: true, snapshotFailed: false, headChanged: false, beforeHead: '', afterHead: '', changedFiles: [] }
+  }
+  if (beforeSnap.failed || afterSnap.failed) {
+    return {
+      skipped: false,
+      snapshotFailed: true,
+      headChanged: false,
+      beforeHead: beforeSnap.head || '',
+      afterHead: afterSnap.head || '',
+      changedFiles: [],
+    }
+  }
+  const beforeHead = beforeSnap.head || ''
+  const afterHead = afterSnap.head || ''
+  const headChanged = Boolean(beforeHead && afterHead && beforeHead !== afterHead)
+  const changedFiles = []
+  if (beforeSnap.includeFiles && afterSnap.includeFiles) {
+    const allPaths = new Set([...beforeSnap.files.keys(), ...afterSnap.files.keys()])
+    for (const rel of allPaths) {
+      if (beforeSnap.files.get(rel) !== afterSnap.files.get(rel)) {
+        changedFiles.push(rel)
+      }
+    }
+  }
+  return { skipped: false, snapshotFailed: false, headChanged, beforeHead, afterHead, changedFiles }
+}
 
 const MAX_SESSIONS = 30
 const sessions = new Map()
@@ -96,6 +234,7 @@ function persistSession(session, sessionsDir = defaultSessionsDir()) {
       id: session.id,
       ref: session.ref,
       role: session.role || '',
+      ...(session.parentConversationId ? { parentConversationId: session.parentConversationId } : {}),
       fallbackFrom: session.fallbackFrom || '',
       protocol: session.protocol,
       cwd: session.cwd,
@@ -107,13 +246,17 @@ function persistSession(session, sessionsDir = defaultSessionsDir()) {
       reasoning: session.reasoning,
       system: session.system,
       protocolMessages: session.protocolMessages,
+      ...(Array.isArray(session.turnReasonings) && session.turnReasonings.length ? { turnReasonings: session.turnReasonings } : {}),
       toolTrace: session.toolTrace,
       filesModified: mergedFilesModified(session),
       fileDiffs: mergedFileDiffs(session),
+      ...(Array.isArray(session.guardrailWarnings) && session.guardrailWarnings.length ? { guardrailWarnings: session.guardrailWarnings } : {}),
       status: session.status,
       currentTurn: session.currentTurn || 0,
       maxTurns: session.maxTurns || 30,
       lastTool: session.lastTool || '',
+      live: session.status === 'running' ? (session.live || null) : null,
+      ...(session.metrics ? { metrics: session.metrics } : {}),
       worktree: session.worktree || null,
       lastAnswer: session.lastAnswer,
       lastError: session.lastError,
@@ -173,6 +316,7 @@ function hydrateSession(sessionId, { sessionsDir = defaultSessionsDir(), provide
     id: raw.id || id,
     ref: raw.ref,
     role: String(raw.role || ''),
+    parentConversationId: normalizeConversationId(raw.parentConversationId),
     fallbackFrom: String(raw.fallbackFrom || ''),
     protocol: provider.protocol,
     provider,
@@ -186,13 +330,17 @@ function hydrateSession(sessionId, { sessionsDir = defaultSessionsDir(), provide
     system: String(raw.system || ''),
     executor,
     protocolMessages: Array.isArray(raw.protocolMessages) ? raw.protocolMessages : [],
+    turnReasonings: Array.isArray(raw.turnReasonings) ? raw.turnReasonings : [],
     toolTrace: Array.isArray(raw.toolTrace) ? raw.toolTrace : [],
     persistedFilesModified: Array.isArray(raw.filesModified) ? raw.filesModified : [],
     persistedFileDiffs: Array.isArray(raw.fileDiffs) ? raw.fileDiffs : [],
+    guardrailWarnings: Array.isArray(raw.guardrailWarnings) ? raw.guardrailWarnings : [],
     status: raw.status || 'completed',
     currentTurn: Number(raw.currentTurn) || 0,
     maxTurns: Number(raw.maxTurns) || 30,
     lastTool: String(raw.lastTool || ''),
+    live: raw.live && typeof raw.live === 'object' ? raw.live : null,
+    metrics: raw.metrics && typeof raw.metrics === 'object' ? raw.metrics : null,
     worktree: raw.worktree && typeof raw.worktree === 'object' ? raw.worktree : null,
     lastAnswer: String(raw.lastAnswer || ''),
     lastError: String(raw.lastError || ''),
@@ -238,6 +386,9 @@ function buildDefaultSystem({ cwd, hasWorkspace, mode, allowCommands, allowWeb, 
   }
   lines.push('Use the provided tools directly instead of guessing. Never fabricate file paths, webpage contents, or command output.')
   lines.push('When finished, respond concisely with concrete findings, changes made, and verification evidence.')
+  if (hasWorkspace && mode === 'workspace_write') {
+    lines.push(ESCALATION_PROTOCOL_SUFFIX)
+  }
   return lines.join('\n')
 }
 
@@ -340,26 +491,200 @@ async function executeLoop(session, {
   healthStore = defaultHealthStore(),
   sessionsDir = defaultSessionsDir(),
   controller: externalController,
+  retryBackoffsMs = DEFAULT_RETRY_BACKOFFS_MS,
+  maxAutoContinues = MAX_AUTO_CONTINUES,
 } = {}) {
   const startedAt = Date.now()
-  const turnLimit = Math.max(1, Math.min(100, Math.floor(Number(maxTurns) || 30)))
+  let turnLimit = Math.max(1, Math.min(100, Math.floor(Number(maxTurns) || 30)))
   const deadlineMs = Math.max(5000, Math.min(3_600_000, Math.floor(Number(timeoutMs) || 300_000)))
   const controller = externalController || new AbortController()
   const timer = setTimeout(() => controller.abort(new Error(`子 Agent 运行超时（${Math.round(deadlineMs / 1000)} 秒）`)), deadlineMs)
   const reasoningParts = []
   let turnsUsed = 0
   let lastText = ''
+  let autoContinueCount = 0
+  const retryLimit = Math.max(0, Math.min(5, Math.floor(Number(maxAutoContinues) ?? MAX_AUTO_CONTINUES)))
+  const backoffs = Array.isArray(retryBackoffsMs) && retryBackoffsMs.length ? retryBackoffsMs : DEFAULT_RETRY_BACKOFFS_MS
+
+  const prevMetrics = session.metrics && typeof session.metrics === 'object' ? session.metrics : null
+  let sumInputTokens = Number(prevMetrics?.inputTokens) || 0
+  let sumOutputTokens = Number(prevMetrics?.outputTokens) || 0
+  let sumCachedTokens = Number(prevMetrics?.cachedTokens) || 0
+  let sumReasoningTokens = Number(prevMetrics?.reasoningTokens) || 0
+  let lastInputTokens = Number(prevMetrics?.lastInputTokens) || 0
+  let lastOutputTokens = Number(prevMetrics?.lastOutputTokens) || 0
+  let knownCacheInputTokens = Number(prevMetrics?.knownCacheInputTokens)
+    || (prevMetrics && prevMetrics.cacheHitPct != null ? sumInputTokens : 0)
+  let totalGenMs = Number(prevMetrics?.genMs) || 0
+  let hasUsage = Boolean(prevMetrics)
+  let turnCallStartAt = 0
+  let turnFirstTokenAt = 0
+
+  const beginModelCall = () => {
+    turnCallStartAt = Date.now()
+    turnFirstTokenAt = 0
+  }
+  const markFirstToken = () => {
+    if (turnCallStartAt && !turnFirstTokenAt) turnFirstTokenAt = Date.now()
+  }
+  const endModelCall = () => {
+    if (turnCallStartAt) {
+      const base = turnFirstTokenAt || turnCallStartAt
+      totalGenMs += Math.max(1, Date.now() - base)
+      turnCallStartAt = 0
+      turnFirstTokenAt = 0
+    }
+  }
+  const buildMetrics = () => {
+    if (!hasUsage) return null
+    const modelName = session.provider?.model || String(session.ref || '').split('::').slice(1).join('::')
+    const contextWindow = inferContextWindow(session.provider, modelName)
+    const contextTokens = lastInputTokens + lastOutputTokens
+    const contextPct = contextWindow > 0 && contextTokens > 0
+      ? Math.round((contextTokens / contextWindow) * 1000) / 10
+      : 0
+    const cacheHitPct = knownCacheInputTokens > 0
+      ? Math.min(100, Math.round((sumCachedTokens / knownCacheInputTokens) * 1000) / 10)
+      : null
+    const liveTurnMs = turnCallStartAt ? Math.max(1, Date.now() - (turnFirstTokenAt || turnCallStartAt)) : 0
+    const effectiveGenMs = Math.max(1, totalGenMs + liveTurnMs)
+    const tokPerSec = sumOutputTokens > 0
+      ? Math.round((sumOutputTokens / Math.max(0.05, effectiveGenMs / 1000)) * 10) / 10
+      : 0
+    return {
+      inputTokens: sumInputTokens,
+      outputTokens: sumOutputTokens,
+      cachedTokens: sumCachedTokens,
+      reasoningTokens: sumReasoningTokens,
+      lastInputTokens,
+      lastOutputTokens,
+      knownCacheInputTokens,
+      contextTokens,
+      contextWindow,
+      contextPct,
+      cacheHitPct,
+      tokPerSec,
+      genMs: effectiveGenMs,
+    }
+  }
+  const recordUsage = u => {
+    if (!u || typeof u !== 'object') return
+    hasUsage = true
+    const inp = Number(u.inputTokens) || 0
+    const out = Number(u.outputTokens) || 0
+    const cached = Number(u.cachedTokens) || 0
+    const reas = Number(u.reasoningTokens) || 0
+    sumInputTokens += inp
+    sumOutputTokens += out
+    sumCachedTokens += cached
+    sumReasoningTokens += reas
+    if (!u.cacheUnknown) knownCacheInputTokens += inp
+    if (inp > 0) lastInputTokens = inp
+    if (out > 0) lastOutputTokens = out
+    session.metrics = buildMetrics()
+  }
+
+  const auditFiles = Boolean(session.cwd) && (session.mode !== 'workspace_write' || Boolean(session.worktree))
+  const beforeSnap = session.cwd
+    ? await captureWorkspaceSnapshot(session.cwd, { includeFiles: auditFiles }).catch(() => ({ skipped: false, failed: true, includeFiles: auditFiles, head: '', files: new Map() }))
+    : { skipped: true }
+
+  const runWorkspaceAudit = async () => {
+    if (!beforeSnap || beforeSnap.skipped || !session.cwd) return
+    const afterSnap = await captureWorkspaceSnapshot(session.cwd, { includeFiles: auditFiles }).catch(() => ({ skipped: false, failed: true, includeFiles: auditFiles, head: '', files: new Map() }))
+    const snapDiff = diffWorkspaceSnapshots(beforeSnap, afterSnap)
+    if (snapDiff.skipped) return
+    const warnings = []
+    if (snapDiff.snapshotFailed) {
+      warnings.push('工作区快照采集异常，无法完整核验文件变更')
+    }
+    if (snapDiff.headChanged) {
+      warnings.push(`工作区 Git HEAD 发生变动 (${snapDiff.beforeHead.slice(0, 8)} → ${snapDiff.afterHead.slice(0, 8)})`)
+    }
+    const meaningfulChanges = snapDiff.changedFiles.filter(f => !isTransientArtifactPath(f))
+    if (session.mode !== 'workspace_write' && meaningfulChanges.length > 0) {
+      warnings.push(`只读模式下工作区文件发生变动: ${meaningfulChanges.slice(0, 12).join(', ')}`)
+    } else if (session.mode === 'workspace_write' && Boolean(session.worktree) && meaningfulChanges.length > 0) {
+      if (!Array.isArray(session.persistedFilesModified)) session.persistedFilesModified = []
+      const existing = new Set(mergedFilesModified(session).map(normalizeAuditPath))
+      for (const f of meaningfulChanges) {
+        const nf = normalizeAuditPath(f)
+        if (!existing.has(nf)) {
+          session.persistedFilesModified.push(f)
+          existing.add(nf)
+        }
+      }
+    }
+    if (warnings.length > 0) {
+      const merged = Array.isArray(session.guardrailWarnings) ? [...session.guardrailWarnings] : []
+      for (const w of warnings) {
+        if (!merged.includes(w)) merged.push(w)
+      }
+      session.guardrailWarnings = merged
+    }
+  }
 
   session.status = 'running'
   session.maxTurns = turnLimit
   session.currentTurn = 0
+  session.live = {
+    turn: 1,
+    phase: 'connecting',
+    thinking: '',
+    text: '',
+    toolName: '',
+    toolArgsChars: 0,
+    activeTools: [],
+    startedAt,
+    updatedAt: Date.now(),
+  }
   session.updatedAt = Date.now()
+  clearCancelFlag(sessionsDir, session.id)
   persistSession(session, sessionsDir)
 
-  const runToolCall = async (tc, turn) => {
+  let livePersistTimer = null
+  const flushLivePersist = () => {
+    if (livePersistTimer) {
+      clearTimeout(livePersistTimer)
+      livePersistTimer = null
+    }
+    session.updatedAt = Date.now()
+    if (session.live) session.live.updatedAt = session.updatedAt
+    persistSession(session, sessionsDir)
+  }
+  const scheduleLivePersist = () => {
+    if (livePersistTimer) return
+    livePersistTimer = setTimeout(() => {
+      livePersistTimer = null
+      if (session.status !== 'running') return
+      session.updatedAt = Date.now()
+      if (session.live) session.live.updatedAt = session.updatedAt
+      persistSession(session, sessionsDir)
+    }, 320)
+    livePersistTimer.unref?.()
+  }
+
+  const cancelPollTimer = setInterval(() => {
+    if (controller.signal.aborted) return
+    const flag = cancelFlagPath(sessionsDir, session.id)
+    if (flag && existsSync(flag)) {
+      clearCancelFlag(sessionsDir, session.id)
+      controller.abort(new Error('用户在对话抽屉中取消了子任务'))
+    }
+  }, 400)
+  cancelPollTimer.unref?.()
+
+  const runToolCall = async (tc, turn, activeSlot = null) => {
     const isMalformedRaw = tc.arguments && typeof tc.arguments === 'object' && '_raw' in tc.arguments && Object.keys(tc.arguments).length === 1
     if (isMalformedRaw) {
       const output = `Error: invalid or truncated JSON arguments for tool "${tc.name}". Please retry with valid JSON.`
+      if (activeSlot) {
+        activeSlot.status = 'error'
+        activeSlot.ms = 0
+        activeSlot.summary = '参数JSON无效'
+        activeSlot.outputPreview = output.slice(0, 600)
+        flushLivePersist()
+      }
       return {
         entry: { turn, tool: tc.name, args: tc.arguments, ok: false, ms: 0, summary: '参数JSON无效' },
         toolResult: { id: tc.id, name: tc.name, ok: false, output },
@@ -367,13 +692,21 @@ async function executeLoop(session, {
     }
     const t0 = Date.now()
     const result = await session.executor.execute(tc.name, tc.arguments)
+    const elapsedMs = Date.now() - t0
+    if (activeSlot) {
+      activeSlot.status = result.ok ? 'ok' : 'error'
+      activeSlot.ms = elapsedMs
+      activeSlot.summary = result.summary || ''
+      activeSlot.outputPreview = String(result.output || '').slice(0, 800)
+      flushLivePersist()
+    }
     return {
       entry: {
         turn,
         tool: tc.name,
         args: tc.arguments,
         ok: result.ok,
-        ms: Date.now() - t0,
+        ms: elapsedMs,
         summary: result.summary,
       },
       toolResult: { id: tc.id, name: tc.name, ok: result.ok, output: result.output },
@@ -384,35 +717,155 @@ async function executeLoop(session, {
     for (let turn = 1; turn <= turnLimit; turn++) {
       turnsUsed = turn
       session.currentTurn = turn
-      session.updatedAt = Date.now()
-      persistSession(session, sessionsDir)
+      session.live = {
+        turn,
+        phase: 'connecting',
+        thinking: '',
+        text: '',
+        toolName: '',
+        toolArgsChars: 0,
+        activeTools: [],
+        startedAt,
+        updatedAt: Date.now(),
+      }
+      flushLivePersist()
       if (turn > 1) compactProtocolToolOutputs(session.protocol, session.protocolMessages)
       onProgress?.({ progress: turn, total: turnLimit, message: `第 ${turn}/${turnLimit} 轮：请求 ${session.ref}` })
       const turnStart = Date.now()
-      const res = await streamTurnWithTools({
-        ref: session.provider,
-        messages: session.protocolMessages,
-        system: session.system,
-        reasoning: session.reasoning,
-        tools: session.executor.definitions,
-        signal: controller.signal,
-        idleTimeoutMs: Math.min(120_000, deadlineMs),
-        providers,
-      })
+      let res
+      while (true) {
+        session.live.phase = 'connecting'
+        session.live.thinking = ''
+        session.live.text = ''
+        session.live.toolName = ''
+        session.live.toolArgsChars = 0
+        try {
+          beginModelCall()
+          res = await streamTurnWithTools({
+            ref: session.provider,
+            messages: session.protocolMessages,
+            system: session.system,
+            reasoning: session.reasoning,
+            tools: session.executor.definitions,
+            signal: controller.signal,
+            idleTimeoutMs: Math.min(120_000, deadlineMs),
+            providers,
+            onUsage: u => {
+              recordUsage(u)
+              scheduleLivePersist()
+            },
+            onReasoning: chunk => {
+              if (!chunk || !session.live) return
+              markFirstToken()
+              session.live.phase = 'thinking'
+              if (session.live.thinking.length < 16_000) {
+                session.live.thinking += chunk
+              }
+              scheduleLivePersist()
+            },
+            onDelta: chunk => {
+              if (!chunk || !session.live) return
+              markFirstToken()
+              session.live.phase = 'responding'
+              if (session.live.text.length < 32_000) {
+                session.live.text += chunk
+              }
+              scheduleLivePersist()
+            },
+            onToolDelta: info => {
+              if (!info?.name || !session.live) return
+              markFirstToken()
+              session.live.phase = 'tool_args'
+              session.live.toolName = info.name
+              session.live.toolArgsChars = Number(info.argsChars) || 0
+              scheduleLivePersist()
+            },
+          })
+          endModelCall()
+          if (hasUsage) session.metrics = buildMetrics()
+          break
+        } catch (turnErr) {
+          endModelCall()
+          if (hasUsage) session.metrics = buildMetrics()
+          const errMsg = redactText(turnErr?.message || turnErr || '', providers)
+          if (
+            turn === 1
+            && session.toolTrace.length === 0
+            && session.autoFallback
+            && !session.fallbackFrom
+            && !controller.signal.aborted
+            && isAgentFallbackEligible(errMsg)
+          ) {
+            recordFailure(session.ref, errMsg, healthStore)
+            const fb = pickFallbackModel(session.ref, providers, { storePath: healthStore })
+            if (fb && fb.ref !== session.ref) {
+              session.fallbackFrom = session.ref
+              session.provider = fb
+              session.ref = fb.ref
+              if (session.protocol !== fb.protocol) {
+                session.protocol = fb.protocol
+                session.protocolMessages = []
+                if (session.initialTask) {
+                  appendUserMessageToProtocol(session.protocol, session.protocolMessages, session.initialTask)
+                }
+              }
+              onProgress?.({
+                progress: turn,
+                total: turnLimit,
+                message: `模型 ${session.fallbackFrom} 不可用，已自动降级为 ${session.ref} 重试`,
+              })
+              flushLivePersist()
+              continue
+            }
+          }
+          if (controller.signal.aborted || !isRecoverableStreamDrop(errMsg) || autoContinueCount >= retryLimit) {
+            throw turnErr
+          }
+          const delayMs = backoffs[Math.min(autoContinueCount, backoffs.length - 1)]
+          autoContinueCount++
+          onProgress?.({
+            progress: turn,
+            total: turnLimit,
+            message: `第 ${turn}/${turnLimit} 轮遇到可恢复流式中断，${Math.round(delayMs / 1000)}s 后第 ${autoContinueCount}/${retryLimit} 次自动续跑`,
+          })
+          await sleepWithAbort(delayMs, controller.signal)
+        }
+      }
       recordSuccess(session.ref, Date.now() - turnStart, healthStore)
+      if (!Array.isArray(session.turnReasonings)) session.turnReasonings = []
+      session.turnReasonings.push(String(res.reasoning || '').slice(0, 16_000))
       if (res.reasoning) reasoningParts.push(res.reasoning)
       if (res.text) lastText = res.text
 
-      if (['length', 'max_tokens', 'MAX_TOKENS', 'max_output_tokens'].includes(res.finishReason) && res.toolCalls.length > 0) {
+      const isLengthTruncated = ['length', 'max_tokens', 'MAX_TOKENS', 'max_output_tokens'].includes(res.finishReason)
+      if (isLengthTruncated && res.toolCalls.length > 0) {
         throw new Error('供应商达到长度限制，未完成工具调用，已中止以防写入残缺内容。')
+      }
+
+      if (!res.toolCalls.length && isLengthTruncated && autoContinueCount < retryLimit && !controller.signal.aborted) {
+        appendAssistantFinal(session, res)
+        appendUserMessageToProtocol(session.protocol, session.protocolMessages, AUTO_CONTINUE_PROMPT)
+        autoContinueCount++
+        if (turn >= turnLimit && turnLimit < 100) {
+          turnLimit++
+          session.maxTurns = turnLimit
+        }
+        onProgress?.({
+          progress: turn,
+          total: turnLimit,
+          message: `第 ${turn}/${turnLimit} 轮输出触发长度截断，正在同会话第 ${autoContinueCount}/${retryLimit} 次自动续写`,
+        })
+        flushLivePersist()
+        continue
       }
 
       if (!res.toolCalls.length) {
         appendAssistantFinal(session, res)
+        await runWorkspaceAudit()
         session.status = 'completed'
+        session.live = null
         session.lastAnswer = res.text
-        session.updatedAt = Date.now()
-        persistSession(session, sessionsDir)
+        flushLivePersist()
         const fullReasoning = reasoningParts.join('\n\n')
         return {
           sessionId: session.id,
@@ -427,18 +880,47 @@ async function executeLoop(session, {
           filesModified: mergedFilesModified(session),
           fileDiffs: mergedFileDiffs(session),
           toolTrace: session.toolTrace,
+          ...(session.metrics ? { metrics: session.metrics } : {}),
+          ...(session.guardrailWarnings?.length ? { guardrailWarnings: session.guardrailWarnings } : {}),
+          ...(autoContinueCount > 0 ? { autoContinues: autoContinueCount } : {}),
           ...(session.worktree ? { isolated: true, worktreePath: session.worktree.worktreePath, worktreeStatus: session.worktree.status } : {}),
           ms: Date.now() - startedAt,
         }
       }
 
+      const activeTools = res.toolCalls.map((tc, idx) => ({
+        id: tc.id || `t_${turn}_${idx}`,
+        name: tc.name,
+        args: JSON.stringify(tc.arguments || {}).slice(0, 600),
+        status: 'running',
+        ms: 0,
+        summary: '',
+        outputPreview: '',
+      }))
+      session.live = {
+        turn,
+        phase: 'running_tool',
+        thinking: String(res.reasoning || '').slice(0, 16_000),
+        text: String(res.text || '').slice(0, 16_000),
+        toolName: res.toolCalls[0]?.name || '',
+        toolArgsChars: 0,
+        activeTools,
+        startedAt,
+        updatedAt: Date.now(),
+      }
+      session.lastTool = res.toolCalls[0]?.name || session.lastTool
+      flushLivePersist()
+
       const canParallelReadOnly = res.toolCalls.length > 1 && res.toolCalls.every(tc => READ_ONLY_TOOLS.has(tc.name))
       const outcomes = canParallelReadOnly
-        ? await Promise.all(res.toolCalls.map(tc => runToolCall(tc, turn)))
+        ? await Promise.all(res.toolCalls.map((tc, idx) => runToolCall(tc, turn, activeTools[idx])))
         : []
       if (!canParallelReadOnly) {
-        for (const tc of res.toolCalls) {
-          outcomes.push(await runToolCall(tc, turn))
+        for (let idx = 0; idx < res.toolCalls.length; idx++) {
+          const tc = res.toolCalls[idx]
+          session.lastTool = tc.name
+          if (session.live) session.live.toolName = tc.name
+          outcomes.push(await runToolCall(tc, turn, activeTools[idx]))
         }
       }
 
@@ -452,14 +934,14 @@ async function executeLoop(session, {
         onProgress?.({ progress: turn, total: turnLimit, message: `第 ${turn}/${turnLimit} 轮：完成 ${tc.name} (${entry.summary})` })
       }
       appendToolRoundToProtocol(session.protocol, session.protocolMessages, res, toolResults)
-      session.updatedAt = Date.now()
-      persistSession(session, sessionsDir)
+      flushLivePersist()
     }
 
+    await runWorkspaceAudit()
     session.status = 'max_turns'
+    session.live = null
     session.lastAnswer = lastText
-    session.updatedAt = Date.now()
-    persistSession(session, sessionsDir)
+    flushLivePersist()
     const fullReasoning = reasoningParts.join('\n\n')
     return {
       sessionId: session.id,
@@ -474,6 +956,9 @@ async function executeLoop(session, {
       filesModified: mergedFilesModified(session),
       fileDiffs: mergedFileDiffs(session),
       toolTrace: session.toolTrace,
+      ...(session.metrics ? { metrics: session.metrics } : {}),
+      ...(session.guardrailWarnings?.length ? { guardrailWarnings: session.guardrailWarnings } : {}),
+      ...(autoContinueCount > 0 ? { autoContinues: autoContinueCount } : {}),
       ...(session.worktree ? { isolated: true, worktreePath: session.worktree.worktreePath, worktreeStatus: session.worktree.status } : {}),
       ms: Date.now() - startedAt,
     }
@@ -481,12 +966,12 @@ async function executeLoop(session, {
     const reasonText = String(controller.signal.reason?.message || error?.message || error || '')
     const isCancelled = controller.signal.aborted && reasonText.includes('取消')
     session.status = isCancelled ? 'cancelled' : 'error'
+    session.live = null
     session.lastError = redactText(reasonText, providers)
-    session.updatedAt = Date.now()
     if (!isCancelled) {
       recordFailure(session.ref, session.lastError, healthStore)
     }
-    persistSession(session, sessionsDir)
+    flushLivePersist()
     if (isCancelled) {
       return {
         sessionId: session.id,
@@ -503,7 +988,10 @@ async function executeLoop(session, {
     }
     throw new Error(session.lastError)
   } finally {
+    if (livePersistTimer) clearTimeout(livePersistTimer)
+    clearInterval(cancelPollTimer)
     clearTimeout(timer)
+    clearCancelFlag(sessionsDir, session.id)
     runningTasks.delete(session.id)
   }
 }
@@ -533,6 +1021,7 @@ export async function createAgentSession({
   system = '',
   maxTurns = 30,
   sessionId,
+  conversationId,
   providers = loadCatalog(),
   healthStore = defaultHealthStore(),
   worktreesDir,
@@ -598,11 +1087,19 @@ export async function createAgentSession({
     || ((perms.executorReasoning && (!perms.executor || resolvedRef === perms.executor || fallbackFrom === perms.executor))
       ? perms.executorReasoning
       : '')
+  const parentConversationId = normalizeConversationId(
+    conversationId
+      || process.env.ANTIGRAVITY_CONVERSATION_ID
+      || loadActiveConversation(),
+  )
   const session = {
     id,
     ref: resolvedRef,
     role: cleanRole,
+    parentConversationId,
     fallbackFrom,
+    autoFallback: Boolean(autoFallback),
+    initialTask: prompt,
     protocol: provider.protocol,
     provider,
     cwd: executor.cwd,
@@ -615,13 +1112,17 @@ export async function createAgentSession({
     system: String(system || '').trim() || buildDefaultSystem({ ...executor, role: cleanRole, isolated: Boolean(worktree) }),
     executor,
     protocolMessages: [],
+    turnReasonings: [],
     toolTrace: [],
     persistedFilesModified: [],
     persistedFileDiffs: [],
+    guardrailWarnings: [],
     status: 'created',
     currentTurn: 0,
     maxTurns: turnLimit,
     lastTool: '',
+    live: null,
+    metrics: null,
     worktree,
     lastAnswer: '',
     lastError: '',
@@ -652,12 +1153,15 @@ export async function runSupplierAgent({
   timeoutMs = 300_000,
   includeReasoning = false,
   sessionId,
+  conversationId,
   providers = loadCatalog(),
   onProgress,
   healthStore = defaultHealthStore(),
   sessionsDir = defaultSessionsDir(),
   worktreesDir,
   auditLog,
+  retryBackoffsMs,
+  maxAutoContinues,
 }) {
   const session = await createAgentSession({
     ref,
@@ -676,12 +1180,13 @@ export async function runSupplierAgent({
     system,
     maxTurns,
     sessionId,
+    conversationId,
     providers,
     healthStore,
     worktreesDir,
     auditLog,
   })
-  return executeLoop(session, { maxTurns, timeoutMs, providers, onProgress, includeReasoning, healthStore, sessionsDir })
+  return executeLoop(session, { maxTurns, timeoutMs, providers, onProgress, includeReasoning, healthStore, sessionsDir, retryBackoffsMs, maxAutoContinues })
 }
 
 export async function startSupplierAgent({
@@ -703,6 +1208,7 @@ export async function startSupplierAgent({
   timeoutMs = 300_000,
   includeReasoning = false,
   sessionId,
+  conversationId,
   providers = loadCatalog(),
   onProgress,
   healthStore = defaultHealthStore(),
@@ -727,6 +1233,7 @@ export async function startSupplierAgent({
     system,
     maxTurns,
     sessionId,
+    conversationId,
     providers,
     healthStore,
     worktreesDir,
@@ -814,6 +1321,8 @@ export async function waitSupplierAgents({
       maxTurns: s.maxTurns,
       filesModified: s.filesModified,
       fileDiffs: s.fileDiffs,
+      ...(s.metrics ? { metrics: s.metrics } : {}),
+      ...(s.guardrailWarnings?.length ? { guardrailWarnings: s.guardrailWarnings } : {}),
       ...(s.lastError ? { lastError: s.lastError } : {}),
       isolated: Boolean(s.worktree),
       ...(s.worktree ? { worktreeStatus: s.worktree.status || '', worktreePath: s.worktree.worktreePath || '' } : {}),
@@ -844,6 +1353,14 @@ export async function cancelSupplierAgent(sessionId, {
       new Promise(resolve => { timer = setTimeout(resolve, 2000); timer.unref?.() }),
     ])
     if (timer) clearTimeout(timer)
+  } else {
+    const flag = cancelFlagPath(sessionsDir, id)
+    if (flag) {
+      try {
+        mkdirSync(sessionsDir, { recursive: true })
+        writeFileSync(flag, String(Date.now()), 'utf8')
+      } catch {}
+    }
   }
 
   const mem = sessions.get(id)
@@ -950,7 +1467,140 @@ export async function continueSupplierAgent({
   return executeLoop(session, { maxTurns, timeoutMs, providers, onProgress, includeReasoning, healthStore, sessionsDir })
 }
 
-export function getAgentSession(sessionId, { sessionsDir = defaultSessionsDir() } = {}) {
+export function extractConversation(protocol, protocolMessages, { maxItemChars = 4000, turnReasonings = [] } = {}) {
+  if (!Array.isArray(protocolMessages) || !protocolMessages.length) return []
+  const clip = (s, limit = maxItemChars) => {
+    const str = String(s ?? '')
+    return str.length > limit ? `${str.slice(0, limit)}\n…(已截断，总长 ${str.length} 字符)` : str
+  }
+  const reasonings = Array.isArray(turnReasonings) ? turnReasonings : []
+  let assistantIdx = 0
+  const nextReasoning = () => {
+    const r = String(reasonings[assistantIdx++] || '').trim()
+    return r ? clip(r, Math.max(maxItemChars, 6000)) : ''
+  }
+  const callNameById = new Map()
+  const out = []
+  for (const msg of protocolMessages) {
+    if (!msg || typeof msg !== 'object') continue
+    if (protocol === 'openai') {
+      if (msg.role === 'user') {
+        const text = typeof msg.content === 'string' ? msg.content : JSON.stringify(msg.content ?? '')
+        if (text) out.push({ role: 'user', text: clip(text) })
+      } else if (msg.role === 'assistant') {
+        const toolCalls = Array.isArray(msg.tool_calls)
+          ? msg.tool_calls.map(tc => {
+            const name = tc.function?.name || ''
+            if (tc.id && name) callNameById.set(tc.id, name)
+            return { id: tc.id || '', name, args: clip(tc.function?.arguments || '') }
+          })
+          : []
+        const text = typeof msg.content === 'string' ? msg.content : ''
+        const reasoning = nextReasoning()
+        if (text || toolCalls.length || reasoning) {
+          out.push({
+            role: 'assistant',
+            ...(reasoning ? { reasoning } : {}),
+            ...(text ? { text: clip(text) } : {}),
+            ...(toolCalls.length ? { toolCalls } : {}),
+          })
+        }
+      } else if (msg.role === 'tool') {
+        const name = (msg.tool_call_id && callNameById.get(msg.tool_call_id)) || msg.name || ''
+        out.push({ role: 'tool', ...(msg.tool_call_id ? { toolCallId: msg.tool_call_id } : {}), ...(name ? { name } : {}), output: clip(msg.content ?? '') })
+      }
+      continue
+    }
+    if (protocol === 'openai-responses') {
+      if (msg.type === 'function_call') {
+        const name = msg.name || ''
+        if (msg.call_id && name) callNameById.set(msg.call_id, name)
+        const prev = out[out.length - 1]
+        const item = { id: msg.call_id || '', name, args: clip(msg.arguments || '') }
+        if (prev && prev.role === 'assistant' && Array.isArray(prev.toolCalls) && !prev.text) {
+          prev.toolCalls.push(item)
+        } else {
+          const reasoning = nextReasoning()
+          out.push({ role: 'assistant', ...(reasoning ? { reasoning } : {}), toolCalls: [item] })
+        }
+      } else if (msg.type === 'function_call_output') {
+        const name = (msg.call_id && callNameById.get(msg.call_id)) || ''
+        out.push({ role: 'tool', ...(msg.call_id ? { toolCallId: msg.call_id } : {}), ...(name ? { name } : {}), output: clip(msg.output ?? '') })
+      } else if (msg.role === 'user' || msg.role === 'assistant') {
+        const text = typeof msg.content === 'string'
+          ? msg.content
+          : Array.isArray(msg.content) ? msg.content.map(c => c?.text || '').filter(Boolean).join('\n') : ''
+        const reasoning = msg.role === 'assistant' ? nextReasoning() : ''
+        if (text || reasoning) out.push({ role: msg.role, ...(reasoning ? { reasoning } : {}), ...(text ? { text: clip(text) } : {}) })
+      }
+      continue
+    }
+    if (protocol === 'anthropic') {
+      if (msg.role === 'assistant' && Array.isArray(msg.content)) {
+        const texts = []
+        const toolCalls = []
+        for (const b of msg.content) {
+          if (b?.type === 'text' && b.text) texts.push(b.text)
+          else if (b?.type === 'tool_use') {
+            const name = b.name || ''
+            if (b.id && name) callNameById.set(b.id, name)
+            toolCalls.push({ id: b.id || '', name, args: clip(JSON.stringify(b.input || {})) })
+          }
+        }
+        const text = texts.join('\n')
+        const reasoning = nextReasoning()
+        if (text || toolCalls.length || reasoning) {
+          out.push({ role: 'assistant', ...(reasoning ? { reasoning } : {}), ...(text ? { text: clip(text) } : {}), ...(toolCalls.length ? { toolCalls } : {}) })
+        }
+      } else if (msg.role === 'user' && Array.isArray(msg.content)) {
+        const texts = []
+        for (const b of msg.content) {
+          if (b?.type === 'tool_result') {
+            const name = (b.tool_use_id && callNameById.get(b.tool_use_id)) || ''
+            out.push({ role: 'tool', ...(b.tool_use_id ? { toolCallId: b.tool_use_id } : {}), ...(name ? { name } : {}), output: clip(b.content ?? ''), ok: !b.is_error })
+          } else if (b?.type === 'text' && b.text) texts.push(b.text)
+        }
+        if (texts.length) out.push({ role: 'user', text: clip(texts.join('\n')) })
+      } else if (msg.role === 'user' || msg.role === 'assistant') {
+        const text = typeof msg.content === 'string' ? msg.content : ''
+        const reasoning = msg.role === 'assistant' ? nextReasoning() : ''
+        if (text || reasoning) out.push({ role: msg.role, ...(reasoning ? { reasoning } : {}), ...(text ? { text: clip(text) } : {}) })
+      }
+      continue
+    }
+    if (msg.role === 'model' && Array.isArray(msg.parts)) {
+      const texts = []
+      const toolCalls = []
+      for (const p of msg.parts) {
+        if (p?.text) texts.push(p.text)
+        else if (p?.functionCall) toolCalls.push({ name: p.functionCall.name || '', args: clip(JSON.stringify(p.functionCall.args || {})) })
+      }
+      const text = texts.join('\n')
+      const reasoning = nextReasoning()
+      if (text || toolCalls.length || reasoning) {
+        out.push({ role: 'assistant', ...(reasoning ? { reasoning } : {}), ...(text ? { text: clip(text) } : {}), ...(toolCalls.length ? { toolCalls } : {}) })
+      }
+    } else if (msg.role === 'user' && Array.isArray(msg.parts)) {
+      const texts = []
+      for (const p of msg.parts) {
+        if (p?.functionResponse) {
+          out.push({
+            role: 'tool',
+            name: p.functionResponse.name || '',
+            ok: p.functionResponse.response?.ok !== false,
+            output: clip(p.functionResponse.response?.output ?? ''),
+          })
+        } else if (p?.text) {
+          texts.push(p.text)
+        }
+      }
+      if (texts.length) out.push({ role: 'user', text: clip(texts.join('\n')) })
+    }
+  }
+  return out
+}
+
+export function getAgentSession(sessionId, { sessionsDir = defaultSessionsDir(), includeConversation = false } = {}) {
   const id = String(sessionId || '').trim()
   const mem = sessions.get(id)
   if (mem) {
@@ -958,6 +1608,7 @@ export function getAgentSession(sessionId, { sessionsDir = defaultSessionsDir() 
       sessionId: mem.id,
       ref: mem.ref,
       role: mem.role || '',
+      ...(mem.parentConversationId ? { parentConversationId: mem.parentConversationId } : {}),
       fallbackFrom: mem.fallbackFrom || '',
       protocol: mem.protocol,
       cwd: mem.cwd,
@@ -969,10 +1620,14 @@ export function getAgentSession(sessionId, { sessionsDir = defaultSessionsDir() 
       currentTurn: mem.currentTurn || 0,
       maxTurns: mem.maxTurns || 30,
       lastTool: mem.lastTool || '',
+      live: mem.status === 'running' ? (mem.live || null) : null,
+      metrics: mem.metrics || null,
       turnsCompleted: mem.toolTrace.length,
       filesModified: mergedFilesModified(mem),
       fileDiffs: mergedFileDiffs(mem),
+      ...(mem.guardrailWarnings?.length ? { guardrailWarnings: mem.guardrailWarnings } : {}),
       toolTrace: mem.toolTrace,
+      ...(includeConversation ? { conversation: extractConversation(mem.protocol, mem.protocolMessages, { turnReasonings: mem.turnReasonings }) } : {}),
       worktree: mem.worktree || null,
       lastAnswer: mem.lastAnswer,
       lastError: mem.lastError,
@@ -986,6 +1641,7 @@ export function getAgentSession(sessionId, { sessionsDir = defaultSessionsDir() 
     sessionId: raw.id,
     ref: raw.ref,
     role: String(raw.role || ''),
+    ...(normalizeConversationId(raw.parentConversationId) ? { parentConversationId: normalizeConversationId(raw.parentConversationId) } : {}),
     fallbackFrom: String(raw.fallbackFrom || ''),
     protocol: raw.protocol,
     cwd: raw.cwd,
@@ -997,16 +1653,30 @@ export function getAgentSession(sessionId, { sessionsDir = defaultSessionsDir() 
     currentTurn: Number(raw.currentTurn) || 0,
     maxTurns: Number(raw.maxTurns) || 30,
     lastTool: String(raw.lastTool || ''),
+    live: raw.status === 'running' && raw.live && typeof raw.live === 'object' ? raw.live : null,
+    metrics: raw.metrics && typeof raw.metrics === 'object' ? raw.metrics : null,
     turnsCompleted: Array.isArray(raw.toolTrace) ? raw.toolTrace.length : 0,
     filesModified: Array.isArray(raw.filesModified) ? raw.filesModified : [],
     fileDiffs: Array.isArray(raw.fileDiffs) ? raw.fileDiffs : [],
+    ...(Array.isArray(raw.guardrailWarnings) && raw.guardrailWarnings.length ? { guardrailWarnings: raw.guardrailWarnings } : {}),
     toolTrace: Array.isArray(raw.toolTrace) ? raw.toolTrace : [],
+    ...(includeConversation ? { conversation: extractConversation(raw.protocol, raw.protocolMessages, { turnReasonings: raw.turnReasonings }) } : {}),
     worktree: raw.worktree || null,
     lastAnswer: String(raw.lastAnswer || ''),
     lastError: String(raw.lastError || ''),
     createdAt: raw.createdAt,
     updatedAt: raw.updatedAt,
   }
+}
+
+function summarizeLivePhase(live) {
+  if (!live || typeof live !== 'object') return ''
+  if (live.phase === 'thinking') return `思考中 (${(live.thinking || '').length}字)`
+  if (live.phase === 'responding') return `回复中 (${(live.text || '').length}字)`
+  if (live.phase === 'tool_args') return `准备 ${live.toolName || '工具'}…`
+  if (live.phase === 'running_tool') return `执行 ${live.toolName || '工具'}…`
+  if (live.phase === 'connecting') return '请求模型…'
+  return ''
 }
 
 export function listAgentSessions({ limit = 20, sessionsDir = defaultSessionsDir() } = {}) {
@@ -1030,16 +1700,20 @@ export function listAgentSessions({ limit = 20, sessionsDir = defaultSessionsDir
             sessionId: raw.id,
             ref: raw.ref,
             role: String(raw.role || ''),
+            parentConversationId: normalizeConversationId(raw.parentConversationId),
             cwd: raw.cwd,
             mode: raw.mode,
             status: raw.status,
             currentTurn: Number(raw.currentTurn) || 0,
             maxTurns: Number(raw.maxTurns) || 30,
             lastTool: String(raw.lastTool || ''),
+            livePhase: raw.status === 'running' ? summarizeLivePhase(raw.live) : '',
+            metrics: raw.metrics && typeof raw.metrics === 'object' ? raw.metrics : null,
             isolated: Boolean(raw.worktree),
             worktreeStatus: String(raw.worktree?.status || ''),
             toolCalls: Array.isArray(raw.toolTrace) ? raw.toolTrace.length : 0,
             filesModified: Array.isArray(raw.filesModified) ? raw.filesModified : [],
+            createdAt: Number(raw.createdAt) || 0,
             updatedAt: Number(raw.updatedAt) || 0,
           }
           sessionSummaryCache.set(full, { mtimeMs: st.mtimeMs, size: st.size, summary })
@@ -1059,16 +1733,20 @@ export function listAgentSessions({ limit = 20, sessionsDir = defaultSessionsDir
       sessionId: s.id,
       ref: s.ref,
       role: s.role || '',
+      parentConversationId: normalizeConversationId(s.parentConversationId),
       cwd: s.cwd,
       mode: s.mode,
       status: s.status,
       currentTurn: s.currentTurn || 0,
       maxTurns: s.maxTurns || 30,
       lastTool: s.lastTool || '',
+      livePhase: s.status === 'running' ? summarizeLivePhase(s.live) : '',
+      metrics: s.metrics || null,
       isolated: Boolean(s.worktree),
       worktreeStatus: String(s.worktree?.status || ''),
       toolCalls: s.toolTrace.length,
       filesModified: mergedFilesModified(s),
+      createdAt: s.createdAt || 0,
       updatedAt: s.updatedAt,
     })
   }

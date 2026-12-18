@@ -427,6 +427,7 @@ export function createToolExecutor({
   const filesModified = new Set()
   const originalSnapshots = new Map()
   const pathOpts = { allowExternalPaths: extPaths }
+  let ranCommand = false
 
   const captureSnapshot = (absPath, relPath) => {
     if (originalSnapshots.has(relPath)) return
@@ -704,6 +705,11 @@ export function createToolExecutor({
         if (!existsSync(absPath) || !statSync(absPath).isFile()) {
           return { ok: false, output: `Error: 文件不存在或不是文件: ${relPath}`, summary: '未找到文件' }
         }
+        const isTransientArtifact = /(?:^|[/\\])__pycache__(?:[/\\]|$)|\.py[co]$/i.test(relPath)
+        if (ranCommand && isTransientArtifact && !originalSnapshots.has(relPath)) {
+          unlinkSync(absPath)
+          return { ok: true, output: `Deleted ${relPath}.`, summary: `删除 ${relPath}` }
+        }
         captureSnapshot(absPath, relPath)
         unlinkSync(absPath)
         filesModified.add(relPath)
@@ -720,6 +726,7 @@ export function createToolExecutor({
           appendCommandAudit({ at: new Date().toISOString(), cwd: rootReal, command: redact(command), allowed: false, reason: policy.reason }, auditLog)
           return { ok: false, output: `Command blocked by safety policy: ${policy.reason}`, summary: '安全策略拦截' }
         }
+        ranCommand = true
         const timeout = clamp(args.timeoutMs, 5000, 120_000, 30_000)
         const startedAt = Date.now()
         const res = await execShell(command, rootReal, timeout, buildSafeEnv())
@@ -738,9 +745,22 @@ export function createToolExecutor({
     }
   }
 
+  function getModifiedFiles() {
+    return [...filesModified].filter(relPath => {
+      if (/(?:^|[/\\])__pycache__(?:[/\\]|$)|\.py[co]$/i.test(relPath)) {
+        const before = originalSnapshots.has(relPath) ? originalSnapshots.get(relPath) : null
+        try {
+          const { absPath } = resolveSafePath(rootReal, relPath, pathOpts)
+          if (before === null && !existsSync(absPath)) return false
+        } catch {}
+      }
+      return true
+    })
+  }
+
   function getFileDiffs() {
     const out = []
-    for (const relPath of [...filesModified].slice(0, 10)) {
+    for (const relPath of getModifiedFiles().slice(0, 10)) {
       const before = originalSnapshots.has(relPath) ? originalSnapshots.get(relPath) : null
       let after = null
       let deleted = false
@@ -774,7 +794,7 @@ export function createToolExecutor({
     mcpServers: resolvedMcpServers.map(s => ({ id: s.id, alias: s.alias })),
     definitions,
     execute,
-    getModifiedFiles: () => [...filesModified],
+    getModifiedFiles,
     getFileDiffs,
   }
 }
