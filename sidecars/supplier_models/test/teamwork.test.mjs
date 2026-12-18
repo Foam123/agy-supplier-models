@@ -410,4 +410,109 @@ describe('teamwork.mjs parser, free assignment resolver, and orchestration tools
       fs.rmSync(tmp, { recursive: true, force: true })
     }
   })
+
+  it('forwards worker activity during team_wait_workers and team_continue_worker, and aborts cleanly on signal', async () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-tw-act-'))
+    const workspace = path.join(tmp, 'ws')
+    const sessionsDir = path.join(tmp, 'sessions')
+    const healthStore = path.join(tmp, 'health.json')
+    fs.mkdirSync(workspace, { recursive: true })
+    fs.writeFileSync(path.join(workspace, 'note.txt'), 'hello-activity', 'utf8')
+
+    let pendingHungRes = null
+    const server = http.createServer((req, res) => {
+      let body = ''
+      req.on('data', chunk => { body += chunk })
+      req.on('end', () => {
+        const parsed = JSON.parse(body || '{}')
+        const userText = (parsed.messages || []).filter(m => m.role === 'user').map(m => String(m.content || '')).join('\n')
+        res.writeHead(200, { 'content-type': 'text/event-stream' })
+        if (userText.includes('HANG_FOREVER')) {
+          pendingHungRes = res
+          res.flushHeaders?.()
+          return
+        }
+        const chunks = userText.includes('CONTINUE_STEP')
+          ? ['续跑-1 ', '续跑-2 ', '续跑完成']
+          : ['进展-1 ', '进展-2 ', '进展-3 ', '全部完成']
+        let idx = 0
+        const sendNext = () => {
+          if (res.writableEnded || res.destroyed) return
+          if (idx < chunks.length) {
+            res.write(`data: ${JSON.stringify({ choices: [{ delta: { content: chunks[idx++] }, finish_reason: null }] })}\n\n`)
+            setTimeout(sendNext, 75)
+            return
+          }
+          res.write(`data: ${JSON.stringify({ choices: [{ delta: {}, finish_reason: 'stop' }] })}\n\n`)
+          res.end('data: [DONE]\n\n')
+        }
+        setTimeout(sendNext, 60)
+      })
+    })
+    await new Promise(resolve => server.listen(0, '127.0.0.1', resolve))
+    const { port } = server.address()
+
+    const providers = [{
+      id: 'mock',
+      name: 'Mock',
+      protocol: 'openai',
+      baseUrl: `http://127.0.0.1:${port}/v1`,
+      apiKey: 'sk-act',
+      models: ['deepseek-v4-flash'],
+    }]
+
+    try {
+      let waitActivityCount = 0
+      const ac1 = new AbortController()
+      const bundle = createTeamworkToolBundle({
+        cwd: workspace,
+        toolsMode: 'web_readonly',
+        providers,
+        healthStore,
+        sessionsDir,
+        signal: ac1.signal,
+        onActivity: () => { waitActivityCount++ },
+      })
+
+      const spawnRes = await bundle.execute('team_spawn_worker', { role: '长任务工人', task: '分步输出进展' })
+      assert.equal(spawnRes.ok, true)
+      const sid = JSON.parse(spawnRes.output).sessionId
+
+      const beforeWait = waitActivityCount
+      const waitRes = await bundle.execute('team_wait_workers', { sessionIds: [sid], waitAll: true, timeoutMs: 10_000 })
+      assert.equal(waitRes.ok, true)
+      assert.ok(waitActivityCount > beforeWait, `expected activity during team_wait_workers (${waitActivityCount} > ${beforeWait})`)
+
+      const beforeCont = waitActivityCount
+      const contRes = await bundle.execute('team_continue_worker', { sessionId: sid, prompt: 'CONTINUE_STEP 继续处理' })
+      assert.equal(contRes.ok, true)
+      assert.ok(waitActivityCount > beforeCont, `expected activity during team_continue_worker (${waitActivityCount} > ${beforeCont})`)
+
+      // Abort signal immediately unblocks team_wait_workers and propagates reason
+      const ac2 = new AbortController()
+      const bundle2 = createTeamworkToolBundle({
+        cwd: workspace,
+        toolsMode: 'web_readonly',
+        providers,
+        healthStore,
+        sessionsDir,
+        signal: ac2.signal,
+      })
+      const hungSpawn = await bundle2.execute('team_spawn_worker', { role: '挂起工人', task: 'HANG_FOREVER' })
+      const hungSid = JSON.parse(hungSpawn.output).sessionId
+      setTimeout(() => ac2.abort(new Error('供应商调用空闲超时（20 分钟无进展）')), 90)
+      const t0 = Date.now()
+      const abortedWait = await bundle2.execute('team_wait_workers', { sessionIds: [hungSid], waitAll: true, timeoutMs: 30_000 })
+      const elapsed = Date.now() - t0
+      assert.equal(abortedWait.ok, false)
+      assert.match(abortedWait.output, /空闲超时/)
+      assert.ok(elapsed < 3000, `expected prompt abort, took ${elapsed}ms`)
+      await bundle2.cancelRunningWorkers()
+    } finally {
+      try { pendingHungRes?.end() } catch {}
+      server.close()
+      clearMemorySessionsForTest()
+      fs.rmSync(tmp, { recursive: true, force: true })
+    }
+  })
 })

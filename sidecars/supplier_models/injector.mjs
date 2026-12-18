@@ -623,6 +623,8 @@ export function createSupplierInjector({
   uiStatePath = defaultUiStatePath(),
   sessionsDir = defaultSessionsDir(),
   mnemonDataDir = defaultMnemonDataDir(),
+  idleTimeoutMs = 1_200_000,
+  hardTimeoutMs = 14_400_000,
   auditLog,
 } = {}) {
   const sockets = new Map()
@@ -1068,8 +1070,8 @@ export function createSupplierInjector({
 
     const controller = new AbortController()
     let finished = false
-    const IDLE_TIMEOUT_MS = 1_200_000 // 20 min without activity
-    const HARD_TIMEOUT_MS = 14_400_000 // 4h absolute ceiling for long multi-turn runs
+    const IDLE_TIMEOUT_MS = Math.max(50, Math.floor(Number(idleTimeoutMs) || 1_200_000)) // 20 min without activity
+    const HARD_TIMEOUT_MS = Math.max(IDLE_TIMEOUT_MS, Math.floor(Number(hardTimeoutMs) || 14_400_000)) // 4h absolute ceiling for long multi-turn runs
     let idleTimeout = null
     const touchActivityTimeout = () => {
       if (idleTimeout) clearTimeout(idleTimeout)
@@ -1167,6 +1169,7 @@ export function createSupplierInjector({
     }
     const recordUsage = u => {
       if (!u || typeof u !== 'object') return
+      touchActivityTimeout()
       hasUsage = true
       const inp = Number(u.inputTokens) || 0
       const out = Number(u.outputTokens) || 0
@@ -1407,6 +1410,7 @@ export function createSupplierInjector({
             mixCfg,
             parsed: teamworkCtx.parsed,
             signal: controller.signal,
+            onActivity: touchActivityTimeout,
             onWorkerChange: () => { void pushWorkerSessions(entry, true).catch(() => {}) },
           })
           : null
@@ -1457,6 +1461,7 @@ export function createSupplierInjector({
           }
           const onToolDelta = info => {
             if (finished || controller.signal.aborted || !info?.name || !(info.argsChars > 0)) return
+            touchActivityTimeout()
             hasToolStream = true
             const now = Date.now()
             if (now - lastToolProgressAt < 700) return
@@ -1561,11 +1566,13 @@ export function createSupplierInjector({
 
           const toolResults = []
           for (const tc of res.toolCalls) {
+            controller.signal.throwIfAborted()
             const evId = `${turn}_${tc.id || tc.name}`
             await emitToolEvent({ id: evId, name: tc.name, args: tc.arguments, status: 'running' })
             const result = teamBundle && String(tc.name || '').startsWith('team_')
               ? await teamBundle.execute(tc.name, tc.arguments)
               : await executor.execute(tc.name, tc.arguments)
+            controller.signal.throwIfAborted()
             await emitToolEvent({ id: evId, name: tc.name, args: tc.arguments, status: result.ok ? 'ok' : 'error', summary: result.summary })
             toolResults.push({ id: tc.id, name: tc.name, ok: result.ok, output: result.output })
           }

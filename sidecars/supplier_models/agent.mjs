@@ -190,6 +190,30 @@ const MAX_SESSIONS = 30
 const sessions = new Map()
 const runningTasks = new Map()
 const sessionSummaryCache = new Map()
+const sessionActivityListeners = new Map()
+
+export function subscribeSessionActivity(sessionId, listener) {
+  const id = String(sessionId || '').trim()
+  if (!id || typeof listener !== 'function') return () => {}
+  let set = sessionActivityListeners.get(id)
+  if (!set) {
+    set = new Set()
+    sessionActivityListeners.set(id, set)
+  }
+  set.add(listener)
+  return () => {
+    set.delete(listener)
+    if (set.size === 0) sessionActivityListeners.delete(id)
+  }
+}
+
+function notifySessionActivity(sessionId) {
+  const set = sessionActivityListeners.get(sessionId)
+  if (!set?.size) return
+  for (const fn of [...set]) {
+    try { fn() } catch {}
+  }
+}
 const READ_ONLY_TOOLS = new Set([
   'web_search', 'web_fetch', 'list_dir', 'find_files', 'search_files', 'read_file',
   'mcp_list_servers', 'mcp_list_tools', 'mcp_tool_schema',
@@ -253,6 +277,7 @@ export function clearMemorySessionsForTest() {
   sessions.clear()
   runningTasks.clear()
   sessionSummaryCache.clear()
+  sessionActivityListeners.clear()
 }
 
 function sessionFilePath(sessionsDir, sessionId) {
@@ -553,10 +578,12 @@ async function executeLoop(session, {
   timeoutMs = 300_000,
   providers,
   onProgress,
+  onActivity,
   includeReasoning = false,
   healthStore = defaultHealthStore(),
   sessionsDir = defaultSessionsDir(),
   controller: externalController,
+  signal: externalSignal,
   retryBackoffsMs = DEFAULT_RETRY_BACKOFFS_MS,
   maxAutoContinues = MAX_AUTO_CONTINUES,
 } = {}) {
@@ -566,7 +593,26 @@ async function executeLoop(session, {
   const turnLabel = t => (isUnlimited() ? `${t}/∞` : `${t}/${turnLimit}`)
   const deadlineMs = Math.max(5000, Math.min(3_600_000, Math.floor(Number(timeoutMs) || 300_000)))
   const controller = externalController || new AbortController()
+  let unlinkExternalSignal = null
+  if (externalSignal) {
+    if (externalSignal.aborted) {
+      controller.abort(externalSignal.reason || new Error('用户停止生成'))
+    } else {
+      const onExternalAbort = () => controller.abort(externalSignal.reason || new Error('用户停止生成'))
+      externalSignal.addEventListener('abort', onExternalAbort, { once: true })
+      unlinkExternalSignal = () => externalSignal.removeEventListener('abort', onExternalAbort)
+    }
+  }
   const timer = setTimeout(() => controller.abort(new Error(`子 Agent 运行超时（${Math.round(deadlineMs / 1000)} 秒）`)), deadlineMs)
+  timer.unref?.()
+  let lastActivityNotifiedAt = 0
+  const emitActivity = (force = false) => {
+    const now = Date.now()
+    if (!force && now - lastActivityNotifiedAt < 200) return
+    lastActivityNotifiedAt = now
+    try { onActivity?.({ sessionId: session.id, at: now }) } catch {}
+    notifySessionActivity(session.id)
+  }
   const reasoningParts = []
   let turnsUsed = 0
   let lastText = ''
@@ -592,6 +638,7 @@ async function executeLoop(session, {
   let turnFirstTokenAt = 0
 
   const beginModelCall = () => {
+    emitActivity(true)
     turnCallStartAt = Date.now()
     turnFirstTokenAt = 0
   }
@@ -722,8 +769,10 @@ async function executeLoop(session, {
     session.updatedAt = Date.now()
     if (session.live) session.live.updatedAt = session.updatedAt
     persistSession(session, sessionsDir)
+    emitActivity(true)
   }
   const scheduleLivePersist = () => {
+    emitActivity()
     if (livePersistTimer) return
     livePersistTimer = setTimeout(() => {
       livePersistTimer = null
@@ -731,6 +780,7 @@ async function executeLoop(session, {
       session.updatedAt = Date.now()
       if (session.live) session.live.updatedAt = session.updatedAt
       persistSession(session, sessionsDir)
+      emitActivity()
     }, 320)
     livePersistTimer.unref?.()
   }
@@ -762,8 +812,10 @@ async function executeLoop(session, {
       }
     }
     const t0 = Date.now()
+    emitActivity(true)
     const result = await session.executor.execute(tc.name, tc.arguments)
     const elapsedMs = Date.now() - t0
+    emitActivity(true)
     if (activeSlot) {
       activeSlot.status = result.ok ? 'ok' : 'error'
       activeSlot.ms = elapsedMs
@@ -1045,6 +1097,8 @@ async function executeLoop(session, {
           tools: [],
           signal: controller.signal,
           providers,
+          onDelta: () => emitActivity(),
+          onReasoning: () => emitActivity(),
           onUsage: recordUsage,
         })
         endModelCall()
@@ -1089,7 +1143,7 @@ async function executeLoop(session, {
     }
   } catch (error) {
     const reasonText = String(controller.signal.reason?.message || error?.message || error || '')
-    const isCancelled = controller.signal.aborted && reasonText.includes('取消')
+    const isCancelled = controller.signal.aborted && (reasonText.includes('取消') || reasonText.includes('用户停止'))
     session.status = isCancelled ? 'cancelled' : 'error'
     session.live = null
     session.lastError = redactText(reasonText, providers)
@@ -1116,8 +1170,11 @@ async function executeLoop(session, {
     if (livePersistTimer) clearTimeout(livePersistTimer)
     clearInterval(cancelPollTimer)
     clearTimeout(timer)
+    unlinkExternalSignal?.()
     clearCancelFlag(sessionsDir, session.id)
-    runningTasks.delete(session.id)
+    if (runningTasks.get(session.id)?.controller === controller) {
+      runningTasks.delete(session.id)
+    }
   }
 }
 
@@ -1281,6 +1338,8 @@ export async function runSupplierAgent({
   conversationId,
   providers = loadCatalog(),
   onProgress,
+  onActivity,
+  signal,
   healthStore = defaultHealthStore(),
   sessionsDir = defaultSessionsDir(),
   worktreesDir,
@@ -1311,7 +1370,7 @@ export async function runSupplierAgent({
     worktreesDir,
     auditLog,
   })
-  return executeLoop(session, { maxTurns, timeoutMs, providers, onProgress, includeReasoning, healthStore, sessionsDir, retryBackoffsMs, maxAutoContinues })
+  return executeLoop(session, { maxTurns, timeoutMs, providers, onProgress, onActivity, signal, includeReasoning, healthStore, sessionsDir, retryBackoffsMs, maxAutoContinues })
 }
 
 export async function startSupplierAgent({
@@ -1336,6 +1395,7 @@ export async function startSupplierAgent({
   conversationId,
   providers = loadCatalog(),
   onProgress,
+  onActivity,
   healthStore = defaultHealthStore(),
   sessionsDir = defaultSessionsDir(),
   worktreesDir,
@@ -1374,6 +1434,7 @@ export async function startSupplierAgent({
     timeoutMs,
     providers,
     onProgress,
+    onActivity,
     includeReasoning,
     healthStore,
     sessionsDir,
@@ -1405,30 +1466,73 @@ export async function waitSupplierAgents({
   waitAll = true,
   timeoutMs = 300_000,
   sessionsDir = defaultSessionsDir(),
+  signal = null,
+  onActivity = null,
+  activityPollMs = 5_000,
 } = {}) {
   const ids = Array.isArray(sessionIds)
     ? [...new Set(sessionIds.map(s => String(s || '').trim()).filter(Boolean))].slice(0, 12)
     : []
   if (!ids.length) throw new Error('sessionIds 不能为空')
 
+  if (signal?.aborted) {
+    throw signal.reason instanceof Error ? signal.reason : new Error(String(signal.reason || '用户停止生成'))
+  }
+
   const waitMs = Math.max(1000, Math.min(3_600_000, Math.floor(Number(timeoutMs) || 300_000)))
   const activePromises = ids.map(id => runningTasks.get(id)?.promise).filter(Boolean)
   const hasFinishedEarly = !waitAll && ids.some(id => !runningTasks.has(id))
 
   if (activePromises.length && !hasFinishedEarly) {
+    const notifyActivity = typeof onActivity === 'function' ? () => { try { onActivity() } catch {} } : null
+    const unsubs = notifyActivity ? ids.map(id => subscribeSessionActivity(id, notifyActivity)) : []
+    const lastUpdatedAt = new Map()
+    if (notifyActivity) {
+      for (const id of ids) {
+        const s = getAgentSession(id, { sessionsDir })
+        if (s?.updatedAt) lastUpdatedAt.set(id, Number(s.updatedAt) || 0)
+      }
+    }
+    let pollTimer = null
+    if (notifyActivity && activityPollMs > 0) {
+      pollTimer = setInterval(() => {
+        for (const id of ids) {
+          const s = getAgentSession(id, { sessionsDir })
+          if (s?.status === 'running') {
+            const u = Number(s.updatedAt) || 0
+            if (u > (lastUpdatedAt.get(id) || 0)) {
+              lastUpdatedAt.set(id, u)
+              notifyActivity()
+            }
+          }
+        }
+      }, Math.max(50, Math.floor(Number(activityPollMs) || 5_000)))
+      pollTimer.unref?.()
+    }
+
     let sleepTimer = null
     const sleep = new Promise(resolve => {
       sleepTimer = setTimeout(resolve, waitMs)
       sleepTimer.unref?.()
     })
+    let onAbort = null
+    const abortPromise = signal
+      ? new Promise((_resolve, reject) => {
+        onAbort = () => reject(signal.reason instanceof Error ? signal.reason : new Error(String(signal.reason || '用户停止生成')))
+        signal.addEventListener('abort', onAbort, { once: true })
+      })
+      : null
     try {
-      if (waitAll) {
-        await Promise.race([Promise.allSettled(activePromises), sleep])
-      } else {
-        await Promise.race([...activePromises, sleep])
-      }
+      const racers = waitAll
+        ? [Promise.allSettled(activePromises), sleep]
+        : [...activePromises, sleep]
+      if (abortPromise) racers.push(abortPromise)
+      await Promise.race(racers)
     } finally {
       if (sleepTimer) clearTimeout(sleepTimer)
+      if (pollTimer) clearInterval(pollTimer)
+      if (signal && onAbort) signal.removeEventListener('abort', onAbort)
+      for (const u of unsubs) { try { u() } catch {} }
     }
   }
 
@@ -1580,6 +1684,8 @@ export async function continueSupplierAgent({
   includeReasoning = false,
   providers = loadCatalog(),
   onProgress,
+  onActivity,
+  signal,
   healthStore = defaultHealthStore(),
   sessionsDir = defaultSessionsDir(),
   auditLog,
@@ -1589,7 +1695,27 @@ export async function continueSupplierAgent({
   const text = String(prompt || '').trim()
   if (!text) throw new Error('prompt 不能为空')
   appendUserMessageToProtocol(session.protocol, session.protocolMessages, text)
-  return executeLoop(session, { maxTurns, timeoutMs, providers, onProgress, includeReasoning, healthStore, sessionsDir })
+  const controller = new AbortController()
+  const promise = executeLoop(session, {
+    maxTurns,
+    timeoutMs,
+    providers,
+    onProgress,
+    onActivity,
+    signal,
+    controller,
+    includeReasoning,
+    healthStore,
+    sessionsDir,
+  })
+  runningTasks.set(session.id, { promise: promise.catch(() => null), controller, startedAt: Date.now() })
+  try {
+    return await promise
+  } finally {
+    if (runningTasks.get(session.id)?.controller === controller) {
+      runningTasks.delete(session.id)
+    }
+  }
 }
 
 export function extractConversation(protocol, protocolMessages, { maxItemChars = 4000, turnReasonings = [] } = {}) {

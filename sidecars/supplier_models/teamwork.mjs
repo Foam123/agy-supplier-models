@@ -486,10 +486,14 @@ export function createTeamworkToolBundle({
   parsed = null,
   signal = null,
   onWorkerChange = null,
+  onActivity = null,
 } = {}) {
   const writeAllowed = toolsMode === 'full'
   const spawnedIds = []
   let roundRobinCursor = 0
+  const touchActivity = () => {
+    try { onActivity?.() } catch {}
+  }
 
   const pickDefaultWorkerRef = role => {
     const healthData = loadHealthStore(healthStore)
@@ -695,6 +699,7 @@ export function createTeamworkToolBundle({
           timeoutMs: Math.max(10_000, Math.min(3_600_000, Math.floor(Number(args.timeoutMs) || 1_800_000))),
           conversationId,
           providers,
+          onActivity: touchActivity,
           healthStore,
           sessionsDir,
           auditLog,
@@ -716,26 +721,14 @@ export function createTeamworkToolBundle({
       if (name === 'team_wait_workers') {
         const ids = Array.isArray(args.sessionIds) ? args.sessionIds.map(String).filter(Boolean) : []
         if (!ids.length) return { ok: false, summary: 'sessionIds 不能为空', output: 'Error: sessionIds 不能为空' }
-        const waitPromise = waitSupplierAgents({
+        const res = await waitSupplierAgents({
           sessionIds: ids,
           waitAll: args.waitAll !== false,
           timeoutMs: args.timeoutMs,
           sessionsDir,
+          signal,
+          onActivity: touchActivity,
         })
-        let res
-        if (signal) {
-          if (signal.aborted) throw new Error('用户停止生成')
-          res = await new Promise((resolve, reject) => {
-            const onAbort = () => reject(new Error('用户停止生成'))
-            signal.addEventListener('abort', onAbort, { once: true })
-            waitPromise.then(
-              val => { signal.removeEventListener('abort', onAbort); resolve(val) },
-              err => { signal.removeEventListener('abort', onAbort); reject(err) },
-            )
-          })
-        } else {
-          res = await waitPromise
-        }
         onWorkerChange?.()
         const doneN = (res.results || []).filter(r => r.status === 'completed').length
         return {
@@ -759,8 +752,10 @@ export function createTeamworkToolBundle({
           sessionId,
           prompt,
           maxTurns: contMaxTurns,
-          timeoutMs: 1_800_000,
+          timeoutMs: Math.max(10_000, Math.min(3_600_000, Math.floor(Number(args.timeoutMs) || 1_800_000))),
           providers,
+          onActivity: touchActivity,
+          signal,
           healthStore,
           sessionsDir,
           auditLog,
@@ -853,7 +848,9 @@ export function createTeamworkToolBundle({
               reasoning: effReasoning,
               signal,
               providers,
-              onUsage: u => { usageObj = u },
+              onDelta: () => { touchActivity() },
+              onReasoning: () => { touchActivity() },
+              onUsage: u => { usageObj = u; touchActivity() },
             })
             const ms = Date.now() - startedAt
             recordSuccess(curRef, ms, healthStore)

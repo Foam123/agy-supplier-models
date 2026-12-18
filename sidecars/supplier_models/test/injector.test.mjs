@@ -1175,4 +1175,201 @@ describe('injector.mjs CDP orchestration and main.mjs Web UI safety', () => {
       fs.rmSync(tmp, { recursive: true, force: true })
     }
   })
+
+  it('keeps parent idleTimeout alive while awaited teamwork worker is active, and still times out when truly idle', async () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-inj-idle-'))
+    const workspace = path.join(tmp, 'ws')
+    const sessionsDir = path.join(tmp, 'sessions')
+    const mixStore = path.join(tmp, 'mix.json')
+    const healthStore = path.join(tmp, 'health.json')
+    const portFile = path.join(tmp, 'DevToolsActivePort')
+    fs.mkdirSync(workspace, { recursive: true })
+
+    let hungWorkerRes = null
+    let lastSpawnedSid = ''
+    const mockProv = http.createServer((req, res) => {
+      let body = ''
+      req.on('data', c => { body += c })
+      req.on('end', () => {
+        const parsed = JSON.parse(body || '{}')
+        const sysMsg = parsed.messages?.find(m => m.role === 'system')?.content || ''
+        const firstUser = parsed.messages?.find(m => m.role === 'user')?.content || ''
+        const toolMsgs = (parsed.messages || []).filter(m => m.role === 'tool')
+        res.writeHead(200, { 'content-type': 'text/event-stream' })
+
+        // Subagent requests (system prompt has "Assigned role:")
+        if (sysMsg.includes('Assigned role:')) {
+          if (String(firstUser).includes('HUNG_WORKER')) {
+            hungWorkerRes = res
+            res.flushHeaders?.()
+            return
+          }
+          // Active worker: streams 7 chunks spaced 85ms apart (~600ms > 2x idleTimeoutMs=300ms)
+          let idx = 0
+          const sendChunk = () => {
+            if (res.writableEnded || res.destroyed) return
+            if (idx < 7) {
+              res.write(`data: ${JSON.stringify({ choices: [{ delta: { content: `step-${++idx} ` }, finish_reason: null }] })}\n\n`)
+              setTimeout(sendChunk, 85)
+              return
+            }
+            res.write(`data: ${JSON.stringify({ choices: [{ delta: {}, finish_reason: 'stop' }] })}\n\n`)
+            res.end('data: [DONE]\n\n')
+          }
+          setTimeout(sendChunk, 85)
+          return
+        }
+
+        // Team Lead requests
+        const isHungCase = String(firstUser).includes('hung-worker-case')
+        if (toolMsgs.length === 0) {
+          const taskText = isHungCase ? 'HUNG_WORKER' : 'ACTIVE_WORKER'
+          res.end(`data: ${JSON.stringify({
+            choices: [{
+              delta: {
+                tool_calls: [{
+                  index: 0,
+                  id: 'tc_spawn',
+                  function: { name: 'team_spawn_worker', arguments: JSON.stringify({ role: '子工人', task: taskText }) },
+                }],
+              },
+            }],
+          })}\n\ndata: [DONE]\n\n`)
+          return
+        }
+        if (toolMsgs.length === 1) {
+          try { lastSpawnedSid = JSON.parse(toolMsgs[0].content).sessionId } catch {}
+          res.end(`data: ${JSON.stringify({
+            choices: [{
+              delta: {
+                tool_calls: [{
+                  index: 0,
+                  id: 'tc_wait',
+                  function: { name: 'team_wait_workers', arguments: JSON.stringify({ sessionIds: [lastSpawnedSid], waitAll: true, timeoutMs: 10_000 }) },
+                }],
+              },
+            }],
+          })}\n\ndata: [DONE]\n\n`)
+          return
+        }
+        res.write(`data: ${JSON.stringify({ choices: [{ delta: { content: 'TEAM_DONE_AFTER_ACTIVE_WORKER' }, finish_reason: null }] })}\n\n`)
+        res.write(`data: ${JSON.stringify({ choices: [{ delta: {}, finish_reason: 'stop' }] })}\n\n`)
+        res.end('data: [DONE]\n\n')
+      })
+    })
+    await new Promise(resolve => mockProv.listen(0, '127.0.0.1', resolve))
+    const mockProvPort = mockProv.address().port
+
+    const events = []
+    let localWs = null
+    const localCdp = http.createServer((req, res) => {
+      if (req.url === '/json/list') {
+        res.writeHead(200, { 'content-type': 'application/json' })
+        res.end(JSON.stringify([{
+          id: 'idle-page-1',
+          type: 'page',
+          title: 'Antigravity',
+          url: 'http://127.0.0.1:4100/c/conv_idle',
+          webSocketDebuggerUrl: `ws://127.0.0.1:${localCdp.address().port}/devtools/page/idle-page-1`,
+        }]))
+        return
+      }
+      res.writeHead(404).end()
+    })
+    localCdp.on('upgrade', (req, socket) => {
+      const accept = crypto.createHash('sha1').update(`${req.headers['sec-websocket-key']}258EAFA5-E914-47DA-95CA-C5AB0DC85B11`).digest('base64')
+      socket.write(`HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n`)
+      localWs = attachWs(socket, raw => {
+        const msg = JSON.parse(raw)
+        if (msg.method === 'Runtime.evaluate') {
+          const expr = msg.params?.expression || ''
+          events.push(expr)
+          if (expr.includes('__agySupplier?.version')) {
+            localWs.send({ id: msg.id, result: { result: { value: PKG_VERSION } } })
+            return
+          }
+          localWs.send({ id: msg.id, result: { result: { value: 1 } } })
+          return
+        }
+        localWs.send({ id: msg.id, result: {} })
+      })
+    })
+    await new Promise(resolve => localCdp.listen(0, '127.0.0.1', resolve))
+    fs.writeFileSync(portFile, `${localCdp.address().port}\n/devtools/browser/test\n`, 'utf8')
+
+    const localInj = createSupplierInjector({
+      getCatalog: () => [{
+        id: 'mock',
+        name: 'Mock',
+        protocol: 'openai',
+        baseUrl: `http://127.0.0.1:${mockProvPort}/v1`,
+        apiKey: 'sk-idle',
+        models: ['lead-model'],
+      }],
+      portFile,
+      mixStore,
+      healthStore,
+      sessionsDir,
+      historyDir: path.join(tmp, 'history'),
+      uiStatePath: path.join(tmp, 'ui.json'),
+      activeWorkspaceStore: path.join(tmp, 'ws.json'),
+      activeConversationStore: path.join(tmp, 'conv.json'),
+      mnemonDataDir: path.join(tmp, 'mnemon-empty'),
+      flushIntervalMs: 10,
+      pollIntervalMs: 80,
+      idleTimeoutMs: 320,
+      hardTimeoutMs: 10_000,
+      log: () => {},
+    })
+
+    const sendReq = (requestId, prompt) => localWs.send({
+      method: 'Runtime.bindingCalled',
+      params: {
+        name: '__agySupplierBridge',
+        payload: JSON.stringify({
+          type: 'complete',
+          requestId,
+          conversationId: 'conv_idle',
+          ref: 'mock::lead-model',
+          cwd: workspace,
+          toolsMode: 'web_readonly',
+          messages: [{ role: 'user', content: `/teamwork [skip-interview] ${prompt}` }],
+        }),
+      },
+    })
+
+    const waitForEvent = async (pred, timeoutMs = 6000) => {
+      const end = Date.now() + timeoutMs
+      while (Date.now() < end) {
+        const hit = events.find(pred)
+        if (hit) return hit
+        await new Promise(r => setTimeout(r, 25))
+      }
+      throw new Error('Timed out waiting for expected CDP host event')
+    }
+
+    try {
+      const waitEnd = Date.now() + 3000
+      while (!localWs && Date.now() < waitEnd) await new Promise(r => setTimeout(r, 20))
+      assert.ok(localWs, 'CDP websocket should connect')
+      await new Promise(r => setTimeout(r, 60))
+
+      // Case A: active worker runs ~600ms (> 320ms idleTimeoutMs) -> MUST complete, NOT idle-timeout!
+      sendReq('req_active_worker', 'active-worker-case')
+      const completeExpr = await waitForEvent(e => e.includes('__agySupplierHost?.complete("req_active_worker"'))
+      assert.match(completeExpr, /TEAM_DONE_AFTER_ACTIVE_WORKER/)
+      assert.equal(events.some(e => e.includes('__agySupplierHost?.error("req_active_worker"')), false)
+
+      // Case B: hung worker produces zero activity -> MUST still hit idle timeout!
+      sendReq('req_hung_worker', 'hung-worker-case')
+      const errExpr = await waitForEvent(e => e.includes('__agySupplierHost?.error("req_hung_worker"'))
+      assert.match(errExpr, /供应商调用空闲超时（20 分钟无进展）/)
+    } finally {
+      try { hungWorkerRes?.end() } catch {}
+      localInj.stop()
+      localCdp.close()
+      mockProv.close()
+      fs.rmSync(tmp, { recursive: true, force: true })
+    }
+  })
 })
