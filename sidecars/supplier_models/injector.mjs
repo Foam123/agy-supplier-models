@@ -507,6 +507,7 @@ export function createSupplierInjector({
 
   async function pushMixConfig(entry, force = false) {
     const cfg = loadMixConfig(mixStore)
+    const hasLsApi = Boolean(String(process.env.ANTIGRAVITY_LS_ADDRESS || '').trim() && String(process.env.ANTIGRAVITY_CSRF_TOKEN || '').trim())
     const signature = JSON.stringify([
       cfg.blindReviewMix,
       cfg.swarmMix,
@@ -523,9 +524,10 @@ export function createSupplierInjector({
       cfg.orchestratorExecutor || '',
       cfg.orchestratorExecutorReasoning || '',
       cfg.mcpServers || [],
+      hasLsApi,
     ])
     if (!force && mixSignature.get(entry.id) === signature) return
-    await evaluate(entry, `globalThis.__agySupplier?.setMixConfig?.(${JSON.stringify(cfg)}) ?? null`)
+    await evaluate(entry, `globalThis.__agySupplier?.setMixConfig?.(${JSON.stringify({ ...cfg, hasLsApi })}) ?? null`)
     mixSignature.set(entry.id, signature)
   }
 
@@ -763,6 +765,55 @@ export function createSupplierInjector({
           if (targetEntry.subscribedWorkerId === sid) void pushWorkerDetail(targetEntry, true).catch(() => {})
         }
       })
+      return
+    }
+    if (payload.type === 'createConversation') {
+      const reqId = String(payload.requestId || '').slice(0, 80)
+      const projectId = String(payload.projectId || '').trim().slice(0, 120)
+      const title = String(payload.title || '').trim().slice(0, 80)
+      const reply = resObj => evaluate(
+        entry,
+        `globalThis.__agySupplierHost?.bridgeResult?.(${JSON.stringify(reqId)}, ${JSON.stringify(resObj)}) ? 1 : 0`,
+      ).catch(() => {})
+      const lsAddr = String(process.env.ANTIGRAVITY_LS_ADDRESS || '').trim()
+      const csrf = String(process.env.ANTIGRAVITY_CSRF_TOKEN || '').trim()
+      if (!reqId || !lsAddr || !csrf) {
+        await reply({ ok: false, reason: !lsAddr || !csrf ? 'no_ls_env' : 'missing_request_id' })
+        return
+      }
+      try {
+        const body = {
+          ...(projectId ? { projectId } : {}),
+          ...(title ? { title } : {}),
+        }
+        const resp = await fetch(`http://${lsAddr}/product.v1.ConversationService/CreateConversation`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'Connect-Protocol-Version': '1',
+            'x-antigravity-csrf-token': csrf,
+          },
+          body: JSON.stringify(body),
+          signal: AbortSignal.timeout(8000),
+        })
+        if (!resp.ok) {
+          await reply({ ok: false, reason: `http_${resp.status}` })
+          return
+        }
+        const data = await resp.json()
+        const createdId = String(data?.conversation?.id || data?.id || '').trim()
+        if (!createdId) {
+          await reply({ ok: false, reason: 'missing_id' })
+          return
+        }
+        await reply({
+          ok: true,
+          id: createdId,
+          projectId: String(data?.conversation?.metadata?.projectId || projectId),
+        })
+      } catch (err) {
+        await reply({ ok: false, reason: redact(err?.message || err) })
+      }
       return
     }
     if (payload.type === 'openLocalLink') {

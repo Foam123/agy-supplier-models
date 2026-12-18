@@ -1,6 +1,6 @@
 export const CONSOLE_APP_URI = 'ui://agy-supplier-models/console.html'
 
-export function renderConsoleAppHtml(version = '1.8.1') {
+export function renderConsoleAppHtml(version = '1.8.2') {
   return `<!doctype html>
 <html lang="zh-CN">
 <head>

@@ -1,5 +1,5 @@
 (({ locale, setting, t, diagnostic, runtimeHash = '' }) => {
-  const VERSION = '1.8.1'
+  const VERSION = '1.8.2'
   if (globalThis.__agySupplier?.version === VERSION && globalThis.__agySupplier.locale === locale && globalThis.__agySupplier.localeSetting === setting && (!runtimeHash || globalThis.__agySupplier.runtimeHash === runtimeHash)) { globalThis.__agySupplier.ping?.(); return 'already-installed' }
   globalThis.__agySupplier?.dispose?.()
 
@@ -71,6 +71,9 @@
     seenRunningWorkerIds: new Set(),
     workerSessionsBootstrapped: false,
     liveMetricsByConv: new Map(),
+    bridgeWaiters: new Map(),
+    lastLandingCreate: null,
+    hasLsApi: false,
   }
 
   const conversationId = () => {
@@ -178,8 +181,11 @@
     } catch {}
     return null
   }
+  function nativeConversationService(anchor) {
+    return fiberValue(fiberFallbackAnchor(anchor), value => typeof value?.createConversation === 'function')
+  }
   function canCreateConversation(anchor) {
-    return Boolean(nativeService(anchor)?.startCascade && nativeRouter(anchor)?.navigate)
+    return Boolean((nativeConversationService(anchor)?.createConversation || nativeService(anchor)?.startCascade) && nativeRouter(anchor)?.navigate)
   }
 
   function clearLandingStatus() {
@@ -508,31 +514,108 @@
     } catch { return null }
   }
 
+  function callBridgeAsync(payload, timeoutMs = 6000) {
+    if (!ensureBindings()) return Promise.resolve({ ok: false, reason: 'bridge_not_ready' })
+    const requestId = `br_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`
+    return new Promise(resolve => {
+      const timer = setTimeout(() => {
+        state.bridgeWaiters.delete(requestId)
+        resolve({ ok: false, reason: 'timeout' })
+      }, timeoutMs)
+      timer.unref?.()
+      state.bridgeWaiters.set(requestId, result => {
+        clearTimeout(timer)
+        resolve(result || { ok: false, reason: 'empty' })
+      })
+      try {
+        globalThis.__agySupplierBridge(JSON.stringify({ ...payload, requestId }))
+      } catch (err) {
+        clearTimeout(timer)
+        state.bridgeWaiters.delete(requestId)
+        resolve({ ok: false, reason: String(err?.message || err) })
+      }
+    })
+  }
+
   async function createLandingConversation(prompt = '', selectionRef = '', anchor = null) {
     const service = nativeService(anchor)
+    const convService = nativeConversationService(anchor)
     const router = nativeRouter(anchor)
-    if (!service?.startCascade || !router?.navigate) throw new Error(t("当前页面无法自动创建会话"))
-    const id = crypto.randomUUID()
-    if (selectionRef) {
-      try { localStorage.setItem(selectionKeyFor(id), selectionRef) } catch {}
+    if ((!service?.startCascade && !convService?.createConversation) || !router?.navigate) {
+      throw new Error(t("当前页面无法自动创建会话"))
     }
     const project = selectedLandingProject(anchor)
-    const startReq = {
-      cascadeId: id,
-      trajectoryType: 2,
-      source: 1,
-      ...(project?.projectId ? { projectId: project.projectId } : {}),
-      ...(project?.workspaceUris?.length ? { workspaceUris: project.workspaceUris } : {}),
+    const title = String(prompt || '').replace(/\s+/g, ' ').trim().slice(0, 60)
+    let id = ''
+    let method = ''
+
+    // 1. Prefer React Fiber ConversationService.createConversation when available
+    if (project?.projectId && typeof convService?.createConversation === 'function') {
+      try {
+        const res = await convService.createConversation({
+          projectId: project.projectId,
+          ...(title ? { title } : {}),
+        })
+        const createdId = String(res?.conversation?.id || res?.id || res?.cascadeId || '').trim()
+        if (createdId) {
+          id = createdId
+          method = 'fiber.createConversation'
+        }
+      } catch {}
     }
-    try {
-      await service.startCascade(startReq)
-    } catch (err) {
-      if (startReq.projectId) {
-        const { projectId: _omit, ...fallbackReq } = startReq
-        await service.startCascade(fallbackReq)
-      } else {
-        throw err
+
+    // 2. Try sidecar bridge -> official product.v1.ConversationService/CreateConversation
+    if (!id && project?.projectId && state.hasLsApi) {
+      try {
+        const res = await callBridgeAsync({
+          type: 'createConversation',
+          projectId: project.projectId,
+          title,
+        }, 6000)
+        if (res?.ok && res?.id) {
+          id = String(res.id).trim()
+          method = 'sidecar.CreateConversation'
+        }
+      } catch {}
+    }
+
+    // 3. Fallback to legacy startCascade
+    if (!id) {
+      if (!service?.startCascade) throw new Error(t("当前页面无法自动创建会话"))
+      const fallbackId = crypto.randomUUID()
+      const startReq = {
+        cascadeId: fallbackId,
+        trajectoryType: 2,
+        source: 1,
+        ...(project?.projectId ? { projectId: project.projectId } : {}),
+        ...(project?.workspaceUris?.length ? { workspaceUris: project.workspaceUris } : {}),
       }
+      let startRes = null
+      try {
+        startRes = await service.startCascade(startReq)
+      } catch (err) {
+        if (startReq.projectId) {
+          const { projectId: _omit, ...fallbackReq } = startReq
+          startRes = await service.startCascade(fallbackReq)
+        } else {
+          throw err
+        }
+      }
+      id = String(startRes?.cascadeId || startRes?.conversation?.id || startRes?.id || fallbackId).trim()
+      method = 'service.startCascade'
+    }
+
+    state.lastLandingCreate = {
+      method,
+      id,
+      projectId: project?.projectId || '',
+      workspaceUris: project?.workspaceUris || [],
+      url: `${location.pathname || ''}${location.search || ''}`,
+      at: Date.now(),
+    }
+
+    if (selectionRef && id) {
+      try { localStorage.setItem(selectionKeyFor(id), selectionRef) } catch {}
     }
     const route = { to: `/c/${id}` }
     if (project?.projectId) route.search = prev => ({ ...prev, project: project.projectId })
@@ -540,11 +623,10 @@
     for (let i = 0; i < 60; i++) {
       if (hasConversationView()) {
         await new Promise(resolve => setTimeout(resolve, 250))
-        const title = String(prompt || '').replace(/\s+/g, ' ').trim().slice(0, 60)
-        if (title && typeof service.updateConversationAnnotations === 'function') {
+        if (method === 'service.startCascade' && title && typeof service?.updateConversationAnnotations === 'function') {
           try { await service.updateConversationAnnotations([id], { title }, true) } catch {}
         }
-        return { id, project }
+        return { id, project, method }
       }
       await new Promise(resolve => setTimeout(resolve, 100))
     }
@@ -4731,6 +4813,7 @@
       return true
     },
     setMixConfig(cfg) {
+      if (typeof cfg?.hasLsApi === 'boolean') state.hasLsApi = cfg.hasLsApi
       saveMixConfigLocal({
         ...(cfg || {}),
         hideMenuControls: Boolean(cfg?.hideMenuControls),
@@ -4744,12 +4827,19 @@
       }
       return { ok: true, mixConfig: { ...state.mixConfig } }
     },
+    bridgeResult(requestId, result) {
+      const fn = state.bridgeWaiters.get(requestId)
+      if (!fn) return false
+      state.bridgeWaiters.delete(requestId)
+      try { fn(result) } catch {}
+      return true
+    },
     notify(text, isError = false) {
       showLandingStatus(String(text || ''), Boolean(isError), { timeoutMs: 4000 })
       return true
     },
     state() {
-      return { version: VERSION, conversationId: conversationId(), selected: state.selected, reasoning: state.reasoning, pendingReasoning: state.pendingReasoning, mixConfig: { ...state.mixConfig }, models: allModels().length, pending: [...state.pending], bridgeReady: state.bridgeReady, creating: state.creating }
+      return { version: VERSION, conversationId: conversationId(), selected: state.selected, reasoning: state.reasoning, pendingReasoning: state.pendingReasoning, mixConfig: { ...state.mixConfig }, models: allModels().length, pending: [...state.pending], bridgeReady: state.bridgeReady, creating: state.creating, lastLandingCreate: state.lastLandingCreate }
     },
     ping() { ensureBindings(); return true },
     notify(message, isError = false) {
@@ -5523,6 +5613,7 @@
     workerDetail: (detail, sessionId) => hostApi.workerDetail(detail, sessionId),
     workerPatchPreview: (sessionId, preview) => hostApi.workerPatchPreview(sessionId, preview),
     openWorkerDrawer: sessionId => hostApi.openWorkerDrawer(sessionId),
+    bridgeResult: (requestId, result) => hostApi.bridgeResult(requestId, result),
     notify: (message, isError) => hostApi.notify(message, isError),
   }
   state.lastConversationId = conversationId()

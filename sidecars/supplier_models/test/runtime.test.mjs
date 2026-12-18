@@ -1885,4 +1885,62 @@ describe('runtime.js DOM, routing, streaming, context, and UX fixes', () => {
       env.cleanup()
     }
   })
+
+  it('prefers fiber.createConversation and sidecar CreateConversation for project-bound landing chats', async () => {
+    const env = createHarness({ initialPath: '/' })
+    try {
+      env.doc.querySelector('[data-testid="conversation-view"]')?.remove()
+      const createdReqs = []
+      const navArgs = []
+      const storeState = {
+        newConvoResourceSelector: {
+          isMagicWorkspaceSelected: false,
+          lastSelectedProjectId: 'proj-20',
+          lastLocalSelection: { kind: 'project', id: 'proj-20' },
+        },
+        sidebarProjects: {
+          projects: [{ id: 'proj-20', name: 'Proj20', folderUris: ['file:///h%3A/Study/2026/AI%20Test'] }],
+        },
+      }
+      env.composer.__reactFiber$test = {
+        tag: 10,
+        memoizedProps: {
+          value: {
+            store: { getState: () => storeState },
+            createConversation: async req => {
+              createdReqs.push(req)
+              return { conversation: { id: 'conv-server-proj-20', metadata: { projectId: req.projectId } } }
+            },
+            startCascade: async () => { throw new Error('startCascade should not be called when createConversation succeeds') },
+            sendUserCascadeMessage: async () => {},
+            getCascadeTrajectory: async () => ({ trajectory: { steps: [] } }),
+            navigate: async args => {
+              navArgs.push(args)
+              env.location.pathname = args.to
+              const newView = env.doc.createElement('div')
+              newView.setAttribute('data-testid', 'conversation-view')
+              env.doc.body.appendChild(newView)
+            },
+            buildRouteTree: () => {},
+          },
+        },
+        return: null,
+      }
+      env.trigger.setAttribute('aria-expanded', 'false')
+      pickFirstSupplierModel(env)
+      const sendBtn = env.composer.appendChild(env.doc.createElement('button'))
+      sendBtn.setAttribute('aria-label', 'Send message')
+      env.editor.textContent = 'test project createConversation'
+      env.clickEl(sendBtn)
+      await new Promise(resolve => setTimeout(resolve, 400))
+
+      assert.equal(createdReqs.length, 1)
+      assert.equal(createdReqs[0].projectId, 'proj-20')
+      assert.equal(navArgs[0].to, '/c/conv-server-proj-20')
+      assert.equal(env.sandbox.__agySupplier.state().lastLandingCreate?.method, 'fiber.createConversation')
+      assert.equal(env.bridgeCalls.at(-1)?.conversationId, 'conv-server-proj-20')
+    } finally {
+      env.cleanup()
+    }
+  })
 })
