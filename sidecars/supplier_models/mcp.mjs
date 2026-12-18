@@ -220,31 +220,31 @@ const TOOLS = [
     _meta: APP_ONLY_META,
   },
   {
-    name: 'supplier_app_health_reset',
+    name: 'app_health_reset',
     description: 'Internal console health reset.',
     inputSchema: { type: 'object', properties: { ref: { type: 'string' } } },
     _meta: APP_ONLY_META,
   },
   {
-    name: 'supplier_app_session_detail',
+    name: 'app_session_detail',
     description: 'Internal console session detail.',
     inputSchema: { type: 'object', properties: { sessionId: { type: 'string' } }, required: ['sessionId'] },
     _meta: APP_ONLY_META,
   },
   {
-    name: 'supplier_app_session_merge',
+    name: 'app_session_merge',
     description: 'Internal console worktree merge.',
     inputSchema: { type: 'object', properties: { sessionId: { type: 'string' }, dryRun: { type: 'boolean' }, cleanup: { type: 'boolean' } }, required: ['sessionId'] },
     _meta: APP_ONLY_META,
   },
   {
-    name: 'supplier_app_session_discard',
+    name: 'app_session_discard',
     description: 'Internal console worktree discard.',
     inputSchema: { type: 'object', properties: { sessionId: { type: 'string' } }, required: ['sessionId'] },
     _meta: APP_ONLY_META,
   },
   {
-    name: 'supplier_app_session_cancel',
+    name: 'app_session_cancel',
     description: 'Internal console worker cancel.',
     inputSchema: { type: 'object', properties: { sessionId: { type: 'string' } }, required: ['sessionId'] },
     _meta: APP_ONLY_META,
@@ -518,23 +518,23 @@ async function callTool(name, args = {}, { onProgress } = {}) {
     const results = await probeAllCatalog(providers)
     return { ok: true, results, health: loadHealthStore(healthStore) }
   }
-  if (name === 'supplier_app_health_reset') {
+  if (name === 'app_health_reset' || name === 'supplier_app_health_reset') {
     return { ok: true, health: resetHealth(String(args.ref || ''), healthStore) }
   }
-  if (name === 'supplier_app_session_detail') {
+  if (name === 'app_session_detail' || name === 'supplier_app_session_detail') {
     const session = getAgentSession(String(args.sessionId || ''), { includeConversation: true })
     return { ok: Boolean(session), session }
   }
-  if (name === 'supplier_app_session_merge') {
+  if (name === 'app_session_merge' || name === 'supplier_app_session_merge') {
     return mergeSupplierAgentWorktree(String(args.sessionId || ''), {
       dryRun: Boolean(args.dryRun),
       cleanup: args.cleanup !== false,
     })
   }
-  if (name === 'supplier_app_session_discard') {
+  if (name === 'app_session_discard' || name === 'supplier_app_session_discard') {
     return mergeSupplierAgentWorktree(String(args.sessionId || ''), { discard: true })
   }
-  if (name === 'supplier_app_session_cancel') {
+  if (name === 'app_session_cancel' || name === 'supplier_app_session_cancel') {
     return cancelSupplierAgent(String(args.sessionId || ''))
   }
   if (name === 'supplier_list_models') {

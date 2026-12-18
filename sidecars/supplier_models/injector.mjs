@@ -385,7 +385,190 @@ export function openLocalLink(rawUrl, { platform = process.platform, spawnImpl =
   }
 }
 
-function buildChatSystem(baseSystem, executor) {
+export function defaultMnemonDataDir() {
+  return process.env.MNEMON_DATA_DIR || join(homedir(), '.mnemon')
+}
+
+function truncateMnemonText(text, maxChars) {
+  const s = String(text || '').trim()
+  if (!s || !maxChars || s.length <= maxChars) return s
+  return `${s.slice(0, maxChars).trimEnd()}\n…（已截断，完整内容可按需读取）`
+}
+
+function readJsonSafeLocal(filePath) {
+  try {
+    if (!existsSync(filePath)) return null
+    return JSON.parse(readFileSync(filePath, 'utf8'))
+  } catch {
+    return null
+  }
+}
+
+function readTextSafeLocal(filePath) {
+  try {
+    if (!existsSync(filePath)) return ''
+    return readFileSync(filePath, 'utf8')
+  } catch {
+    return ''
+  }
+}
+
+function scoreMnemonDocAffinity(doc, cwd) {
+  if (!cwd) return 0
+  const normCwd = String(cwd).replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase()
+  if (!normCwd) return 0
+  const baseName = normCwd.split('/').filter(Boolean).pop() || ''
+  const sources = Array.isArray(doc?.sourcePaths) ? doc.sourcePaths : []
+  let score = 0
+  for (const sp of sources) {
+    const normSp = String(sp || '').replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase()
+    if (!normSp) continue
+    if (normSp === normCwd || normSp.startsWith(`${normCwd}/`) || normCwd.startsWith(`${normSp}/`)) {
+      score = Math.max(score, 10)
+    } else if (baseName && baseName.length >= 3 && normSp.includes(`/${baseName}`)) {
+      score = Math.max(score, 6)
+    }
+  }
+  if (score < 5 && baseName && baseName.length >= 3) {
+    const hay = `${doc?.title || ''} ${doc?.description || ''}`.toLowerCase()
+    if (hay.includes(baseName)) score = Math.max(score, 5)
+  }
+  return score
+}
+
+export function buildMnemonDirectContext({
+  mnemonDataDir = defaultMnemonDataDir(),
+  cwd = '',
+  mcpServers = [],
+  mode = 'read_only',
+} = {}) {
+  if (!mnemonDataDir || !existsSync(mnemonDataDir)) return ''
+  const settings = readJsonSafeLocal(join(mnemonDataDir, 'agy-settings.json')) || {}
+  const sources = settings.sources && typeof settings.sources === 'object' ? settings.sources : {}
+  const enhancements = settings.enhancements && typeof settings.enhancements === 'object' ? settings.enhancements : {}
+  const lightOpts = settings.lightContextOptions && typeof settings.lightContextOptions === 'object' ? settings.lightContextOptions : {}
+  const scopedOpts = settings.scopedOptions && typeof settings.scopedOptions === 'object' ? settings.scopedOptions : {}
+
+  const useRuntime = sources.runtime !== false
+  const useDocs = sources.documents !== false
+  const useGraph = sources.memorySpaces !== false
+  const isLight = enhancements.lightContext === true
+  const isScoped = enhancements.scoped === true
+  const autoCapture = enhancements.autoCapture !== false
+  const requireConfirm = settings.writeConfirmation?.requireConfirm === true
+
+  const userCap = isLight ? Math.max(400, Number(lightOpts.userMaxChars) || 1200) : 4000
+  const memCap = isLight ? Math.max(800, Number(lightOpts.memoryMaxChars) || 3200) : 8000
+  const docLimit = isLight ? Math.max(3, Number(lightOpts.maxDocsIndex) || 10) : 20
+  const docDescCap = isLight ? 60 : 90
+
+  const mnemonServer = (Array.isArray(mcpServers) ? mcpServers : []).find(
+    s => s && (s.id === 'agy-mnemon_mnemon' || s.alias === 'mnemon')
+  )
+  const writableSet = new Set(Array.isArray(scopedOpts.writableSources) ? scopedOpts.writableSources : ['runtime', 'documents', 'memorySpaces'])
+  const canWriteSource = src => Boolean(mnemonServer) && mode === 'workspace_write' && (!isScoped || writableSet.has(src))
+  const canWriteGraph = useGraph && canWriteSource('memorySpaces')
+  const canWriteDocs = useDocs && canWriteSource('documents')
+  const canWriteRuntime = useRuntime && canWriteSource('runtime')
+  const canWriteAny = canWriteGraph || canWriteDocs || canWriteRuntime
+
+  const sections = []
+  let hasContent = false
+
+  if (useRuntime) {
+    const userMd = readTextSafeLocal(join(mnemonDataDir, 'runtime', 'USER.md')).trim()
+    const memoryMd = readTextSafeLocal(join(mnemonDataDir, 'runtime', 'MEMORY.md')).trim()
+    if (userMd) {
+      hasContent = true
+      sections.push(`## Layer 1A: 用户画像 (runtime/USER.md)\n${truncateMnemonText(userMd, userCap)}`)
+    }
+    if (memoryMd) {
+      hasContent = true
+      sections.push(`## Layer 1B: 工作记忆 (runtime/MEMORY.md)\n${truncateMnemonText(memoryMd, memCap)}`)
+    }
+  }
+
+  if (useDocs) {
+    const idx = readJsonSafeLocal(join(mnemonDataDir, 'documents', 'index.json'))
+    const docs = Array.isArray(idx?.documents) ? idx.documents.filter(d => d && d.status === 'active') : []
+    if (docs.length > 0) {
+      const prioritizeWs = Boolean(cwd) && (!isScoped || scopedOpts.workspaceFirst !== false)
+      const ranked = docs.map(doc => ({ doc, aff: prioritizeWs ? scoreMnemonDocAffinity(doc, cwd) : 0 }))
+      ranked.sort((a, b) => b.aff - a.aff || String(b.doc.updatedAt || '').localeCompare(String(a.doc.updatedAt || '')))
+      const hasWsHit = ranked.some(x => x.aff >= 5)
+      const shown = ranked.slice(0, docLimit)
+      let descBudget = hasWsHit ? 6 : 5
+      const docLines = shown.map(({ doc, aff }) => {
+        const allowDesc = descBudget > 0 && (!hasWsHit || aff >= 5)
+        if (allowDesc) descBudget -= 1
+        const desc = allowDesc
+          ? String(doc.description || '').replace(/\s+/g, ' ').trim().slice(0, docDescCap)
+          : ''
+        return `- [${String(doc.id || '').slice(0, 8)}] ${doc.title || '(untitled)'}${desc ? ` — ${desc}` : ''}`
+      })
+      const hidden = docs.length - shown.length
+      if (hidden > 0) {
+        docLines.push(`（其余 ${hidden} 篇较早项目文档已折叠，可按需调用 mnemon_doc_search 检索）`)
+      }
+      hasContent = true
+      sections.push(`## Layer 2: 活跃项目文档 (按需调用 mnemon_doc_read 读取全文)\n${docLines.join('\n')}`)
+    }
+  }
+
+  if (mnemonServer) {
+    hasContent = true
+    const serverId = mnemonServer.id
+    const readTools = [
+      `\`mcp_call_tool({ server: "${serverId}", tool: "mnemon_recall", arguments: { query, limit: 10 } })\` / \`mnemon_search\` / \`mnemon_show\`（检索/查看知识图谱）`,
+      `\`mnemon_doc_read({ id })\` / \`mnemon_doc_search({ query })\`（读取/检索项目文档）`,
+      `\`mnemon_runtime_list({ target: "all" })\`（查看运行记忆条目）`,
+    ]
+    const writeTools = []
+    if (canWriteGraph) {
+      writeTools.push(`\`mnemon_remember({ content, category: "decision"|"insight"|"fact"|"preference"|"context", importance: 1..5, tags: [...], entities: [...] })\` 与 \`mnemon_link({ from, to, type: "supersedes"|"causes"|"relates" })\`（沉淀原子根因/决策/约束）`)
+    }
+    if (canWriteDocs) {
+      writeTools.push(`\`mnemon_doc_save({ id?, title, description?, content, sourcePaths? })\`（保存或迭代超过 500 字的多段架构方案/审计报告/交接文档）`)
+    }
+    if (canWriteRuntime) {
+      writeTools.push(`\`mnemon_runtime_save({ target: "user"|"memory", content, importance?: "critical"|"high"|"normal"|"low", index? })\`（仅在先 \`mnemon_runtime_list\` 确认后，用于长期用户偏好或硬环境约束）`)
+    }
+    const layer3Lines = [
+      `已通过外部 MCP 挂载 Mnemon（server="${serverId}"），调用任意 Mnemon 工具时必须经由 \`mcp_call_tool\` 传入 \`server: "${serverId}"\`、\`tool\` 与 \`arguments\`。`,
+      `- 只读检索：${readTools.join('；')}。`,
+    ]
+    if (canWriteAny) {
+      layer3Lines.push(`- 持久化写入：${writeTools.join('；')}。`)
+    } else {
+      layer3Lines.push('- 当前处于只读模式：仅可调用上述只读检索工具，禁止调用写入/删除记忆工具。')
+    }
+    sections.push(`## Layer 3: Mnemon 知识图谱与 MCP 读写规范\n${layer3Lines.join('\n')}`)
+
+    if (canWriteAny && autoCapture) {
+      const captureLines = [
+        '在当前对话中，一旦完成具有跨会话复用价值的架构决策、疑难 Bug 根因定位、新项目关键参数确认、用户明确提出的长期偏好或本机环境约束，请在最终回复前先调用 `mnemon_search` 查重，再主动调用 `mnemon_remember`（原子结论建议 ≤350 字，tags 用小写；若替代旧结论补调 `mnemon_link`）或 `mnemon_doc_save` 予以沉淀。',
+        '若仅为常规闲聊、一次性问答或普通小改动，则无需写入记忆。',
+      ]
+      if (requireConfirm) {
+        captureLines.push('当前已开启写入确认：在调用任何记忆写入工具前，先简要告知用户拟写入的内容并征得同意。')
+      }
+      sections.push(`## 增强：主动记录已开启\n${captureLines.join('\n')}`)
+    }
+
+    sections.push(
+      '## 紧凑记忆底栏（Compact Turn Memory Bar）\n'
+      + '凡是本轮调用了任意 `mnemon_*` 读写工具，或明确依赖上述长期记忆回答用户，请在最终回复最末尾追加一行：\n'
+      + '`🧠 Memory: read [<items>] | wrote [<items>]`\n'
+      + '（空的一侧省略；本轮未使用记忆则不输出该行。）'
+    )
+  }
+
+  if (!hasContent) return ''
+  const modeLabel = canWriteAny ? (autoCapture ? '读写 + 主动记录' : '读写') : '只读'
+  return `<agy-mnemon-context data-dir="${mnemonDataDir}" mode="${modeLabel}">\nMnemon 持久化记忆已注入直连内部工人（与 Antigravity 主对话共享同一套三层记忆库）。\n\n${sections.join('\n\n')}\n</agy-mnemon-context>`
+}
+
+function buildChatSystem(baseSystem, executor, { mnemonDataDir = defaultMnemonDataDir() } = {}) {
   const parts = [baseSystem || 'You are a helpful assistant answering inside the Antigravity chat box through a custom supplier model.']
   if (executor.allowWeb) {
     parts.push('You have live internet access via `web_search` and `web_fetch`. Use them whenever the user asks for current events, online docs, URLs, or facts you need to verify.')
@@ -411,6 +594,15 @@ function buildChatSystem(baseSystem, executor) {
       parts.push('You are in read-only mode: only invoke non-mutating/inspection MCP tools.')
     }
   }
+  const mnemonBlock = buildMnemonDirectContext({
+    mnemonDataDir,
+    cwd: executor.cwd || '',
+    mcpServers: executor.mcpServers || [],
+    mode: executor.mode || 'read_only',
+  })
+  if (mnemonBlock) {
+    parts.push(mnemonBlock)
+  }
   parts.push('Never claim you cannot access the internet or files when these tools are provided—call the tools directly.')
   return parts.join('\n')
 }
@@ -430,6 +622,7 @@ export function createSupplierInjector({
   historyDir = defaultHistoryDir(),
   uiStatePath = defaultUiStatePath(),
   sessionsDir = defaultSessionsDir(),
+  mnemonDataDir = defaultMnemonDataDir(),
   auditLog,
 } = {}) {
   const sockets = new Map()
@@ -1220,7 +1413,7 @@ export function createSupplierInjector({
         const activeTools = teamBundle ? [...executor.definitions, ...teamBundle.definitions] : executor.definitions
         let protocolMessages = formatProtocolMessages(messages, provider.protocol)
         let imagesStripped = false
-        const baseChatSystem = buildChatSystem(baseSystem, executor)
+        const baseChatSystem = buildChatSystem(baseSystem, executor, { mnemonDataDir })
         const systemPrompt = teamBundle
           ? `${baseChatSystem}\n\n${buildTeamworkSystemPrompt({
             parsed: teamworkCtx.parsed,

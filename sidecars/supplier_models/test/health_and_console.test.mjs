@@ -151,12 +151,12 @@ describe('health.mjs circuit breaker, EWMA latency, fallback, and console UI', (
     const sideScript = SIDE_PANEL_HTML.match(/<script>([\s\S]*)<\/script>/)?.[1] || ''
     assert.doesNotThrow(() => new Function(sideScript))
 
-    const consoleHtml = renderConsoleAppHtml('1.8.2')
+    const consoleHtml = renderConsoleAppHtml('1.8.3')
     assert.equal(consoleHtml.includes('.innerHTML'), false)
     assert.ok(consoleHtml.includes('完整对话'))
     assert.ok(consoleHtml.includes('工具轨迹'))
     assert.ok(consoleHtml.includes('refreshExpandedDetails'))
-    assert.ok(consoleHtml.includes('supplier_app_session_cancel'))
+    assert.ok(consoleHtml.includes('app_session_cancel'))
     const appScript = consoleHtml.match(/<script>([\s\S]*)<\/script>/)?.[1] || ''
     assert.doesNotThrow(() => new Function(appScript))
   })

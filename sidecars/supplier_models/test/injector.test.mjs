@@ -6,7 +6,7 @@ import os from 'node:os'
 import path from 'node:path'
 import vm from 'node:vm'
 import { after, before, describe, it } from 'node:test'
-import { compactProtocolToolOutputs, createSupplierInjector, openLocalLink, parseWorkspacePath, readLocalImageDataUrl, resolveLocalLinkTarget, resolveMaxChatToolTurns, targetPage } from '../injector.mjs'
+import { buildMnemonDirectContext, compactProtocolToolOutputs, createSupplierInjector, openLocalLink, parseWorkspacePath, readLocalImageDataUrl, resolveLocalLinkTarget, resolveMaxChatToolTurns, targetPage } from '../injector.mjs'
 import { loadConversationHistory, loadUiState, saveConversationHistory, saveUiState } from '../history_store.mjs'
 import { SIDE_PANEL_HTML, snapshotCoreFiles } from '../main.mjs'
 
@@ -1067,6 +1067,111 @@ describe('injector.mjs CDP orchestration and main.mjs Web UI safety', () => {
     } finally {
       httpInjector?.stop()
       if (httpCdpServer) await new Promise(resolve => httpCdpServer.close(resolve))
+      fs.rmSync(tmp, { recursive: true, force: true })
+    }
+  })
+
+  it('buildMnemonDirectContext injects runtime memory, workspace-ranked active docs, and MCP write/auto-capture rules', () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-mnemon-ctx-'))
+    try {
+      fs.mkdirSync(path.join(tmp, 'runtime'), { recursive: true })
+      fs.mkdirSync(path.join(tmp, 'documents'), { recursive: true })
+      fs.writeFileSync(path.join(tmp, 'runtime', 'USER.md'), '偏好直接可执行方案；禁止弹出黑窗口。', 'utf8')
+      fs.writeFileSync(path.join(tmp, 'runtime', 'MEMORY.md'), '项目 A 红线：配置文件必须无 BOM GBK。', 'utf8')
+      fs.writeFileSync(path.join(tmp, 'documents', 'index.json'), JSON.stringify({
+        version: 1,
+        documents: [
+          {
+            id: 'aaaa1111-0000-0000-0000-000000000000',
+            title: '无关项目旧文档',
+            description: '较早归档以外的普通文档',
+            status: 'active',
+            sourcePaths: ['D:/Other/Repo'],
+            updatedAt: '2026-12-18T12:00:00Z',
+          },
+          {
+            id: 'bbbb2222-0000-0000-0000-000000000000',
+            title: '585-ICES 审计报告',
+            description: '工作区命中文档',
+            status: 'active',
+            sourcePaths: ['J:/Project/2026/585-ICES'],
+            updatedAt: '2026-12-14T12:00:00Z',
+          },
+          {
+            id: 'cccc3333-0000-0000-0000-000000000000',
+            title: '已归档文档不应出现',
+            description: 'archived',
+            status: 'archived',
+            sourcePaths: ['J:/Project/2026/585-ICES'],
+            updatedAt: '2026-12-18T15:00:00Z',
+          },
+        ],
+      }), 'utf8')
+      fs.writeFileSync(path.join(tmp, 'agy-settings.json'), JSON.stringify({
+        sources: { runtime: true, documents: true, memorySpaces: true },
+        enhancements: { autoCapture: true, lightContext: false, scoped: false },
+      }), 'utf8')
+
+      // 1. Full write mode with agy-mnemon_mnemon attached
+      const fullCtx = buildMnemonDirectContext({
+        mnemonDataDir: tmp,
+        cwd: 'J:\\Project\\2026\\585-ICES',
+        mcpServers: [{ id: 'agy-mnemon_mnemon', alias: 'mnemon' }],
+        mode: 'workspace_write',
+      })
+      assert.ok(fullCtx.includes('<agy-mnemon-context'))
+      assert.ok(fullCtx.includes('mode="读写 + 主动记录"'))
+      assert.ok(fullCtx.includes('偏好直接可执行方案'))
+      assert.ok(fullCtx.includes('项目 A 红线'))
+      assert.ok(fullCtx.includes('[bbbb2222] 585-ICES 审计报告'))
+      assert.equal(fullCtx.includes('已归档文档不应出现'), false)
+      assert.ok(fullCtx.indexOf('[bbbb2222]') < fullCtx.indexOf('[aaaa1111]'), 'workspace-matched doc should rank first')
+      assert.ok(fullCtx.includes('server: "agy-mnemon_mnemon"'))
+      assert.ok(fullCtx.includes('mnemon_remember'))
+      assert.ok(fullCtx.includes('主动记录已开启'))
+      assert.ok(fullCtx.includes('🧠 Memory:'))
+
+      // 2. Read-only mode blocks write/autoCapture instructions
+      const roCtx = buildMnemonDirectContext({
+        mnemonDataDir: tmp,
+        cwd: 'J:\\Project\\2026\\585-ICES',
+        mcpServers: [{ id: 'agy-mnemon_mnemon', alias: 'mnemon' }],
+        mode: 'read_only',
+      })
+      assert.ok(roCtx.includes('mode="只读"'))
+      assert.ok(roCtx.includes('偏好直接可执行方案'))
+      assert.ok(roCtx.includes('禁止调用写入/删除记忆工具'))
+      assert.equal(roCtx.includes('主动记录已开启'), false)
+
+      // 3. No mnemon MCP attached -> runtime/docs read-only context only
+      const noMcpCtx = buildMnemonDirectContext({
+        mnemonDataDir: tmp,
+        cwd: '',
+        mcpServers: [],
+        mode: 'workspace_write',
+      })
+      assert.ok(noMcpCtx.includes('mode="只读"'))
+      assert.ok(noMcpCtx.includes('偏好直接可执行方案'))
+      assert.equal(noMcpCtx.includes('mcp_call_tool'), false)
+
+      // 4. autoCapture=false disables auto-capture section while keeping write tools
+      fs.writeFileSync(path.join(tmp, 'agy-settings.json'), JSON.stringify({
+        sources: { runtime: true, documents: true, memorySpaces: true },
+        enhancements: { autoCapture: false, lightContext: true, scoped: false },
+        lightContextOptions: { userMaxChars: 500, memoryMaxChars: 900, maxDocsIndex: 5 },
+      }), 'utf8')
+      const noAutoCtx = buildMnemonDirectContext({
+        mnemonDataDir: tmp,
+        mcpServers: [{ id: 'agy-mnemon_mnemon', alias: 'mnemon' }],
+        mode: 'workspace_write',
+      })
+      assert.ok(noAutoCtx.includes('mode="读写"'))
+      assert.ok(noAutoCtx.includes('mnemon_remember'))
+      assert.equal(noAutoCtx.includes('主动记录已开启'), false)
+
+      // 5. Missing dir returns empty string cleanly
+      assert.equal(buildMnemonDirectContext({ mnemonDataDir: path.join(tmp, 'does-not-exist') }), '')
+    } finally {
       fs.rmSync(tmp, { recursive: true, force: true })
     }
   })

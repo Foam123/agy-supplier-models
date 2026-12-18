@@ -1006,4 +1006,57 @@ describe('provider.mjs resolveModelRef and agent.mjs 4-protocol tool loops', () 
       fs.rmSync(tmp, { recursive: true, force: true })
     }
   })
+
+  it('locks running worker order by createdAt ascending (tie-break sessionId) while sorting finished workers by updatedAt descending', () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-sup-sort-'))
+    const sessionsDir = path.join(tmp, 'sessions')
+    const liveAsksDir = path.join(tmp, 'live-asks')
+    fs.mkdirSync(sessionsDir, { recursive: true })
+    fs.mkdirSync(liveAsksDir, { recursive: true })
+    try {
+      const base = Date.now() - 60_000
+      // Three running workers whose updatedAt flips inversely to createdAt
+      fs.writeFileSync(path.join(sessionsDir, 'sa_run_1.json'), JSON.stringify({
+        id: 'sa_run_1', ref: 'p1::m1', role: 'W1', status: 'running', ownerPid: process.pid,
+        createdAt: base + 1000, updatedAt: base + 5000,
+      }))
+      fs.writeFileSync(path.join(sessionsDir, 'sa_run_2b.json'), JSON.stringify({
+        id: 'sa_run_2b', ref: 'p1::m1', role: 'W2B', status: 'running', ownerPid: process.pid,
+        createdAt: base + 2000, updatedAt: base + 99_000,
+      }))
+      fs.writeFileSync(path.join(sessionsDir, 'sa_run_2a.json'), JSON.stringify({
+        id: 'sa_run_2a', ref: 'p1::m1', role: 'W2A', status: 'running', ownerPid: process.pid,
+        createdAt: base + 2000, updatedAt: base + 10_000,
+      }))
+      // Finished workers below running, sorted by updatedAt desc
+      fs.writeFileSync(path.join(sessionsDir, 'sa_done_old.json'), JSON.stringify({
+        id: 'sa_done_old', ref: 'p1::m1', role: 'DoneOld', status: 'completed',
+        createdAt: base + 500, updatedAt: base + 30_000,
+      }))
+      fs.writeFileSync(path.join(sessionsDir, 'sa_done_new.json'), JSON.stringify({
+        id: 'sa_done_new', ref: 'p1::m1', role: 'DoneNew', status: 'completed',
+        createdAt: base + 300, updatedAt: base + 80_000,
+      }))
+      // Live ask running worker dispatched between sa_run_1 and sa_run_2a
+      saveLiveAskRecord({
+        id: 'ask_run_mid', kind: 'parallel', role: 'AskMid', ref: 'p1::m2',
+        status: 'running', createdAt: base + 1500, updatedAt: base + 120_000,
+      }, liveAsksDir)
+
+      const onlyAgents = listAgentSessions({ sessionsDir })
+      assert.deepEqual(
+        onlyAgents.map(s => s.sessionId),
+        ['sa_run_1', 'sa_run_2a', 'sa_run_2b', 'sa_done_new', 'sa_done_old'],
+      )
+
+      const combined = listAllWorkerSessions({ sessionsDir, liveAsksDir })
+      assert.deepEqual(
+        combined.map(s => s.sessionId),
+        ['sa_run_1', 'ask_run_mid', 'sa_run_2a', 'sa_run_2b', 'sa_done_new', 'sa_done_old'],
+      )
+    } finally {
+      clearMemorySessionsForTest()
+      fs.rmSync(tmp, { recursive: true, force: true })
+    }
+  })
 })

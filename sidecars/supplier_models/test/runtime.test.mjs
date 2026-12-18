@@ -1522,9 +1522,17 @@ describe('runtime.js DOM, routing, streaming, context, and UX fixes', () => {
       assert.equal(webCall.url, 'https://example.com/a*b')
 
       // Partial unclosed markdown link mid-stream must not create a premature broken button
+      // and must not trigger catastrophic regex backtracking on long file:// paths.
       await env.sendText('stream partial')
       const reqId2 = env.bridgeCalls.at(-1).requestId
-      env.sandbox.__agySupplierHost.delta(reqId2, '目录：[demo](file:///C:/project/user_15317', 'convA')
+      const t0 = performance.now()
+      env.sandbox.__agySupplierHost.delta(
+        reqId2,
+        '目录：[修复后截图](file:///H:/Study/2026/电气图/plc_cabinet_studio/tools/_tmp/' + 'segment_'.repeat(30),
+        'convA',
+      )
+      const elapsedMs = performance.now() - t0
+      assert.ok(elapsedMs < 500, `unclosed long markdown link took too long: ${elapsedMs.toFixed(1)}ms`)
       const streamBodies = env.doc.querySelectorAll('.agy-supplier-body')
       assert.equal(streamBodies.at(-1).innerHTML.includes('data-agy-supplier-file-link'), false)
     } finally {
@@ -1939,6 +1947,100 @@ describe('runtime.js DOM, routing, streaming, context, and UX fixes', () => {
       assert.equal(navArgs[0].to, '/c/conv-server-proj-20')
       assert.equal(env.sandbox.__agySupplier.state().lastLandingCreate?.method, 'fiber.createConversation')
       assert.equal(env.bridgeCalls.at(-1)?.conversationId, 'conv-server-proj-20')
+    } finally {
+      env.cleanup()
+    }
+  })
+
+  it('reuses worker overview rows, pill button, and drawer tabs in place across streaming updates without rebuilding DOM', () => {
+    const env = createHarness({ preferredLocale: 'zh-CN' })
+    try {
+      const ovPanel = env.doc.body.appendChild(env.doc.createElement('div'))
+      ovPanel.setAttribute('data-testid', 'overview-panel')
+      const now = Date.now()
+      const makeList = (phase1, phase2, status2 = 'running') => [
+        {
+          sessionId: 'sa_w1',
+          ref: 'prov_a::group/deepseek-v4-flash',
+          role: '工人1',
+          parentConversationId: 'convA',
+          mode: 'read_only',
+          status: 'running',
+          currentTurn: 1,
+          maxTurns: -1,
+          livePhase: phase1,
+          toolCalls: 0,
+          filesModified: [],
+          createdAt: now - 5000,
+          updatedAt: now - 1000,
+        },
+        {
+          sessionId: 'sa_w2',
+          ref: 'prov_a::auto/minimax-m4',
+          role: '工人2',
+          parentConversationId: 'convA',
+          mode: 'read_only',
+          status: status2,
+          currentTurn: 2,
+          maxTurns: -1,
+          livePhase: phase2,
+          toolCalls: 1,
+          filesModified: [],
+          createdAt: now - 4000,
+          updatedAt: now,
+        },
+      ]
+
+      env.sandbox.__agySupplierHost.workerSessions(makeList('思考中 (100字)', '思考中 (200字)'))
+      const ovBox = env.doc.querySelector('[data-agy-supplier-worker-overview]')
+      const row1Before = ovBox.querySelector('[data-agy-supplier-worker-open="sa_w1"]')
+      const row2Before = ovBox.querySelector('[data-agy-supplier-worker-open="sa_w2"]')
+      const pillBtnBefore = env.doc.querySelector('[data-agy-supplier-worker-pill] .agy-sup-wp-main')
+      assert.ok(row1Before && row2Before && pillBtnBefore)
+
+      // Streaming tick updates text in place without replacing DOM nodes
+      env.sandbox.__agySupplierHost.workerSessions(makeList('思考中 (16006字)', '回复中 (480字)'))
+      const row1After = ovBox.querySelector('[data-agy-supplier-worker-open="sa_w1"]')
+      const row2After = ovBox.querySelector('[data-agy-supplier-worker-open="sa_w2"]')
+      const pillBtnAfter = env.doc.querySelector('[data-agy-supplier-worker-pill] .agy-sup-wp-main')
+      assert.strictEqual(row1After, row1Before, 'overview row 1 button must be reused in place')
+      assert.strictEqual(row2After, row2Before, 'overview row 2 button must be reused in place')
+      assert.strictEqual(pillBtnAfter, pillBtnBefore, 'floating pill main button must be reused in place')
+      assert.match(row1After.querySelector('.agy-sup-wo-sub').textContent, /16006字/)
+      assert.match(row2After.querySelector('.agy-sup-wo-sub').textContent, /480字/)
+
+      // Open drawer on sa_w1 and verify tabs & active body survive background worker ticks
+      env.clickEl(row1After)
+      env.sandbox.__agySupplierHost.workerDetail({
+        sessionId: 'sa_w1',
+        ref: 'prov_a::group/deepseek-v4-flash',
+        role: '工人1',
+        parentConversationId: 'convA',
+        mode: 'read_only',
+        status: 'running',
+        currentTurn: 1,
+        maxTurns: -1,
+        conversation: [{ role: 'user', text: '任务1' }],
+        live: { turn: 1, phase: 'thinking', thinking: '思考片段', text: '' },
+        createdAt: now - 5000,
+        updatedAt: now,
+      }, 'sa_w1')
+
+      const drawer = env.doc.querySelector('[data-agy-supplier-worker-drawer]')
+      const tab1Before = drawer.querySelector('[data-agy-supplier-worker-tab="sa_w1"]')
+      const tab2Before = drawer.querySelector('[data-agy-supplier-worker-tab="sa_w2"]')
+      const bodyBefore = drawer.querySelector('.agy-sup-wd-body')
+      assert.ok(tab1Before && tab2Before && bodyBefore)
+
+      // Background worker 2 finishes while drawer is viewing worker 1
+      env.sandbox.__agySupplierHost.workerSessions(makeList('思考中 (16006字)', '', 'completed'))
+      const tab1After = drawer.querySelector('[data-agy-supplier-worker-tab="sa_w1"]')
+      const tab2After = drawer.querySelector('[data-agy-supplier-worker-tab="sa_w2"]')
+      const bodyAfter = drawer.querySelector('.agy-sup-wd-body')
+      assert.strictEqual(tab1After, tab1Before, 'drawer tab 1 must be reused in place')
+      assert.strictEqual(tab2After, tab2Before, 'drawer tab 2 must be reused in place')
+      assert.strictEqual(tab2After.querySelector('.agy-sup-w-dot').getAttribute('data-status'), 'completed')
+      assert.strictEqual(bodyAfter, bodyBefore, 'active worker drawer body must not rebuild when only another worker ticks')
     } finally {
       env.cleanup()
     }

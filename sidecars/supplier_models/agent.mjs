@@ -1804,6 +1804,25 @@ function summarizeLivePhase(live) {
   return ''
 }
 
+function compareWorkerSessions(a, b) {
+  const aRun = a?.status === 'running' ? 1 : 0
+  const bRun = b?.status === 'running' ? 1 : 0
+  if (aRun !== bRun) return bRun - aRun
+  if (aRun === 1) {
+    const ca = Number(a?.createdAt) || 0
+    const cb = Number(b?.createdAt) || 0
+    if (ca !== cb) return ca - cb
+    return String(a?.sessionId || '').localeCompare(String(b?.sessionId || ''))
+  }
+  const ua = Number(a?.updatedAt) || 0
+  const ub = Number(b?.updatedAt) || 0
+  if (ua !== ub) return ub - ua
+  const ca = Number(a?.createdAt) || 0
+  const cb = Number(b?.createdAt) || 0
+  if (ca !== cb) return cb - ca
+  return String(a?.sessionId || '').localeCompare(String(b?.sessionId || ''))
+}
+
 export function listAgentSessions({ limit = 20, sessionsDir = defaultSessionsDir() } = {}) {
   const map = new Map()
   const activeFiles = new Set()
@@ -1879,12 +1898,7 @@ export function listAgentSessions({ limit = 20, sessionsDir = defaultSessionsDir
     })
   }
   return [...map.values()]
-    .sort((a, b) => {
-      const aRun = a.status === 'running' ? 1 : 0
-      const bRun = b.status === 'running' ? 1 : 0
-      if (aRun !== bRun) return bRun - aRun
-      return (b.updatedAt || 0) - (a.updatedAt || 0)
-    })
+    .sort(compareWorkerSessions)
     .slice(0, Math.max(1, limit))
 }
 
@@ -2001,12 +2015,7 @@ export function listLiveAsks({ limit = 12, liveAsksDir = defaultLiveAsksDir() } 
     } catch {}
   }
   return out
-    .sort((a, b) => {
-      const aRun = a.status === 'running' ? 1 : 0
-      const bRun = b.status === 'running' ? 1 : 0
-      if (aRun !== bRun) return bRun - aRun
-      return (b.updatedAt || 0) - (a.updatedAt || 0)
-    })
+    .sort(compareWorkerSessions)
     .slice(0, Math.max(1, limit))
 }
 
@@ -2014,12 +2023,7 @@ export function listAllWorkerSessions({ limit = 16, sessionsDir = defaultSession
   const agents = listAgentSessions({ limit, sessionsDir })
   const asks = listLiveAsks({ limit, liveAsksDir })
   return [...agents, ...asks]
-    .sort((a, b) => {
-      const aRun = a.status === 'running' ? 1 : 0
-      const bRun = b.status === 'running' ? 1 : 0
-      if (aRun !== bRun) return bRun - aRun
-      return (b.updatedAt || 0) - (a.updatedAt || 0)
-    })
+    .sort(compareWorkerSessions)
     .slice(0, Math.max(1, limit))
 }
 

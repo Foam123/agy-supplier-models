@@ -1,6 +1,6 @@
 export const CONSOLE_APP_URI = 'ui://agy-supplier-models/console.html'
 
-export function renderConsoleAppHtml(version = '1.8.2') {
+export function renderConsoleAppHtml(version = '1.8.3') {
   return `<!doctype html>
 <html lang="zh-CN">
 <head>
@@ -713,7 +713,7 @@ function renderAll(d) {
       cancelBtn.type = 'button'
       cancelBtn.addEventListener('click', async () => {
         cancelBtn.disabled = true
-        try { await bridge.callTool('supplier_app_session_cancel', { sessionId: s.sessionId }); setNote('已发送停止指令'); await tick(true) }
+        try { await bridge.callTool('app_session_cancel', { sessionId: s.sessionId }); setNote('已发送停止指令'); await tick(true) }
         catch (e) { setNote('停止失败：' + e.message, true) }
         finally { cancelBtn.disabled = false }
       })
@@ -729,7 +729,7 @@ function renderAll(d) {
       }
       detBtn.disabled = true
       try {
-        const res = await bridge.callTool('supplier_app_session_detail', { sessionId: s.sessionId })
+        const res = await bridge.callTool('app_session_detail', { sessionId: s.sessionId })
         if (res?.session) sessionDetails.set(s.sessionId, res.session)
         expandedSessions.add(s.sessionId)
         renderAll(d)
@@ -747,7 +747,7 @@ function renderAll(d) {
         mergeBtn.addEventListener('click', async () => {
           mergeBtn.disabled = true
           try {
-            const res = await bridge.callTool('supplier_app_session_merge', { sessionId: s.sessionId })
+            const res = await bridge.callTool('app_session_merge', { sessionId: s.sessionId })
             setNote(res.ok ? '已合入主工作区并清理 worktree' : (res.error || '合入冲突'), !res.ok)
             await tick(true)
           } catch (e) { setNote('合入失败：' + e.message, true) }
@@ -759,7 +759,7 @@ function renderAll(d) {
       discBtn.type = 'button'
       discBtn.addEventListener('click', async () => {
         discBtn.disabled = true
-        try { await bridge.callTool('supplier_app_session_discard', { sessionId: s.sessionId }); await tick(true) }
+        try { await bridge.callTool('app_session_discard', { sessionId: s.sessionId }); await tick(true) }
         catch (e) { setNote('丢弃失败：' + e.message, true) }
         finally { discBtn.disabled = false }
       })
@@ -820,7 +820,7 @@ async function refreshExpandedDetails(sessions) {
     if (!summary) continue
     if (summary.status === 'running' || !cached || Number(cached.updatedAt || 0) !== Number(summary.updatedAt || 0)) {
       try {
-        const res = await bridge.callTool('supplier_app_session_detail', { sessionId: sid })
+        const res = await bridge.callTool('app_session_detail', { sessionId: sid })
         if (res?.session) {
           sessionDetails.set(sid, res.session)
           updated = true
@@ -863,7 +863,7 @@ document.getElementById('probeAllBtn').addEventListener('click', async () => {
 })
 document.getElementById('resetHealthBtn').addEventListener('click', async () => {
   try {
-    await bridge.callTool('supplier_app_health_reset', {})
+    await bridge.callTool('app_health_reset', {})
     setNote('已重置全部模型状态')
     await tick(true)
   } catch (e) { setNote('重置失败：' + e.message, true) }

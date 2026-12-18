@@ -284,12 +284,16 @@ describe('mcp.mjs stdio MCP server end-to-end (v1.5.0)', () => {
       'supplier_app_status',
       'supplier_app_mix',
       'supplier_app_probe',
-      'supplier_app_health_reset',
-      'supplier_app_session_detail',
-      'supplier_app_session_merge',
-      'supplier_app_session_discard',
-      'supplier_app_session_cancel',
+      'app_health_reset',
+      'app_session_detail',
+      'app_session_merge',
+      'app_session_discard',
+      'app_session_cancel',
     ])
+    for (const tool of list.result.tools) {
+      const fullName = `mcp_agy-supplier-models_supplier_models_${tool.name}`
+      assert.match(fullName, /^[a-zA-Z0-9_-]{1,64}$/, `MCP tool full name exceeds Antigravity 64-char limit: ${fullName} (${fullName.length})`)
+    }
 
     // Default slim output omits reasoning string but returns reasoningChars
     const askRes = await client.request('tools/call', {

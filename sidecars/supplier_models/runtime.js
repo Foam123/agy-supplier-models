@@ -1,5 +1,5 @@
 (({ locale, setting, t, diagnostic, runtimeHash = '' }) => {
-  const VERSION = '1.8.2'
+  const VERSION = '1.8.3'
   if (globalThis.__agySupplier?.version === VERSION && globalThis.__agySupplier.locale === locale && globalThis.__agySupplier.localeSetting === setting && (!runtimeHash || globalThis.__agySupplier.runtimeHash === runtimeHash)) { globalThis.__agySupplier.ping?.(); return 'already-installed' }
   globalThis.__agySupplier?.dispose?.()
 
@@ -1079,6 +1079,7 @@
       .agy-sup-wd-resizer{position:absolute;top:0;left:0;bottom:0;width:6px;cursor:ew-resize;z-index:5;background:transparent;transition:background-color .14s ease}
       .agy-sup-wd-resizer:hover,.agy-sup-wd-resizer[data-dragging="true"]{background:color-mix(in srgb,var(--primary,#2563eb) 32%,transparent)}
       .agy-sup-wd-main{display:flex;flex-direction:column;flex:1;min-height:0;overflow:hidden}
+      .agy-sup-wd-content{display:flex;flex-direction:column;flex:1;min-height:0;overflow:hidden}
       .agy-sup-wd-btn[data-active="true"]{background:var(--foreground,#111);color:var(--background,#fff);border-color:var(--foreground,#111)}
       .agy-sup-w-diff-card{border:1px solid var(--border,color-mix(in srgb,var(--foreground,#888) 18%,transparent));border-radius:8px;overflow:hidden;background:var(--card,var(--background,#fff))}
       .agy-sup-w-diff-card summary{cursor:pointer;list-style:none;padding:6px 10px;font-size:12px;line-height:16px;font-weight:500;color:var(--foreground,#111);background:var(--secondary,color-mix(in srgb,var(--foreground,#888) 6%,transparent));display:flex;align-items:center;justify-content:space-between;gap:8px;user-select:none}
@@ -1880,6 +1881,64 @@
     return [url, trailing]
   }
 
+  function replaceMarkdownLinks(text, replacer) {
+    const s = String(text || '')
+    const n = s.length
+    let out = ''
+    let i = 0
+    while (i < n) {
+      const openBracket = s.indexOf('[', i)
+      if (openBracket < 0) {
+        out += s.slice(i)
+        break
+      }
+      out += s.slice(i, openBracket)
+      let j = openBracket + 1
+      let closeBracket = -1
+      while (j < n) {
+        const ch = s.charCodeAt(j)
+        if (ch === 10 || ch === 91) break // '\n' or '['
+        if (ch === 93) { closeBracket = j; break } // ']'
+        j++
+      }
+      if (closeBracket < 0) {
+        out += s.slice(openBracket, j)
+        i = j
+        continue
+      }
+      if (closeBracket === openBracket + 1 || s.charCodeAt(closeBracket + 1) !== 40) {
+        out += s.slice(openBracket, closeBracket + 1)
+        i = closeBracket + 1
+        continue
+      }
+      const targetStart = closeBracket + 2
+      let k = targetStart
+      let depth = 1
+      let closeParen = -1
+      while (k < n) {
+        const ch = s.charCodeAt(k)
+        if (ch === 10) break
+        if (ch === 40) depth++
+        else if (ch === 41) {
+          depth--
+          if (depth === 0) { closeParen = k; break }
+        }
+        k++
+      }
+      if (closeParen < 0 || closeParen === targetStart) {
+        out += s.slice(openBracket, targetStart)
+        i = targetStart
+        continue
+      }
+      const full = s.slice(openBracket, closeParen + 1)
+      const label = s.slice(openBracket + 1, closeBracket)
+      const rawTarget = s.slice(targetStart, closeParen)
+      out += replacer(full, label, rawTarget)
+      i = closeParen + 1
+    }
+    return out
+  }
+
   function inlineMarkdown(text) {
     const placeholders = []
     const hold = html => {
@@ -1889,7 +1948,7 @@
     }
     let work = String(text || '')
     work = work.replace(/(`+)([^`\n]+?)\1/g, (_, _ticks, code) => hold(`<code>${escapeHtml(code)}</code>`))
-    work = work.replace(/\[([^\]\n]+)\]\(((?:[^()\n]+|\([^()\n]*\))+)\)/g, (full, label, rawTarget) => {
+    work = replaceMarkdownLinks(work, (full, label, rawTarget) => {
       const url = normalizeLinkTarget(rawTarget)
       if (!url) return full
       return hold(buildLinkHtml(formatInlineLabel(label), url))
@@ -3672,71 +3731,128 @@
     }
     const runningCount = list.filter(s => s.status === 'running').length
     const finishedCount = list.length - runningCount
-    const sig = JSON.stringify([state.workerOverviewOpen, state.workerScope, currentRealConversationId(), state.workerDrawerOpen ? state.workerActiveId : '', list.slice(0, 6)])
+    const visible = list.slice(0, 6)
+    const sig = JSON.stringify([state.workerOverviewOpen, state.workerScope, currentRealConversationId(), state.workerDrawerOpen ? state.workerActiveId : '', runningCount, list.length, visible])
     if (box.getAttribute('data-sig') === sig) return
     box.setAttribute('data-sig', sig)
     box.setAttribute('data-open', state.workerOverviewOpen ? 'true' : 'false')
 
-    const headBar = document.createElement('div')
-    headBar.className = 'agy-sup-wo-headbar'
-    const head = document.createElement('button')
-    head.type = 'button'
-    head.className = 'agy-sup-wo-head'
-    head.setAttribute('data-agy-supplier-wo-toggle', 'true')
-    const headL = document.createElement('span')
-    headL.className = 'agy-sup-wo-head-l'
-    const chev = document.createElement('span')
-    chev.className = 'agy-sup-wo-chev'
-    chev.textContent = '▸'
-    const hTxt = document.createElement('span')
-    hTxt.textContent = t("内部工人 (Supplier)")
-    headL.append(chev, hTxt)
-    const badge = document.createElement('span')
-    badge.className = 'agy-sup-wo-badge'
-    if (runningCount > 0) badge.setAttribute('data-running', 'true')
-    badge.textContent = runningCount > 0 ? `${runningCount} 运行中 / ${list.length}` : String(list.length)
-    head.append(headL, badge)
-    headBar.appendChild(head)
+    let headBar = box.querySelector(':scope > .agy-sup-wo-headbar')
+    if (!headBar) {
+      headBar = document.createElement('div')
+      headBar.className = 'agy-sup-wo-headbar'
+      const head = document.createElement('button')
+      head.type = 'button'
+      head.className = 'agy-sup-wo-head'
+      head.setAttribute('data-agy-supplier-wo-toggle', 'true')
+      const headL = document.createElement('span')
+      headL.className = 'agy-sup-wo-head-l'
+      const chev = document.createElement('span')
+      chev.className = 'agy-sup-wo-chev'
+      chev.textContent = '▸'
+      const hTxt = document.createElement('span')
+      hTxt.textContent = t("内部工人 (Supplier)")
+      headL.append(chev, hTxt)
+      const badge = document.createElement('span')
+      badge.className = 'agy-sup-wo-badge'
+      head.append(headL, badge)
+      headBar.appendChild(head)
+      box.prepend(headBar)
+    }
+    const badge = headBar.querySelector('.agy-sup-wo-badge')
+    if (badge) {
+      if (runningCount > 0) {
+        if (badge.getAttribute('data-running') !== 'true') badge.setAttribute('data-running', 'true')
+      } else if (badge.hasAttribute('data-running')) {
+        badge.removeAttribute('data-running')
+      }
+      const badgeText = runningCount > 0 ? `${runningCount} 运行中 / ${list.length}` : String(list.length)
+      if (badge.textContent !== badgeText) badge.textContent = badgeText
+    }
+    let clearBtn = headBar.querySelector('.agy-sup-wo-clear')
     if (finishedCount > 0) {
-      const clearBtn = document.createElement('button')
-      clearBtn.type = 'button'
-      clearBtn.className = 'agy-sup-wo-clear'
-      clearBtn.setAttribute('data-agy-supplier-wo-clear', 'true')
-      clearBtn.title = t("清理已结束记录（保留运行中任务）")
-      clearBtn.textContent = t("清理")
-      headBar.appendChild(clearBtn)
+      if (!clearBtn) {
+        clearBtn = document.createElement('button')
+        clearBtn.type = 'button'
+        clearBtn.className = 'agy-sup-wo-clear'
+        clearBtn.setAttribute('data-agy-supplier-wo-clear', 'true')
+        clearBtn.title = t("清理已结束记录（保留运行中任务）")
+        clearBtn.textContent = t("清理")
+        headBar.appendChild(clearBtn)
+      }
+    } else if (clearBtn) {
+      clearBtn.remove()
     }
 
-    const children = [headBar]
-    if (state.workerOverviewOpen) {
-      const ul = document.createElement('div')
+    let ul = box.querySelector(':scope > .agy-sup-wo-list')
+    if (!state.workerOverviewOpen) {
+      ul?.remove()
+      return
+    }
+    if (!ul) {
+      ul = document.createElement('div')
       ul.className = 'agy-sup-wo-list'
-      for (const s of list.slice(0, 6)) {
-        const row = document.createElement('button')
+      box.appendChild(ul)
+    }
+
+    const existingRows = new Map()
+    for (const child of [...ul.children]) {
+      const sid = child.getAttribute?.('data-agy-supplier-worker-open')
+      if (sid && !existingRows.has(sid)) {
+        existingRows.set(sid, child)
+      } else {
+        child.remove()
+      }
+    }
+    const visibleIds = new Set(visible.map(s => s.sessionId))
+    for (const [sid, el] of existingRows.entries()) {
+      if (!visibleIds.has(sid)) {
+        el.remove()
+        existingRows.delete(sid)
+      }
+    }
+
+    for (let i = 0; i < visible.length; i++) {
+      const s = visible[i]
+      let row = existingRows.get(s.sessionId)
+      if (!row) {
+        row = document.createElement('button')
         row.type = 'button'
         row.className = 'agy-sup-wo-row'
         row.setAttribute('data-agy-supplier-worker-open', s.sessionId)
-        if (state.workerDrawerOpen && state.workerActiveId === s.sessionId) row.setAttribute('data-active', 'true')
-        const mTxt = formatWorkerMetricsText(s.metrics)
-        row.title = `${workerTitle(s)} (${s.sessionId})\n${workerRowSubtext(s)}${mTxt ? '\n' + mTxt : ''}`
         const left = document.createElement('span')
         left.className = 'agy-sup-wo-row-l'
         const dot = document.createElement('span')
         dot.className = 'agy-sup-w-dot'
-        dot.setAttribute('data-status', s.status || 'completed')
         const titleEl = document.createElement('span')
         titleEl.className = 'agy-sup-wo-title'
-        titleEl.textContent = workerTitle(s)
         left.append(dot, titleEl)
         const sub = document.createElement('span')
         sub.className = 'agy-sup-wo-sub'
-        sub.textContent = workerRowSubtext(s)
         row.append(left, sub)
-        ul.appendChild(row)
       }
-      children.push(ul)
+      const isActive = state.workerDrawerOpen && state.workerActiveId === s.sessionId
+      if (isActive) {
+        if (row.getAttribute('data-active') !== 'true') row.setAttribute('data-active', 'true')
+      } else if (row.hasAttribute('data-active')) {
+        row.removeAttribute('data-active')
+      }
+      const titleText = workerTitle(s)
+      const subText = workerRowSubtext(s)
+      const mTxt = formatWorkerMetricsText(s.metrics)
+      const tip = `${titleText} (${s.sessionId})\n${subText}${mTxt ? '\n' + mTxt : ''}`
+      if (row.title !== tip) row.title = tip
+      const dot = row.querySelector('.agy-sup-w-dot')
+      const statusVal = s.status || 'completed'
+      if (dot && dot.getAttribute('data-status') !== statusVal) dot.setAttribute('data-status', statusVal)
+      const titleEl = row.querySelector('.agy-sup-wo-title')
+      if (titleEl && titleEl.textContent !== titleText) titleEl.textContent = titleText
+      const sub = row.querySelector('.agy-sup-wo-sub')
+      if (sub && sub.textContent !== subText) sub.textContent = subText
+      if (ul.children[i] !== row) {
+        ul.insertBefore(row, ul.children[i] || null)
+      }
     }
-    box.replaceChildren(...children)
   }
 
   function syncWorkerPill() {
@@ -3764,30 +3880,46 @@
     const label = running.length > 0
       ? `内部工人 · ${running.length} 运行中${target?.livePhase ? ' · ' + target.livePhase : ''} · 查看对话`
       : `内部工人 · ${workerTitle(target)} · 查看对话`
-    const sig = `${target?.sessionId}|${target?.status}|${label}`
+    const statusVal = running.length > 0 ? 'running' : (target.status || 'completed')
+    const showClose = !running.length
+    const sig = `${target?.sessionId}|${statusVal}|${showClose}|${label}`
     if (pill.getAttribute('data-sig') === sig) return
     pill.setAttribute('data-sig', sig)
-    const mainBtn = document.createElement('button')
-    mainBtn.type = 'button'
-    mainBtn.className = 'agy-sup-wp-main'
-    mainBtn.setAttribute('data-agy-supplier-worker-open', target.sessionId)
-    const dot = document.createElement('span')
-    dot.className = 'agy-sup-w-dot'
-    dot.setAttribute('data-status', running.length > 0 ? 'running' : (target.status || 'completed'))
-    const span = document.createElement('span')
-    span.textContent = label
-    mainBtn.append(dot, span)
-    const parts = [mainBtn]
-    if (!running.length) {
-      const closeBtn = document.createElement('button')
-      closeBtn.type = 'button'
-      closeBtn.className = 'agy-sup-wp-close'
-      closeBtn.setAttribute('data-agy-supplier-wp-dismiss', 'true')
-      closeBtn.title = t("隐藏浮标")
-      closeBtn.textContent = '×'
-      parts.push(closeBtn)
+
+    let mainBtn = pill.querySelector('.agy-sup-wp-main')
+    if (!mainBtn) {
+      mainBtn = document.createElement('button')
+      mainBtn.type = 'button'
+      mainBtn.className = 'agy-sup-wp-main'
+      const dot = document.createElement('span')
+      dot.className = 'agy-sup-w-dot'
+      const span = document.createElement('span')
+      span.className = 'agy-sup-wp-label'
+      mainBtn.append(dot, span)
+      pill.prepend(mainBtn)
     }
-    pill.replaceChildren(...parts)
+    if (mainBtn.getAttribute('data-agy-supplier-worker-open') !== target.sessionId) {
+      mainBtn.setAttribute('data-agy-supplier-worker-open', target.sessionId)
+    }
+    const dot = mainBtn.querySelector('.agy-sup-w-dot')
+    if (dot && dot.getAttribute('data-status') !== statusVal) dot.setAttribute('data-status', statusVal)
+    const span = mainBtn.querySelector('.agy-sup-wp-label')
+    if (span && span.textContent !== label) span.textContent = label
+
+    let closeBtn = pill.querySelector('.agy-sup-wp-close')
+    if (showClose) {
+      if (!closeBtn) {
+        closeBtn = document.createElement('button')
+        closeBtn.type = 'button'
+        closeBtn.className = 'agy-sup-wp-close'
+        closeBtn.setAttribute('data-agy-supplier-wp-dismiss', 'true')
+        closeBtn.title = t("隐藏浮标")
+        closeBtn.textContent = '×'
+        pill.appendChild(closeBtn)
+      }
+    } else if (closeBtn) {
+      closeBtn.remove()
+    }
   }
 
   function formatWorkerTranscriptText(det) {
@@ -3997,6 +4129,11 @@
       attachDrawerResizer(drawer, resizer)
       const mainSlot = document.createElement('div')
       mainSlot.className = 'agy-sup-wd-main'
+      const headEl = document.createElement('div')
+      headEl.className = 'agy-sup-wd-head'
+      const contentSlot = document.createElement('div')
+      contentSlot.className = 'agy-sup-wd-content'
+      mainSlot.append(headEl, contentSlot)
       const compSlot = document.createElement('div')
       compSlot.className = 'agy-sup-wd-composer'
       drawer.append(resizer, mainSlot, compSlot)
@@ -4005,117 +4142,190 @@
 
     const mainSlot = drawer.querySelector('.agy-sup-wd-main') || drawer
     const compSlot = drawer.querySelector('.agy-sup-wd-composer')
-
-    // Header
-    const head = document.createElement('div')
-    head.className = 'agy-sup-wd-head'
-    const headL = document.createElement('div')
-    headL.className = 'agy-sup-wd-head-l'
-    const hDot = document.createElement('span')
-    hDot.className = 'agy-sup-w-dot'
-    hDot.setAttribute('data-status', det?.status || list.find(s => s.sessionId === state.workerActiveId)?.status || 'completed')
-    const hTitle = document.createElement('span')
-    hTitle.className = 'agy-sup-wd-title'
-    hTitle.textContent = t("内部工人对话")
-    const hBadge = document.createElement('span')
-    hBadge.className = 'agy-sup-wd-badge'
-    const st = det?.status || list.find(s => s.sessionId === state.workerActiveId)?.status || ''
-    if (st) hBadge.setAttribute('data-status', st)
-    hBadge.textContent = st ? workerStatusText(st) : t("暂无会话")
-    headL.append(hDot, hTitle, hBadge)
-
-    const btns = document.createElement('div')
-    btns.className = 'agy-sup-wd-btns'
-    const autoBtn = document.createElement('button')
-    autoBtn.type = 'button'
-    autoBtn.className = 'agy-sup-wd-btn'
-    autoBtn.setAttribute('data-agy-supplier-wd-autoopen', 'true')
-    if (state.mixConfig?.autoOpenWorkerDrawer) autoBtn.setAttribute('data-active', 'true')
-    autoBtn.textContent = t("自动展开")
-    autoBtn.title = t("新内部工人启动时自动展开本抽屉")
-    btns.appendChild(autoBtn)
-
-    if (curConvId && allList.length > 0) {
-      const scopeBtn = document.createElement('button')
-      scopeBtn.type = 'button'
-      scopeBtn.className = 'agy-sup-wd-btn'
-      scopeBtn.setAttribute('data-agy-supplier-wd-scope', state.workerScope === 'current' ? 'all' : 'current')
-      scopeBtn.textContent = state.workerScope === 'current'
-        ? `当前对话 (${list.length}/${allList.length})`
-        : `全部会话 (${allList.length})`
-      scopeBtn.title = state.workerScope === 'current' ? '点击查看全部对话的历史内部工人' : '点击切回仅看当前对话的内部工人'
-      btns.appendChild(scopeBtn)
+    let head = mainSlot.querySelector(':scope > .agy-sup-wd-head')
+    let contentSlot = mainSlot.querySelector(':scope > .agy-sup-wd-content')
+    if (!head) {
+      head = document.createElement('div')
+      head.className = 'agy-sup-wd-head'
+      mainSlot.prepend(head)
     }
-    if (det?.status === 'running' && det.kind !== 'ask' && det.kind !== 'parallel') {
-      const stopBtn = document.createElement('button')
-      stopBtn.type = 'button'
-      stopBtn.className = 'agy-sup-wd-btn'
-      stopBtn.setAttribute('data-danger', 'true')
-      stopBtn.setAttribute('data-agy-supplier-wd-cancel', det.sessionId)
-      stopBtn.textContent = t("停止")
-      btns.appendChild(stopBtn)
+    if (!contentSlot) {
+      contentSlot = document.createElement('div')
+      contentSlot.className = 'agy-sup-wd-content'
+      mainSlot.appendChild(contentSlot)
     }
-    if (det?.worktree && det.status !== 'running' && !['merged_cleaned', 'discarded'].includes(det.worktree.status)) {
-      if (det.status === 'completed') {
-        const preBtn = document.createElement('button')
-        preBtn.type = 'button'
-        preBtn.className = 'agy-sup-wd-btn'
-        preBtn.setAttribute('data-agy-supplier-wd-preview', det.sessionId)
-        preBtn.textContent = t("预检 Diff")
-        btns.appendChild(preBtn)
-        const mergeBtn = document.createElement('button')
-        mergeBtn.type = 'button'
-        mergeBtn.className = 'agy-sup-wd-btn'
-        mergeBtn.setAttribute('data-agy-supplier-wd-merge', det.sessionId)
-        mergeBtn.textContent = t("合入")
-        btns.appendChild(mergeBtn)
+
+    // Header (rebuilt only when header state changes)
+    const activeStatus = det?.status || list.find(s => s.sessionId === state.workerActiveId)?.status || ''
+    const headSig = JSON.stringify([
+      state.workerActiveId,
+      activeStatus,
+      Boolean(det),
+      det?.kind || '',
+      Boolean(det?.worktree),
+      det?.worktree?.status || '',
+      state.workerScope,
+      Boolean(state.mixConfig?.autoOpenWorkerDrawer),
+      curConvId,
+      list.length,
+      allList.length,
+    ])
+    if (force || head.getAttribute('data-head-sig') !== headSig) {
+      head.setAttribute('data-head-sig', headSig)
+      const headL = document.createElement('div')
+      headL.className = 'agy-sup-wd-head-l'
+      const hDot = document.createElement('span')
+      hDot.className = 'agy-sup-w-dot'
+      hDot.setAttribute('data-status', activeStatus || 'completed')
+      const hTitle = document.createElement('span')
+      hTitle.className = 'agy-sup-wd-title'
+      hTitle.textContent = t("内部工人对话")
+      const hBadge = document.createElement('span')
+      hBadge.className = 'agy-sup-wd-badge'
+      if (activeStatus) hBadge.setAttribute('data-status', activeStatus)
+      hBadge.textContent = activeStatus ? workerStatusText(activeStatus) : t("暂无会话")
+      headL.append(hDot, hTitle, hBadge)
+
+      const btns = document.createElement('div')
+      btns.className = 'agy-sup-wd-btns'
+      const autoBtn = document.createElement('button')
+      autoBtn.type = 'button'
+      autoBtn.className = 'agy-sup-wd-btn'
+      autoBtn.setAttribute('data-agy-supplier-wd-autoopen', 'true')
+      if (state.mixConfig?.autoOpenWorkerDrawer) autoBtn.setAttribute('data-active', 'true')
+      autoBtn.textContent = t("自动展开")
+      autoBtn.title = t("新内部工人启动时自动展开本抽屉")
+      btns.appendChild(autoBtn)
+
+      if (curConvId && allList.length > 0) {
+        const scopeBtn = document.createElement('button')
+        scopeBtn.type = 'button'
+        scopeBtn.className = 'agy-sup-wd-btn'
+        scopeBtn.setAttribute('data-agy-supplier-wd-scope', state.workerScope === 'current' ? 'all' : 'current')
+        scopeBtn.textContent = state.workerScope === 'current'
+          ? `当前对话 (${list.length}/${allList.length})`
+          : `全部会话 (${allList.length})`
+        scopeBtn.title = state.workerScope === 'current' ? '点击查看全部对话的历史内部工人' : '点击切回仅看当前对话的内部工人'
+        btns.appendChild(scopeBtn)
       }
-      const discBtn = document.createElement('button')
-      discBtn.type = 'button'
-      discBtn.className = 'agy-sup-wd-btn'
-      discBtn.setAttribute('data-agy-supplier-wd-discard', det.sessionId)
-      discBtn.textContent = t("丢弃")
-      btns.appendChild(discBtn)
+      if (det?.status === 'running' && det.kind !== 'ask' && det.kind !== 'parallel') {
+        const stopBtn = document.createElement('button')
+        stopBtn.type = 'button'
+        stopBtn.className = 'agy-sup-wd-btn'
+        stopBtn.setAttribute('data-danger', 'true')
+        stopBtn.setAttribute('data-agy-supplier-wd-cancel', det.sessionId)
+        stopBtn.textContent = t("停止")
+        btns.appendChild(stopBtn)
+      }
+      if (det?.worktree && det.status !== 'running' && !['merged_cleaned', 'discarded'].includes(det.worktree.status)) {
+        if (det.status === 'completed') {
+          const preBtn = document.createElement('button')
+          preBtn.type = 'button'
+          preBtn.className = 'agy-sup-wd-btn'
+          preBtn.setAttribute('data-agy-supplier-wd-preview', det.sessionId)
+          preBtn.textContent = t("预检 Diff")
+          btns.appendChild(preBtn)
+          const mergeBtn = document.createElement('button')
+          mergeBtn.type = 'button'
+          mergeBtn.className = 'agy-sup-wd-btn'
+          mergeBtn.setAttribute('data-agy-supplier-wd-merge', det.sessionId)
+          mergeBtn.textContent = t("合入")
+          btns.appendChild(mergeBtn)
+        }
+        const discBtn = document.createElement('button')
+        discBtn.type = 'button'
+        discBtn.className = 'agy-sup-wd-btn'
+        discBtn.setAttribute('data-agy-supplier-wd-discard', det.sessionId)
+        discBtn.textContent = t("丢弃")
+        btns.appendChild(discBtn)
+      }
+      if (det) {
+        const copyBtn = document.createElement('button')
+        copyBtn.type = 'button'
+        copyBtn.className = 'agy-sup-wd-btn'
+        copyBtn.setAttribute('data-agy-supplier-wd-copy', det.sessionId)
+        copyBtn.textContent = t("复制")
+        btns.appendChild(copyBtn)
+      }
+      const closeBtn = document.createElement('button')
+      closeBtn.type = 'button'
+      closeBtn.className = 'agy-sup-wd-btn'
+      closeBtn.setAttribute('data-agy-supplier-wd-close', 'true')
+      closeBtn.textContent = '×'
+      closeBtn.title = t("关闭 (Esc)")
+      btns.appendChild(closeBtn)
+      head.replaceChildren(headL, btns)
     }
-    if (det) {
-      const copyBtn = document.createElement('button')
-      copyBtn.type = 'button'
-      copyBtn.className = 'agy-sup-wd-btn'
-      copyBtn.setAttribute('data-agy-supplier-wd-copy', det.sessionId)
-      copyBtn.textContent = t("复制")
-      btns.appendChild(copyBtn)
-    }
-    const closeBtn = document.createElement('button')
-    closeBtn.type = 'button'
-    closeBtn.className = 'agy-sup-wd-btn'
-    closeBtn.setAttribute('data-agy-supplier-wd-close', 'true')
-    closeBtn.textContent = '×'
-    closeBtn.title = t("关闭 (Esc)")
-    btns.appendChild(closeBtn)
-    head.append(headL, btns)
 
-    const frag = [head]
-
-    // Worker switcher tabs
+    // Worker switcher tabs (in-place incremental DOM update keyed by sessionId)
+    let tabs = mainSlot.querySelector(':scope > .agy-sup-wd-tabs')
     if (list.length) {
-      const tabs = document.createElement('div')
-      tabs.className = 'agy-sup-wd-tabs'
-      for (const s of list.slice(0, 12)) {
-        const tab = document.createElement('button')
-        tab.type = 'button'
-        tab.className = 'agy-sup-wd-tab'
-        tab.setAttribute('data-agy-supplier-worker-tab', s.sessionId)
-        if (s.sessionId === state.workerActiveId) tab.setAttribute('data-active', 'true')
-        const td = document.createElement('span')
-        td.className = 'agy-sup-w-dot'
-        td.setAttribute('data-status', s.status || 'completed')
-        const tl = document.createElement('span')
-        tl.textContent = workerTitle(s)
-        tab.append(td, tl)
-        tabs.appendChild(tab)
+      if (!tabs) {
+        tabs = document.createElement('div')
+        tabs.className = 'agy-sup-wd-tabs'
+        mainSlot.insertBefore(tabs, contentSlot)
       }
-      frag.push(tabs)
+      const tabVisible = list.slice(0, 12)
+      const existingTabs = new Map()
+      for (const child of [...tabs.children]) {
+        const sid = child.getAttribute?.('data-agy-supplier-worker-tab')
+        if (sid && !existingTabs.has(sid)) {
+          existingTabs.set(sid, child)
+        } else {
+          child.remove()
+        }
+      }
+      const keepTabIds = new Set(tabVisible.map(s => s.sessionId))
+      for (const [sid, el] of existingTabs.entries()) {
+        if (!keepTabIds.has(sid)) {
+          el.remove()
+          existingTabs.delete(sid)
+        }
+      }
+      for (let i = 0; i < tabVisible.length; i++) {
+        const s = tabVisible[i]
+        let tab = existingTabs.get(s.sessionId)
+        if (!tab) {
+          tab = document.createElement('button')
+          tab.type = 'button'
+          tab.className = 'agy-sup-wd-tab'
+          tab.setAttribute('data-agy-supplier-worker-tab', s.sessionId)
+          const td = document.createElement('span')
+          td.className = 'agy-sup-w-dot'
+          const tl = document.createElement('span')
+          tl.className = 'agy-sup-wd-tab-label'
+          tab.append(td, tl)
+        }
+        const isActive = s.sessionId === state.workerActiveId
+        if (isActive) {
+          if (tab.getAttribute('data-active') !== 'true') tab.setAttribute('data-active', 'true')
+        } else if (tab.hasAttribute('data-active')) {
+          tab.removeAttribute('data-active')
+        }
+        const td = tab.querySelector('.agy-sup-w-dot')
+        const statusVal = s.status || 'completed'
+        if (td && td.getAttribute('data-status') !== statusVal) td.setAttribute('data-status', statusVal)
+        const tl = tab.querySelector('.agy-sup-wd-tab-label')
+        const titleText = workerTitle(s)
+        if (tl && tl.textContent !== titleText) tl.textContent = titleText
+        if (tabs.children[i] !== tab) {
+          tabs.insertBefore(tab, tabs.children[i] || null)
+        }
+      }
+    } else if (tabs) {
+      tabs.remove()
     }
+
+    // Meta bar + metrics + body (rebuilt only when active worker detail or patch preview changes)
+    const contentSig = JSON.stringify([
+      state.workerActiveId,
+      det ? [det.sessionId, det.status, det.kind, det.ref, det.role, det.fallbackFrom, det.currentTurn, det.maxTurns, det.mode, det.createdAt, det.updatedAt, det.live, det.metrics, det.conversation?.length, det.toolTrace?.length, det.fileDiffs?.length, det.lastAnswer?.length, det.lastError, det.guardrailWarnings?.length, det.worktree?.status, det.filesModified?.length] : null,
+      patchPreview ? [patchPreview.ok, patchPreview.conflict, patchPreview.stat, patchPreview.patchPreview?.length, patchPreview.error] : null,
+    ])
+    let body = null
+    if (force || contentSlot.getAttribute('data-content-sig') !== contentSig) {
+      contentSlot.setAttribute('data-content-sig', contentSig)
+      const contentFrag = []
 
     // Meta bar
     if (det) {
@@ -4155,7 +4365,7 @@
       const metaR = document.createElement('span')
       metaR.textContent = det.sessionId
       meta.append(metaL, metaR)
-      frag.push(meta)
+      contentFrag.push(meta)
 
       const m = det.metrics
       if (m && typeof m === 'object' && (m.tokPerSec > 0 || m.contextTokens > 0 || m.inputTokens > 0 || m.outputTokens > 0)) {
@@ -4184,12 +4394,12 @@
         } else if (m.inputTokens > 0 || m.outputTokens > 0) {
           addChip(`Token ${formatWorkerTokCount(m.inputTokens)}入 / ${formatWorkerTokCount(m.outputTokens)}出`)
         }
-        frag.push(mBar)
+        contentFrag.push(mBar)
       }
     }
 
     // Body conversation stream
-    const body = document.createElement('div')
+    body = document.createElement('div')
     body.className = 'agy-sup-wd-body'
     body.addEventListener?.('scroll', () => {
       state.workerAutoScroll = (body.scrollHeight - body.scrollTop - body.clientHeight) < 60
@@ -4420,8 +4630,9 @@
       }
     }
 
-    frag.push(body)
-    mainSlot.replaceChildren(...frag)
+      contentFrag.push(body)
+      contentSlot.replaceChildren(...contentFrag)
+    }
 
     // Stable composer & footer (preserves focus/cursor while live streaming updates)
     if (compSlot) {
@@ -4475,10 +4686,12 @@
       }
     }
 
-    if (wasNearBottom || state.workerAutoScroll) {
-      body.scrollTop = body.scrollHeight
-    } else {
-      body.scrollTop = prevScrollTop
+    if (body) {
+      if (wasNearBottom || state.workerAutoScroll) {
+        body.scrollTop = body.scrollHeight
+      } else {
+        body.scrollTop = prevScrollTop
+      }
     }
   }
 
