@@ -821,7 +821,19 @@ export function createSupplierInjector({
     if (entry.aborts.has(id)) return
 
     const controller = new AbortController()
-    const timeout = setTimeout(() => controller.abort(new Error('供应商调用超时（20 分钟）')), 1_200_000)
+    let finished = false
+    const IDLE_TIMEOUT_MS = 1_200_000 // 20 min without activity
+    const HARD_TIMEOUT_MS = 14_400_000 // 4h absolute ceiling for long multi-turn runs
+    let idleTimeout = null
+    const touchActivityTimeout = () => {
+      if (idleTimeout) clearTimeout(idleTimeout)
+      if (finished || controller.signal.aborted) return
+      idleTimeout = setTimeout(() => controller.abort(new Error('供应商调用空闲超时（20 分钟无进展）')), IDLE_TIMEOUT_MS)
+      idleTimeout.unref?.()
+    }
+    touchActivityTimeout()
+    const hardTimeout = setTimeout(() => controller.abort(new Error('供应商调用达到单轮最长上限（4 小时）')), HARD_TIMEOUT_MS)
+    hardTimeout.unref?.()
     const reqLocale = createLocale(payload.locale || preferredLocale)
     const noticeText = msg => reqLocale.diagnostic(msg)
     const fmtElapsed = ms => {
@@ -878,7 +890,6 @@ export function createSupplierInjector({
     let pendingReasoning = ''
     let flushTimer = null
     let flushChain = Promise.resolve()
-    let finished = false
     let sumInputTokens = 0
     let sumOutputTokens = 0
     let sumCachedTokens = 0
@@ -893,6 +904,7 @@ export function createSupplierInjector({
     let resolvedProviderForMetrics = null
 
     const beginModelCall = () => {
+      touchActivityTimeout()
       turnCallStartAt = Date.now()
       turnFirstTokenAt = 0
     }
@@ -975,6 +987,7 @@ export function createSupplierInjector({
 
     const pushDelta = delta => {
       if (!delta) return
+      touchActivityTimeout()
       markFirstToken()
       answer += delta
       pendingDelta += delta
@@ -982,6 +995,7 @@ export function createSupplierInjector({
     }
     const pushReasoning = delta => {
       if (!delta) return
+      touchActivityTimeout()
       markFirstToken()
       reasoningFull += delta
       reqState.reasoningChars = reasoningFull.length
@@ -990,6 +1004,7 @@ export function createSupplierInjector({
     }
 
     const emitToolEvent = async ev => {
+      touchActivityTimeout()
       flushChunks()
       await flushChain.catch(() => {})
       await evaluate(entry, `globalThis.__agySupplierHost?.toolEvent?.(${JSON.stringify(id)}, ${JSON.stringify(ev)}, ${JSON.stringify(convId)}) ? 1 : 0`).catch(() => {})
@@ -1369,7 +1384,8 @@ export function createSupplierInjector({
         lastRequest = { ...reqState, ref: effectiveRef, ms: Date.now() - reqState.startedAt, status: 'error', error: message }
       }
     } finally {
-      clearTimeout(timeout)
+      if (idleTimeout) clearTimeout(idleTimeout)
+      clearTimeout(hardTimeout)
       clearInterval(heartbeatTimer)
       entry.aborts.delete(id)
       entry.requestMeta.delete(id)

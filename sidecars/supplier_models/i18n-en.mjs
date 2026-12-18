@@ -214,6 +214,8 @@ export const EN_DIAGNOSTICS = {
   "供应商达到长度限制，未完成工具调用。": "Supplier hit the output length limit before finishing the tool call.",
   "供应商调用失败": "Supplier call failed",
   "供应商调用超时（20 分钟）": "Supplier request timed out (20m)",
+  "供应商调用空闲超时（20 分钟无进展）": "Supplier request idle timeout (20m without progress)",
+  "供应商调用达到单轮最长上限（4 小时）": "Supplier request reached the 4-hour single-turn ceiling",
   "供应商调用超时（300 秒）": "Supplier request timed out (300s)",
   "供应商返回空内容（可能触发拦截、配额不足或接口格式不兼容）": "Supplier returned empty content (possible filter, quota exhaustion, or incompatible API)",
   "写入 {0}": "Wrote {0}",

@@ -13,8 +13,8 @@ import {
 import { defaultHealthStore, loadHealthStore, pickFallbackModel, recordFailure, recordSuccess } from './health.mjs'
 import { inferContextWindow, loadCatalog, publicCatalog, redactText, resolveModelRef, streamCompletion } from './provider.mjs'
 
-const TEAMWORK_CMD_RE = /^\/teamwork(?:\s|$|\[)/i
-const TEAMWORK_EXIT_RE = /^\/(?:teamwork-exit|exit-teamwork|teamwork\s+(?:off|exit|stop))(?:\s|$)/i
+const TEAMWORK_CMD_RE = /^\/?teamwork(?:\s|$|\[)/i
+const TEAMWORK_EXIT_RE = /^\/?(?:teamwork-exit|exit-teamwork|teamwork\s+(?:off|exit|stop))(?:\s|$)/i
 const ALLOWED_REASONING = new Set(['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'])
 
 const WELL_KNOWN_WORKER_NUMBERS = [
@@ -181,7 +181,7 @@ export function parseTeamworkPrompt(text, providers = [], healthData = null) {
     }
   }
 
-  let rest = trimmed.replace(/^\/teamwork\b/i, '').trim()
+  let rest = trimmed.replace(/^\/?teamwork\b/i, '').trim()
   let skipInterview = false
   let leadQuery = ''
   const workerQueries = []

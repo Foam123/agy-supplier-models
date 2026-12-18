@@ -91,6 +91,10 @@ describe('teamwork.mjs parser, free assignment resolver, and orchestration tools
     assert.equal(parsed.task, '重构登录接口')
     assert.equal(parsed.warnings.length, 0)
 
+    const slashless = parseTeamworkPrompt('teamwork 你们看一下这个项目', SAMPLE_PROVIDERS)
+    assert.equal(slashless.isTeamwork, true)
+    assert.equal(slashless.task, '你们看一下这个项目')
+
     const conv1 = detectTeamworkConversation([
       { role: 'user', content: '/teamwork [team=前端:m4] 开发设置页' },
       { role: 'assistant', content: '请问需要暗黑模式吗？' },

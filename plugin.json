@@ -1,7 +1,7 @@
 {
   "name": "agy-supplier-models",
   "displayName": "供应商模型直连",
-  "version": "1.7.7",
+  "version": "1.7.8",
   "description": "把 WorkBuddy、百度搭子等自定义供应商模型直接加入 Antigravity 聊天框，支持一键开关多模型并发盲评混合与蜂群模式混合启用第三方模型，由主力模型自主调度协作。",
   "logo": "assets/logo.svg",
   "author": { "name": "YG" },

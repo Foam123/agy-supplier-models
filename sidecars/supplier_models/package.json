@@ -1,6 +1,6 @@
 {
   "name": "agy-supplier-models-sidecar",
-  "version": "1.7.7",
+  "version": "1.7.8",
   "private": true,
   "type": "module",
   "description": "Antigravity sidecar and MCP server for supplier models and third-party tool-use subagents.",

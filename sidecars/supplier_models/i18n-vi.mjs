@@ -214,6 +214,8 @@ export const VI_DIAGNOSTICS = {
   "供应商达到长度限制，未完成工具调用。": "Nhà cung cấp đạt giới hạn độ dài trước khi hoàn tất lệnh gọi công cụ.",
   "供应商调用失败": "Không gọi được mô hình nhà cung cấp",
   "供应商调用超时（20 分钟）": "Yêu cầu tới nhà cung cấp đã hết thời gian chờ (20 phút)",
+  "供应商调用空闲超时（20 分钟无进展）": "Yêu cầu tới nhà cung cấp bị treo quá 20 phút không có tiến triển",
+  "供应商调用达到单轮最长上限（4 小时）": "Yêu cầu đã đạt giới hạn tối đa 4 giờ cho một lượt",
   "供应商调用超时（300 秒）": "Yêu cầu tới nhà cung cấp đã hết thời gian chờ (300 giây)",
   "供应商返回空内容（可能触发拦截、配额不足或接口格式不兼容）": "Nhà cung cấp trả về nội dung trống (có thể do bị chặn, hết hạn mức hoặc API không tương thích)",
   "写入 {0}": "Đã ghi {0}",
