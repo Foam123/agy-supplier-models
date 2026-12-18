@@ -1854,4 +1854,35 @@ describe('runtime.js DOM, routing, streaming, context, and UX fixes', () => {
       env.cleanup()
     }
   })
+
+  it('renders live context ring and tok/s speed in composer toolbar for supplier models and hides on native switch', () => {
+    const env = createHarness()
+    try {
+      pickFirstSupplierModel(env)
+      const convId = env.sandbox.__agySupplier.state().conversationId
+      env.sandbox.__agySupplierHost.metrics('req-live-1', convId, {
+        inputTokens: 810000,
+        outputTokens: 9000,
+        cachedTokens: 600000,
+        contextTokens: 819000,
+        contextWindow: 1000000,
+        contextPct: 81.9,
+        cacheHitPct: 74.1,
+        tokPerSec: 136.7,
+      })
+      const tel = env.doc.querySelector('[data-agy-supplier-telemetry]')
+      assert.ok(tel, 'composer telemetry widget should render next to supplier model trigger')
+      assert.match(tel.textContent, /81\.9%/)
+      assert.match(tel.textContent, /136\.7 tok\/s/)
+      assert.equal(tel.querySelector('.agy-sup-tel-ctx')?.getAttribute('data-level'), 'warn')
+      assert.match(tel.title, /819k\/1M/)
+
+      // Switching back to native model removes telemetry widget so it never collides with native indicator
+      env.sandbox.__agySupplier.clearSelection?.()
+      env.sandbox.__agySupplier.dispose()
+      assert.equal(env.doc.querySelector('[data-agy-supplier-telemetry]'), null)
+    } finally {
+      env.cleanup()
+    }
+  })
 })

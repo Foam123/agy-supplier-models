@@ -935,6 +935,7 @@ export function createSupplierInjector({
       if (!u.cacheUnknown) knownCacheInputTokens += inp
       if (inp > 0) lastInputTokens = inp
       if (out > 0) lastOutputTokens = out
+      emitLiveMetrics(true)
     }
     const buildMetrics = () => {
       if (!hasUsage) return null
@@ -951,7 +952,9 @@ export function createSupplierInjector({
       const cacheHitPct = knownCacheInputTokens > 0
         ? Math.min(100, Math.round((sumCachedTokens / knownCacheInputTokens) * 1000) / 10)
         : null
-      const elapsedSec = Math.max(0.05, (totalGenMs || Math.max(1, Date.now() - reqState.startedAt)) / 1000)
+      const liveTurnMs = turnCallStartAt ? Math.max(1, Date.now() - (turnFirstTokenAt || turnCallStartAt)) : 0
+      const effectiveGenMs = Math.max(1, totalGenMs + liveTurnMs)
+      const elapsedSec = Math.max(0.05, effectiveGenMs / 1000)
       const tokPerSec = sumOutputTokens > 0
         ? Math.round((sumOutputTokens / elapsedSec) * 10) / 10
         : 0
@@ -965,8 +968,18 @@ export function createSupplierInjector({
         contextPct,
         cacheHitPct,
         tokPerSec,
-        genMs: totalGenMs || Math.max(1, Date.now() - reqState.startedAt),
+        genMs: effectiveGenMs,
       }
+    }
+    let lastMetricsPushAt = 0
+    const emitLiveMetrics = (force = false) => {
+      if (finished || controller.signal.aborted) return
+      const now = Date.now()
+      if (!force && now - lastMetricsPushAt < 300) return
+      const m = buildMetrics()
+      if (!m) return
+      lastMetricsPushAt = now
+      void evaluate(entry, `globalThis.__agySupplierHost?.metrics?.(${JSON.stringify(id)}, ${JSON.stringify(convId)}, ${JSON.stringify(m)}) ? 1 : 0`).catch(() => {})
     }
 
     const flushChunks = () => {
@@ -1389,8 +1402,9 @@ export function createSupplierInjector({
         const rawErr = error?.name === 'AbortError' ? (reasonMsg || error.message || '请求已取消或超时') : (error?.message || error)
         const message = redact(rawErr)
         recordFailure(effectiveRef, message, healthStore)
-        await evaluate(entry, `globalThis.__agySupplierHost?.error(${JSON.stringify(id)}, ${JSON.stringify(message)}, ${JSON.stringify(convId)}) ? 1 : 0`).catch(() => {})
-        lastRequest = { ...reqState, ref: effectiveRef, ms: Date.now() - reqState.startedAt, status: 'error', error: message }
+        const errMetrics = buildMetrics()
+        await evaluate(entry, `globalThis.__agySupplierHost?.error(${JSON.stringify(id)}, ${JSON.stringify(message)}, ${JSON.stringify(convId)}, ${JSON.stringify(errMetrics)}) ? 1 : 0`).catch(() => {})
+        lastRequest = { ...reqState, ref: effectiveRef, ms: Date.now() - reqState.startedAt, status: 'error', error: message, ...(errMetrics ? { metrics: errMetrics } : {}) }
       }
     } finally {
       if (idleTimeout) clearTimeout(idleTimeout)

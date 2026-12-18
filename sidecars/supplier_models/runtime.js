@@ -1,5 +1,5 @@
 (({ locale, setting, t, diagnostic, runtimeHash = '' }) => {
-  const VERSION = '1.8.0'
+  const VERSION = '1.8.1'
   if (globalThis.__agySupplier?.version === VERSION && globalThis.__agySupplier.locale === locale && globalThis.__agySupplier.localeSetting === setting && (!runtimeHash || globalThis.__agySupplier.runtimeHash === runtimeHash)) { globalThis.__agySupplier.ping?.(); return 'already-installed' }
   globalThis.__agySupplier?.dispose?.()
 
@@ -70,6 +70,7 @@
     workerDrawerWidth: 0,
     seenRunningWorkerIds: new Set(),
     workerSessionsBootstrapped: false,
+    liveMetricsByConv: new Map(),
   }
 
   const conversationId = () => {
@@ -1065,6 +1066,12 @@
       .agy-sup-w-banner[data-tone="error"]{color:#dc2626;border-color:color-mix(in srgb,#dc2626 35%,transparent);background:color-mix(in srgb,#dc2626 8%,transparent)}
       .agy-sup-w-banner[data-tone="warn"]{color:#b45309;border-color:color-mix(in srgb,#d97706 35%,transparent);background:color-mix(in srgb,#d97706 8%,transparent)}
       .agy-sup-wd-foot{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:7px 13px;border-top:1px solid var(--border,color-mix(in srgb,var(--foreground,#888) 12%,transparent));font-size:11.5px;color:var(--muted-foreground,#52525b);background:var(--secondary,color-mix(in srgb,var(--foreground,#888) 4%,transparent));flex:none}
+      [data-agy-supplier-telemetry]{display:inline-flex;align-items:center;gap:10px;margin-left:6px;padding:0 4px;font-size:12px;line-height:18px;font-weight:500;font-variant-numeric:tabular-nums;white-space:nowrap;user-select:none;flex:none;color:var(--muted-foreground,#a1a1aa)}
+      [data-agy-supplier-telemetry] .agy-sup-tel-item{display:inline-flex;align-items:center;gap:4px}
+      [data-agy-supplier-telemetry] .agy-sup-tel-ctx[data-level="warn"]{color:#eab308}
+      [data-agy-supplier-telemetry] .agy-sup-tel-ctx[data-level="high"]{color:#f87171}
+      [data-agy-supplier-telemetry] .agy-sup-tel-spd{color:#4ade80}
+      [data-agy-supplier-telemetry] svg{width:14px;height:14px;flex:none;display:block}
       @keyframes agySupplierPulse{0%,100%{opacity:1;transform:scale(1)}50%{opacity:.4;transform:scale(.82)}}
       @keyframes agySupplierBlink{50%{opacity:0}}
       @media (prefers-reduced-motion: reduce){
@@ -1121,6 +1128,116 @@
     }
   }
 
+  function latestConversationMetrics(convId = conversationId()) {
+    const live = state.liveMetricsByConv.get(convId)
+    if (live && (live.contextTokens > 0 || live.tokPerSec > 0)) return live
+    for (const entry of state.liveTurns.values()) {
+      if (entry?.convId === convId && entry?.turn?.metrics && (entry.turn.metrics.contextTokens > 0 || entry.turn.metrics.tokPerSec > 0)) {
+        return entry.turn.metrics
+      }
+    }
+    const history = readHistory(historyKeyFor(convId))
+    for (let i = history.length - 1; i >= 0; i--) {
+      const m = history[i]?.metrics
+      if (m && typeof m === 'object' && (m.contextTokens > 0 || m.tokPerSec > 0)) return m
+    }
+    return null
+  }
+
+  function formatCompactTok(n) {
+    const v = Number(n) || 0
+    if (v >= 1_000_000) return `${(v / 1_000_000).toFixed(v % 1_000_000 === 0 ? 0 : 1)}M`
+    if (v >= 1000) return `${(v / 1000).toFixed(v >= 100_000 ? 0 : 1)}k`
+    return String(Math.round(v))
+  }
+
+  function renderComposerTelemetry(triggerArg = null) {
+    const trigger = triggerArg || findTrigger()
+    const parent = trigger?.parentElement
+    const existing = parent?.querySelector?.('[data-agy-supplier-telemetry]')
+    if (!state.selected || !parent) {
+      existing?.remove()
+      return
+    }
+    const m = latestConversationMetrics()
+    if (!m || (!(m.contextTokens > 0 && m.contextWindow > 0) && !(m.tokPerSec > 0))) {
+      existing?.remove()
+      return
+    }
+    let box = existing
+    if (!box) {
+      box = document.createElement('span')
+      box.setAttribute('data-agy-supplier-telemetry', 'true')
+      box.setAttribute('data-agy-ext-root', 'true')
+      box.setAttribute('translate', 'no')
+      const anchorEl = parent.querySelector('[data-agy-supplier-trigger-effort]') || trigger
+      const idx = Array.prototype.indexOf.call(parent.children, anchorEl)
+      parent.insertBefore(box, idx >= 0 ? (parent.children[idx + 1] || null) : null)
+    }
+    const makeSvg = tag => (typeof document.createElementNS === 'function'
+      ? document.createElementNS('http://www.w3.org/2000/svg', tag)
+      : document.createElement(tag))
+    const parts = []
+    if (m.contextTokens > 0 && m.contextWindow > 0) {
+      const pct = Math.max(0, Math.min(100, Number(m.contextPct) || 0))
+      const level = pct >= 85 ? 'high' : (pct >= 60 ? 'warn' : 'ok')
+      const r = 5.2
+      const circ = 2 * Math.PI * r
+      const dash = (circ * pct) / 100
+      const ctxEl = document.createElement('span')
+      ctxEl.className = 'agy-sup-tel-item agy-sup-tel-ctx'
+      ctxEl.setAttribute('data-level', level)
+      const svg = makeSvg('svg')
+      svg.setAttribute('viewBox', '0 0 14 14')
+      svg.setAttribute('aria-hidden', 'true')
+      const track = makeSvg('circle')
+      track.setAttribute('cx', '7'); track.setAttribute('cy', '7'); track.setAttribute('r', String(r))
+      track.setAttribute('fill', 'none'); track.setAttribute('stroke', 'currentColor')
+      track.setAttribute('stroke-opacity', '0.25'); track.setAttribute('stroke-width', '2')
+      const prog = makeSvg('circle')
+      prog.setAttribute('cx', '7'); prog.setAttribute('cy', '7'); prog.setAttribute('r', String(r))
+      prog.setAttribute('fill', 'none'); prog.setAttribute('stroke', 'currentColor')
+      prog.setAttribute('stroke-width', '2'); prog.setAttribute('stroke-linecap', 'round')
+      prog.setAttribute('stroke-dasharray', `${dash.toFixed(2)} ${circ.toFixed(2)}`)
+      prog.setAttribute('transform', 'rotate(-90 7 7)')
+      svg.append(track, prog)
+      const pctTxt = document.createElement('span')
+      pctTxt.textContent = `${pct.toFixed(1)}%`
+      ctxEl.append(svg, pctTxt)
+      parts.push(ctxEl)
+    }
+    if (m.tokPerSec > 0) {
+      const spdEl = document.createElement('span')
+      spdEl.className = 'agy-sup-tel-item agy-sup-tel-spd'
+      const svg = makeSvg('svg')
+      svg.setAttribute('viewBox', '0 0 16 16')
+      svg.setAttribute('aria-hidden', 'true')
+      const ring = makeSvg('circle')
+      ring.setAttribute('cx', '8'); ring.setAttribute('cy', '8'); ring.setAttribute('r', '6.2')
+      ring.setAttribute('fill', 'none'); ring.setAttribute('stroke', 'currentColor'); ring.setAttribute('stroke-width', '1.4')
+      const arc = makeSvg('path')
+      arc.setAttribute('d', 'M4.5 10.2A4.2 4.2 0 0 1 11.5 10.2')
+      arc.setAttribute('fill', 'none'); arc.setAttribute('stroke', 'currentColor'); arc.setAttribute('stroke-width', '1.3'); arc.setAttribute('stroke-linecap', 'round')
+      const needle = makeSvg('path')
+      needle.setAttribute('d', 'M8 8.6L10.6 5.9')
+      needle.setAttribute('fill', 'none'); needle.setAttribute('stroke', 'currentColor'); needle.setAttribute('stroke-width', '1.5'); needle.setAttribute('stroke-linecap', 'round')
+      svg.append(ring, arc, needle)
+      const spdTxt = document.createElement('span')
+      spdTxt.textContent = `${Number(m.tokPerSec).toFixed(1)} tok/s`
+      spdEl.append(svg, spdTxt)
+      parts.push(spdEl)
+    }
+    const tipParts = []
+    if (m.contextTokens > 0 && m.contextWindow > 0) {
+      tipParts.push(`上下文 ${formatCompactTok(m.contextTokens)}/${formatCompactTok(m.contextWindow)} (${Number(m.contextPct || 0).toFixed(1)}%)`)
+    }
+    if (m.tokPerSec > 0) tipParts.push(`速度 ${Number(m.tokPerSec).toFixed(1)} tok/s`)
+    if (m.inputTokens > 0 && typeof m.cacheHitPct === 'number') tipParts.push(`缓存命中 ${m.cacheHitPct}%`)
+    if (m.inputTokens > 0 || m.outputTokens > 0) tipParts.push(`输入 ${formatCompactTok(m.inputTokens)} / 输出 ${formatCompactTok(m.outputTokens)}`)
+    box.title = tipParts.join(' · ')
+    box.replaceChildren(...parts)
+  }
+
   function applyTrigger() {
     const trigger = findTrigger()
     if (!trigger) return
@@ -1134,6 +1251,7 @@
       parent?.removeAttribute?.('data-agy-supplier-effort-host')
       label?.remove()
       existingEffortPill?.remove()
+      parent?.querySelector?.('[data-agy-supplier-telemetry]')?.remove()
       state.effortPopoverOpen = false
       renderEffortPortal(null)
       restoreTriggerAttributes(trigger)
@@ -1186,6 +1304,7 @@
       parent?.removeAttribute?.('data-agy-supplier-effort-host')
       trigger.setAttribute('aria-label', t("Select model, current: {0}{1}", selected.label, ''))
       trigger.setAttribute('title', t("外接模型：{0}", selected.label))
+      renderComposerTelemetry(trigger)
       return
     }
     if (parent) {
@@ -1208,6 +1327,7 @@
     const activeEffort = normalizeEffortForModel(state.reasoning, selected)
     trigger.setAttribute('aria-label', t("Select model, current: {0}{1}", selected.label, activeEffort ? t(", reasoning {0}", effortLabel(activeEffort)) : ''))
     trigger.setAttribute('title', t("外接模型：{0} · 思考深度：{1}", selected.label, effortLabel(activeEffort)))
+    renderComposerTelemetry(trigger)
   }
 
   function syncNativeModelMarks() {
@@ -4528,6 +4648,16 @@
       }
       return true
     },
+    metrics(requestId, convId, metrics) {
+      if (!metrics || typeof metrics !== 'object') return false
+      const targetConvId = convId || state.requestConversations.get(requestId) || conversationId()
+      if (state.pending.has(requestId)) touchWatchdog(requestId, targetConvId)
+      const live = state.liveTurns.get(requestId)
+      if (live) live.turn.metrics = metrics
+      state.liveMetricsByConv.set(targetConvId, metrics)
+      if (targetConvId === conversationId()) renderComposerTelemetry()
+      return true
+    },
     complete(requestId, text, convId, trace, metrics) {
       const targetConvId = convId || state.requestConversations.get(requestId) || conversationId()
       const live = state.liveTurns.get(requestId)
@@ -4542,10 +4672,14 @@
       else if (live?.turn?.trace) patch.trace = live.turn.trace
       if (live?.turn?.thinkMs) patch.thinkMs = live.turn.thinkMs
       else if (live?.thinkStartAt) patch.thinkMs = Math.max(1, now - live.thinkStartAt)
-      if (metrics && typeof metrics === 'object') patch.metrics = metrics
+      if (metrics && typeof metrics === 'object') {
+        patch.metrics = metrics
+        state.liveMetricsByConv.set(targetConvId, metrics)
+      }
       updateTurn(requestId, patch, targetConvId)
       state.liveTurns.delete(requestId)
       syncComposerGenerating()
+      if (targetConvId === conversationId()) renderComposerTelemetry()
       return true
     },
     stopped(requestId, convId, metrics) {
@@ -4562,13 +4696,17 @@
       if (live?.turn?.trace) patch.trace = live.turn.trace
       if (live?.turn?.thinkMs) patch.thinkMs = live.turn.thinkMs
       else if (live?.thinkStartAt) patch.thinkMs = Math.max(1, now - live.thinkStartAt)
-      if (metrics && typeof metrics === 'object') patch.metrics = metrics
+      if (metrics && typeof metrics === 'object') {
+        patch.metrics = metrics
+        state.liveMetricsByConv.set(targetConvId, metrics)
+      }
       updateTurn(requestId, patch, targetConvId)
       state.liveTurns.delete(requestId)
       syncComposerGenerating()
+      if (targetConvId === conversationId()) renderComposerTelemetry()
       return true
     },
-    error(requestId, message, convId) {
+    error(requestId, message, convId, metrics) {
       const targetConvId = convId || state.requestConversations.get(requestId) || conversationId()
       const live = state.liveTurns.get(requestId)
       if (!state.pending.has(requestId) && !live) return false
@@ -4581,9 +4719,15 @@
       if (live?.turn?.answer) patch.answer = live.turn.answer
       if (live?.turn?.trace) patch.trace = live.turn.trace
       if (live?.turn?.thinkMs) patch.thinkMs = live.turn.thinkMs
+      const effectiveMetrics = (metrics && typeof metrics === 'object') ? metrics : live?.turn?.metrics
+      if (effectiveMetrics && typeof effectiveMetrics === 'object') {
+        patch.metrics = effectiveMetrics
+        state.liveMetricsByConv.set(targetConvId, effectiveMetrics)
+      }
       updateTurn(requestId, patch, targetConvId)
       state.liveTurns.delete(requestId)
       syncComposerGenerating()
+      if (targetConvId === conversationId()) renderComposerTelemetry()
       return true
     },
     setMixConfig(cfg) {
@@ -4689,6 +4833,7 @@
       document.querySelectorAll('[data-agy-supplier-hide-empty]').forEach(el => {
         el.removeAttribute('data-agy-supplier-hide-empty')
       })
+      document.querySelectorAll('[data-agy-supplier-telemetry]').forEach(el => el.remove())
       document.querySelectorAll('[data-agy-supplier-generating]').forEach(el => {
         el.removeAttribute('data-agy-supplier-generating')
       })
@@ -5369,9 +5514,10 @@
     reasoning: (id, text, convId) => hostApi.reasoning(id, text, convId),
     toolEvent: (id, ev, convId) => hostApi.toolEvent(id, ev, convId),
     heartbeat: (id, convId, statusText) => hostApi.heartbeat(id, convId, statusText),
+    metrics: (id, convId, metrics) => hostApi.metrics(id, convId, metrics),
     stopped: (id, convId, metrics) => hostApi.stopped(id, convId, metrics),
     complete: (id, text, convId, trace, metrics) => hostApi.complete(id, text, convId, trace, metrics),
-    error: (id, message, convId) => hostApi.error(id, message, convId),
+    error: (id, message, convId, metrics) => hostApi.error(id, message, convId, metrics),
     hydrateHistory: (convId, turns, selectedRef) => hostApi.hydrateHistory(convId, turns, selectedRef),
     workerSessions: list => hostApi.workerSessions(list),
     workerDetail: (detail, sessionId) => hostApi.workerDetail(detail, sessionId),
