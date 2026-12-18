@@ -531,8 +531,25 @@ export function appendToolRoundToProtocol(protocol, protocolMessages, res, toolR
   })
 }
 
+export function resolveWorkerTurnLimit(rawMaxTurns, mixCfg = null) {
+  if (rawMaxTurns === -1 || rawMaxTurns === '-1' || String(rawMaxTurns || '').trim().toLowerCase() === 'unlimited') {
+    return -1
+  }
+  const explicit = Number(rawMaxTurns)
+  if (rawMaxTurns !== undefined && rawMaxTurns !== null && rawMaxTurns !== '' && Number.isFinite(explicit) && explicit >= 1) {
+    return Math.max(1, Math.min(200, Math.floor(explicit)))
+  }
+  const cfg = mixCfg || loadMixConfig()
+  if (Number(cfg?.maxChatToolTurns) === -1) return -1
+  const fromMix = Number(cfg?.maxChatToolTurns)
+  if (Number.isFinite(fromMix) && fromMix >= 1) {
+    return Math.max(1, Math.min(200, Math.floor(fromMix)))
+  }
+  return 30
+}
+
 async function executeLoop(session, {
-  maxTurns = 30,
+  maxTurns,
   timeoutMs = 300_000,
   providers,
   onProgress,
@@ -544,13 +561,18 @@ async function executeLoop(session, {
   maxAutoContinues = MAX_AUTO_CONTINUES,
 } = {}) {
   const startedAt = Date.now()
-  let turnLimit = Math.max(1, Math.min(100, Math.floor(Number(maxTurns) || 30)))
+  let turnLimit = resolveWorkerTurnLimit(maxTurns)
+  const isUnlimited = () => turnLimit === -1
+  const turnLabel = t => (isUnlimited() ? `${t}/∞` : `${t}/${turnLimit}`)
   const deadlineMs = Math.max(5000, Math.min(3_600_000, Math.floor(Number(timeoutMs) || 300_000)))
   const controller = externalController || new AbortController()
   const timer = setTimeout(() => controller.abort(new Error(`子 Agent 运行超时（${Math.round(deadlineMs / 1000)} 秒）`)), deadlineMs)
   const reasoningParts = []
   let turnsUsed = 0
   let lastText = ''
+  let lastToolSig = ''
+  let repeatToolCount = 0
+  let loopStopReason = ''
   let autoContinueCount = 0
   const retryLimit = Math.max(0, Math.min(5, Math.floor(Number(maxAutoContinues) ?? MAX_AUTO_CONTINUES)))
   const backoffs = Array.isArray(retryBackoffsMs) && retryBackoffsMs.length ? retryBackoffsMs : DEFAULT_RETRY_BACKOFFS_MS
@@ -763,7 +785,7 @@ async function executeLoop(session, {
   }
 
   try {
-    for (let turn = 1; turn <= turnLimit; turn++) {
+    for (let turn = 1; isUnlimited() || turn <= turnLimit; turn++) {
       turnsUsed = turn
       session.currentTurn = turn
       session.live = {
@@ -895,14 +917,14 @@ async function executeLoop(session, {
         appendAssistantFinal(session, res)
         appendUserMessageToProtocol(session.protocol, session.protocolMessages, AUTO_CONTINUE_PROMPT)
         autoContinueCount++
-        if (turn >= turnLimit && turnLimit < 100) {
+        if (!isUnlimited() && turn >= turnLimit && turnLimit < 200) {
           turnLimit++
           session.maxTurns = turnLimit
         }
         onProgress?.({
           progress: turn,
-          total: turnLimit,
-          message: `第 ${turn}/${turnLimit} 轮输出触发长度截断，正在同会话第 ${autoContinueCount}/${retryLimit} 次自动续写`,
+          total: isUnlimited() ? turn : turnLimit,
+          message: `第 ${turnLabel(turn)} 轮输出触发长度截断，正在同会话第 ${autoContinueCount}/${retryLimit} 次自动续写`,
         })
         flushLivePersist()
         continue
@@ -980,10 +1002,59 @@ async function executeLoop(session, {
         session.lastTool = tc.name
         session.toolTrace.push(entry)
         toolResults.push(toolResult)
-        onProgress?.({ progress: turn, total: turnLimit, message: `第 ${turn}/${turnLimit} 轮：完成 ${tc.name} (${entry.summary})` })
+        onProgress?.({ progress: turn, total: isUnlimited() ? turn : turnLimit, message: `第 ${turnLabel(turn)} 轮：完成 ${tc.name} (${entry.summary})` })
       }
       appendToolRoundToProtocol(session.protocol, session.protocolMessages, res, toolResults)
+      const sig = JSON.stringify(toolResults.map((r, i) => [r.name, res.toolCalls[i]?.arguments || {}, r.ok, String(r.output || '').slice(0, 300)]))
+      if (sig === lastToolSig) repeatToolCount++
+      else { lastToolSig = sig; repeatToolCount = 1 }
       flushLivePersist()
+      if (repeatToolCount >= 6) {
+        loopStopReason = '检测到连续重复工具调用，已进入最终汇总。'
+        break
+      }
+    }
+
+    const cancelFlag = cancelFlagPath(sessionsDir, session.id)
+    if (!controller.signal.aborted && !(cancelFlag && existsSync(cancelFlag))) {
+      try {
+        compactProtocolToolOutputs(session.protocol, session.protocolMessages)
+        session.live = {
+          turn: turnsUsed + 1,
+          phase: 'responding',
+          thinking: '',
+          text: '',
+          toolName: '',
+          toolArgsChars: 0,
+          activeTools: [],
+          startedAt,
+          updatedAt: Date.now(),
+        }
+        flushLivePersist()
+        const wrapLimitDesc = loopStopReason || `已达到最大工具轮次上限 (${turnLimit})`
+        beginModelCall()
+        const wrapRes = await streamTurnWithTools({
+          ref: session.provider,
+          messages: session.protocolMessages,
+          system: `${session.system}\n\n[${wrapLimitDesc}. Do NOT call any more tools. Synthesize and return all concrete findings, file paths, interfaces, completed work, and remaining items gathered from the tool outputs above.]`,
+          reasoning: session.reasoning,
+          tools: [],
+          signal: controller.signal,
+          providers,
+          onUsage: recordUsage,
+        })
+        endModelCall()
+        if (wrapRes?.reasoning) {
+          session.turnReasonings.push(String(wrapRes.reasoning).slice(0, 16_000))
+          reasoningParts.push(wrapRes.reasoning)
+        }
+        if (wrapRes?.text?.trim()) {
+          lastText = wrapRes.text
+          appendAssistantFinal(session, wrapRes)
+        }
+      } catch {
+        endModelCall()
+      }
     }
 
     await runWorkspaceAudit()
@@ -992,13 +1063,14 @@ async function executeLoop(session, {
     session.lastAnswer = lastText
     flushLivePersist()
     const fullReasoning = reasoningParts.join('\n\n')
+    const fallbackMsg = loopStopReason || `已达到最大工具轮次上限 (${isUnlimited() ? 'repeat-guard' : turnLimit})，请基于 toolTrace 继续追问或缩小任务范围。`
     return {
       sessionId: session.id,
       ...(session.role ? { role: session.role } : {}),
       ref: session.ref,
       ...(session.fallbackFrom ? { fallbackFrom: session.fallbackFrom } : {}),
       status: 'max_turns',
-      answer: lastText || `已达到最大工具轮次上限 (${turnLimit})，请基于 toolTrace 继续追问或缩小任务范围。`,
+      answer: lastText || fallbackMsg,
       ...(includeReasoning ? { reasoning: fullReasoning } : {}),
       reasoningChars: fullReasoning.length,
       turns: turnsUsed,
@@ -1068,7 +1140,7 @@ export async function createAgentSession({
   autoFallback = false,
   reasoning = '',
   system = '',
-  maxTurns = 30,
+  maxTurns,
   sessionId,
   conversationId,
   providers = loadCatalog(),
@@ -1130,7 +1202,7 @@ export async function createAgentSession({
     throw err
   }
 
-  const turnLimit = Math.max(1, Math.min(100, Math.floor(Number(maxTurns) || 30)))
+  const turnLimit = resolveWorkerTurnLimit(maxTurns, mixCfg)
   const explicitReasoning = String(reasoning || '').trim()
   const effectiveReasoning = explicitReasoning
     || ((perms.executorReasoning && (!perms.executor || resolvedRef === perms.executor || fallbackFrom === perms.executor))
@@ -1198,7 +1270,7 @@ export async function runSupplierAgent({
   autoFallback = false,
   reasoning = '',
   system = '',
-  maxTurns = 30,
+  maxTurns,
   timeoutMs = 300_000,
   includeReasoning = false,
   sessionId,
@@ -1253,7 +1325,7 @@ export async function startSupplierAgent({
   autoFallback = true,
   reasoning = '',
   system = '',
-  maxTurns = 30,
+  maxTurns,
   timeoutMs = 300_000,
   includeReasoning = false,
   sessionId,
@@ -1499,7 +1571,7 @@ export async function mergeSupplierAgentWorktree(sessionId, {
 export async function continueSupplierAgent({
   sessionId,
   prompt,
-  maxTurns = 30,
+  maxTurns,
   timeoutMs = 300_000,
   includeReasoning = false,
   providers = loadCatalog(),

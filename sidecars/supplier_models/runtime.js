@@ -1,5 +1,5 @@
 (({ locale, setting, t, diagnostic, runtimeHash = '' }) => {
-  const VERSION = '1.7.8'
+  const VERSION = '1.7.9'
   if (globalThis.__agySupplier?.version === VERSION && globalThis.__agySupplier.locale === locale && globalThis.__agySupplier.localeSetting === setting && (!runtimeHash || globalThis.__agySupplier.runtimeHash === runtimeHash)) { globalThis.__agySupplier.ping?.(); return 'already-installed' }
   globalThis.__agySupplier?.dispose?.()
 
@@ -3356,7 +3356,7 @@
 
   function workerRowSubtext(s) {
     if (s.status === 'running') {
-      const turn = `T${s.currentTurn || 1}/${s.maxTurns || 30}`
+      const turn = `T${s.currentTurn || 1}/${s.maxTurns === -1 ? '∞' : (s.maxTurns || 30)}`
       const spd = s.metrics?.tokPerSec > 0 ? ` · ${Math.round(s.metrics.tokPerSec)} tok/s` : ''
       const ctx = s.metrics?.contextPct > 0 ? ` · ${Number(s.metrics.contextPct).toFixed(0)}%` : ''
       return s.livePhase ? `${turn} · ${s.livePhase}${ctx}` : (s.lastTool ? `${turn} · ${s.lastTool}${spd}` : `${turn}${spd}${ctx}`)
@@ -3589,7 +3589,7 @@
     if (!det) return ''
     const out = []
     out.push(`# ${workerTitle(det)} (${det.sessionId})`)
-    out.push(`状态: ${workerStatusText(det.status)} | 模型: ${det.ref} | 轮次: ${det.currentTurn || 0}/${det.maxTurns || 30}`)
+    out.push(`状态: ${workerStatusText(det.status)} | 模型: ${det.ref} | 轮次: ${det.currentTurn || 0}/${det.maxTurns === -1 ? '∞' : (det.maxTurns || 30)}`)
     if (det.cwd) out.push(`目录: ${det.cwd}`)
     for (const m of (det.conversation || [])) {
       if (m.role === 'user') {
@@ -3933,7 +3933,7 @@
         metaL.appendChild(kSpan)
       } else {
         const turnSpan = document.createElement('span')
-        turnSpan.textContent = `第 ${det.currentTurn || 0}/${det.maxTurns || 30} 轮`
+        turnSpan.textContent = `第 ${det.currentTurn || 0}/${det.maxTurns === -1 ? '∞' : (det.maxTurns || 30)} 轮`
         metaL.appendChild(turnSpan)
         const modeSpan = document.createElement('span')
         modeSpan.textContent = det.mode === 'workspace_write'

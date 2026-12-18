@@ -151,7 +151,7 @@ describe('health.mjs circuit breaker, EWMA latency, fallback, and console UI', (
     const sideScript = SIDE_PANEL_HTML.match(/<script>([\s\S]*)<\/script>/)?.[1] || ''
     assert.doesNotThrow(() => new Function(sideScript))
 
-    const consoleHtml = renderConsoleAppHtml('1.7.8')
+    const consoleHtml = renderConsoleAppHtml('1.7.9')
     assert.equal(consoleHtml.includes('.innerHTML'), false)
     assert.ok(consoleHtml.includes('完整对话'))
     assert.ok(consoleHtml.includes('工具轨迹'))

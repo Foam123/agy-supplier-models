@@ -595,7 +595,7 @@ function renderSessions(d) {
     const card = el('div', 'session-card')
     const dotCls = s.status === 'completed' ? 'ok' : ((s.status === 'error' || s.status === 'cancelled') ? 'bad' : 'warn')
     let desc = s.status === 'running'
-      ? statusLabel('running') + ' · ' + t("第 {0}/{1} 轮", s.currentTurn || 1, s.maxTurns || 30) + (s.lastTool ? ' · ' + s.lastTool : '')
+      ? statusLabel('running') + ' · ' + t("第 {0}/{1} 轮", s.currentTurn || 1, s.maxTurns === -1 ? '∞' : (s.maxTurns || 30)) + (s.lastTool ? ' · ' + s.lastTool : '')
       : statusLabel(s.status) + ' · ' + (s.toolCalls || 0) + t("步 · 改") + ((s.filesModified || []).length) + t("文件")
     if (s.isolated) {
       const wtLabel = (s.worktreeStatus === 'merged_cleaned' || s.worktreeStatus === 'merged')

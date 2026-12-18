@@ -5,7 +5,7 @@ import http from 'node:http'
 import os from 'node:os'
 import path from 'node:path'
 import { describe, it } from 'node:test'
-import { clearMemorySessionsForTest, listAllWorkerSessions } from '../agent.mjs'
+import { clearMemorySessionsForTest, listAllWorkerSessions, resolveWorkerTurnLimit, runSupplierAgent } from '../agent.mjs'
 import { buildMixPolicyMessage, loadMixConfig, saveMixConfig } from '../mix_settings.mjs'
 import {
   buildTeamworkBanner,
@@ -295,6 +295,90 @@ describe('teamwork.mjs parser, free assignment resolver, and orchestration tools
       assert.ok(seenModels.includes('minimax-m4'))
       assert.ok(seenModels.includes('deepseek-v4-flash'))
       assert.ok(seenModels.includes('minimax-m3.1-flash'))
+    } finally {
+      server.close()
+      clearMemorySessionsForTest()
+      fs.rmSync(tmp, { recursive: true, force: true })
+    }
+  })
+
+  it('inherits unlimited (-1) maxChatToolTurns for workers and synthesizes a final wrap-up answer on max_turns', async () => {
+    assert.equal(resolveWorkerTurnLimit(undefined, { maxChatToolTurns: -1 }), -1)
+    assert.equal(resolveWorkerTurnLimit(undefined, { maxChatToolTurns: 60 }), 60)
+    assert.equal(resolveWorkerTurnLimit(-1, { maxChatToolTurns: 30 }), -1)
+    assert.equal(resolveWorkerTurnLimit(150, { maxChatToolTurns: -1 }), 150)
+
+    clearMemorySessionsForTest()
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-worker-wrap-'))
+    const workspace = path.join(tmp, 'ws')
+    const sessionsDir = path.join(tmp, 'sessions')
+    const healthStore = path.join(tmp, 'health.json')
+    fs.mkdirSync(workspace, { recursive: true })
+    fs.writeFileSync(path.join(workspace, 'a.txt'), 'alpha\n')
+    fs.writeFileSync(path.join(workspace, 'b.txt'), 'beta\n')
+
+    let callCount = 0
+    let wrapSawEmptyTools = false
+    const server = http.createServer((req, res) => {
+      let body = ''
+      req.on('data', c => { body += c })
+      req.on('end', () => {
+        callCount++
+        const payload = JSON.parse(body || '{}')
+        res.writeHead(200, { 'Content-Type': 'text/event-stream' })
+        if (callCount <= 2) {
+          const targetFile = callCount === 1 ? 'a.txt' : 'b.txt'
+          res.write(`data: ${JSON.stringify({
+            choices: [{
+              delta: {
+                tool_calls: [{
+                  index: 0,
+                  id: `call_${callCount}`,
+                  type: 'function',
+                  function: { name: 'read_file', arguments: JSON.stringify({ path: targetFile }) },
+                }],
+              },
+              finish_reason: null,
+            }],
+          })}\n\n`)
+          res.write(`data: ${JSON.stringify({ choices: [{ delta: {}, finish_reason: 'tool_calls' }] })}\n\n`)
+          res.end('data: [DONE]\n\n')
+          return
+        }
+        wrapSawEmptyTools = !payload.tools || payload.tools.length === 0
+        const summary = '已读取 a.txt(alpha) 与 b.txt(beta)，完成最终汇总产出。'
+        res.write(`data: ${JSON.stringify({ choices: [{ delta: { content: summary }, finish_reason: null }] })}\n\n`)
+        res.write(`data: ${JSON.stringify({ choices: [{ delta: {}, finish_reason: 'stop' }] })}\n\n`)
+        res.end('data: [DONE]\n\n')
+      })
+    })
+    await new Promise(resolve => server.listen(0, '127.0.0.1', resolve))
+    const { port } = server.address()
+
+    const providers = [{
+      id: 'mock',
+      name: 'Mock',
+      protocol: 'openai',
+      baseUrl: `http://127.0.0.1:${port}/v1`,
+      apiKey: 'sk-wrap',
+      models: ['deepseek-v4-flash'],
+    }]
+
+    try {
+      const result = await runSupplierAgent({
+        ref: 'mock::deepseek-v4-flash',
+        task: '读取 a.txt 和 b.txt 并总结',
+        cwd: workspace,
+        mode: 'read_only',
+        maxTurns: 2,
+        providers,
+        healthStore,
+        sessionsDir,
+      })
+      assert.equal(result.status, 'max_turns')
+      assert.equal(callCount, 3)
+      assert.equal(wrapSawEmptyTools, true)
+      assert.match(result.answer, /已读取 a\.txt\(alpha\) 与 b\.txt\(beta\)/)
     } finally {
       server.close()
       clearMemorySessionsForTest()

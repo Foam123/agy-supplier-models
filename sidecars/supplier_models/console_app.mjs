@@ -1,6 +1,6 @@
 export const CONSOLE_APP_URI = 'ui://agy-supplier-models/console.html'
 
-export function renderConsoleAppHtml(version = '1.7.8') {
+export function renderConsoleAppHtml(version = '1.7.9') {
   return `<!doctype html>
 <html lang="zh-CN">
 <head>
@@ -423,7 +423,7 @@ function renderAll(d) {
   const curTurns = Number(mix.maxChatToolTurns) === -1 ? -1 : (Number(mix.maxChatToolTurns) || 30)
   const turnsRow = el('div', 'tools-seg')
   const turnsLeft = el('div')
-  turnsLeft.append(el('div', 'sw-title', '直连工具轮次上限'), el('div', 'muted', '单次直连提问最多连续调用工具轮数'))
+  turnsLeft.append(el('div', 'sw-title', '工具轮次上限（直连与子工人）'), el('div', 'muted', '单次直连与内部子工人默认最大工具调用轮数'))
   const turnsSeg = el('div', 'seg')
   for (const n of [15, 30, 60, 100, -1]) {
     const b = el('button', 'seg-btn' + (curTurns === n ? ' active' : ''), n === -1 ? '不限' : String(n))
@@ -652,7 +652,7 @@ function renderAll(d) {
     const card = el('div', 'session-card')
     const dotCls = s.status === 'completed' ? 'ok' : ((s.status === 'error' || s.status === 'cancelled') ? 'bad' : 'warn')
     let desc = s.status === 'running'
-      ? ('运行中 · 第 ' + (s.currentTurn || 1) + '/' + (s.maxTurns || 30) + ' 轮' + (s.livePhase ? ' · ' + s.livePhase : (s.lastTool ? ' · ' + s.lastTool : '')))
+      ? ('运行中 · 第 ' + (s.currentTurn || 1) + '/' + (s.maxTurns === -1 ? '∞' : (s.maxTurns || 30)) + ' 轮' + (s.livePhase ? ' · ' + s.livePhase : (s.lastTool ? ' · ' + s.lastTool : '')))
       : (s.status + ' · ' + (s.toolCalls || 0) + '步 · 改' + ((s.filesModified || []).length) + '文件')
     if (s.isolated) desc += ' · ' + (s.worktreeStatus || 'worktree')
     const label = (s.role ? s.role + ' · ' : '') + (s.ref || s.sessionId)

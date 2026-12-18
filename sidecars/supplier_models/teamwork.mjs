@@ -536,8 +536,8 @@ export function createTeamworkToolBundle({
           allowCommands: { type: 'boolean', description: 'Allow running shell commands/tests inside workspace (requires workspace_write).' },
           isolateWorktree: { type: 'boolean', description: 'Isolate edits in a temporary git worktree (recommended true for parallel workspace_write workers).' },
           reasoning: { type: 'string', description: 'Optional reasoning effort (minimal/low/medium/high/xhigh/max).' },
-          maxTurns: { type: 'number', description: 'Max tool rounds for this worker (default 30).' },
-          timeoutMs: { type: 'number', description: 'Timeout in ms (default 300000).' },
+          maxTurns: { type: 'number', description: 'Optional max tool rounds (-1 for unlimited, or 1-200; omit to inherit the user Console setting).' },
+          timeoutMs: { type: 'number', description: 'Timeout in ms (default 1800000 / 30m, up to 3600000).' },
         },
         required: ['role', 'task'],
       },
@@ -563,7 +563,7 @@ export function createTeamworkToolBundle({
         properties: {
           sessionId: { type: 'string', description: 'Worker sessionId to continue.' },
           prompt: { type: 'string', description: 'Follow-up instruction or rework brief.' },
-          maxTurns: { type: 'number', description: 'Max tool rounds for this continuation (default 30).' },
+          maxTurns: { type: 'number', description: 'Optional max tool rounds for this continuation (-1 for unlimited, or 1-200; omit to inherit Console setting).' },
         },
         required: ['sessionId', 'prompt'],
       },
@@ -671,6 +671,13 @@ export function createTeamworkToolBundle({
         const requestedReasoning = String(args.reasoning || parsed?.defaultReasoning || '').trim()
         const effectiveReasoning = clampReasoningForModel(requestedReasoning, modelMeta)
 
+        const rawWorkerTurns = args.maxTurns !== undefined && args.maxTurns !== null && args.maxTurns !== ''
+          ? args.maxTurns
+          : (mixCfg?.maxChatToolTurns || undefined)
+        const effectiveMaxTurns = (rawWorkerTurns === -1 || rawWorkerTurns === '-1')
+          ? -1
+          : (Number(rawWorkerTurns) >= 1 ? Math.max(1, Math.min(200, Math.floor(Number(rawWorkerTurns)))) : undefined)
+
         const started = await startSupplierAgent({
           ref: targetRef,
           task,
@@ -684,8 +691,8 @@ export function createTeamworkToolBundle({
           isolateWorktree: effectiveIsolate,
           autoFallback: true,
           reasoning: effectiveReasoning,
-          maxTurns: Math.max(1, Math.min(60, Math.floor(Number(args.maxTurns) || 30))),
-          timeoutMs: Math.max(10_000, Math.min(3_600_000, Math.floor(Number(args.timeoutMs) || 300_000))),
+          maxTurns: effectiveMaxTurns,
+          timeoutMs: Math.max(10_000, Math.min(3_600_000, Math.floor(Number(args.timeoutMs) || 1_800_000))),
           conversationId,
           providers,
           healthStore,
@@ -742,10 +749,17 @@ export function createTeamworkToolBundle({
         const sessionId = String(args.sessionId || '').trim()
         const prompt = String(args.prompt || '').trim()
         if (!sessionId || !prompt) return { ok: false, summary: '缺少 sessionId 或 prompt', output: 'Error: sessionId 和 prompt 均不能为空' }
+        const rawContTurns = args.maxTurns !== undefined && args.maxTurns !== null && args.maxTurns !== ''
+          ? args.maxTurns
+          : (mixCfg?.maxChatToolTurns || undefined)
+        const contMaxTurns = (rawContTurns === -1 || rawContTurns === '-1')
+          ? -1
+          : (Number(rawContTurns) >= 1 ? Math.max(1, Math.min(200, Math.floor(Number(rawContTurns)))) : undefined)
         const res = await continueSupplierAgent({
           sessionId,
           prompt,
-          maxTurns: Math.max(1, Math.min(60, Math.floor(Number(args.maxTurns) || 30))),
+          maxTurns: contMaxTurns,
+          timeoutMs: 1_800_000,
           providers,
           healthStore,
           sessionsDir,
