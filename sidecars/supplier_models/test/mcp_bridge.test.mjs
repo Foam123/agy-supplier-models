@@ -5,7 +5,7 @@ import path from 'node:path'
 import test from 'node:test'
 import { createToolExecutor } from '../agent_tools.mjs'
 import { compactTurns } from '../history_store.mjs'
-import { createMcpBridge, discoverMcpServers, resolveMcpServerList } from '../mcp_bridge.mjs'
+import { buildSpawnSpec, createMcpBridge, discoverMcpServers, resolveMcpServerList } from '../mcp_bridge.mjs'
 import { loadMixConfig, saveMixConfig } from '../mix_settings.mjs'
 import { extractUsage, inferContextWindow } from '../provider.mjs'
 
@@ -258,4 +258,18 @@ test('provider.mjs extracts usage across 4 protocols, infers context windows, an
   const compacted = compactTurns([{ id: 't1', prompt: 'hi', answer: 'ok', metrics: { tokPerSec: 52.3, cacheHitPct: 75, contextTokens: 1500, contextWindow: 131072, contextPct: 1.1 } }])
   assert.equal(compacted[0].metrics.tokPerSec, 52.3)
   assert.equal(compacted[0].metrics.cacheHitPct, 75)
+})
+
+test('buildSpawnSpec avoids shell:true on Windows .cmd/npx to prevent Node DEP0190', () => {
+  const winCmd = buildSpawnSpec('npx', ['-y', 'my pkg', '--path=C:\\My Dir\\a.json'], { platform: 'win32', comspec: 'cmd.exe' })
+  assert.equal(winCmd.command, 'cmd.exe')
+  assert.equal(winCmd.extraOpts.shell, false)
+  assert.equal(winCmd.extraOpts.windowsVerbatimArguments, true)
+  assert.deepEqual(winCmd.args.slice(0, 3), ['/d', '/s', '/c'])
+  assert.match(winCmd.args[3], /"my pkg"/)
+
+  const winExe = buildSpawnSpec('C:\\Tools\\server.exe', ['--stdio'], { platform: 'win32' })
+  assert.equal(winExe.command, 'C:\\Tools\\server.exe')
+  assert.deepEqual(winExe.args, ['--stdio'])
+  assert.equal(winExe.extraOpts.shell, false)
 })

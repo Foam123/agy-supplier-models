@@ -3,12 +3,13 @@ import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { dirname, extname, join } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
-import { appendToolRoundToProtocol, cancelSupplierAgent, clearFinishedAgentSessions, compactProtocolToolOutputs, continueSupplierAgent, defaultSessionsDir, getAnyWorkerSession, listAllWorkerSessions, mergeSupplierAgentWorktree } from './agent.mjs'
+import { appendToolRoundToProtocol, cancelSupplierAgent, clearFinishedAgentSessions, compactProtocolToolOutputs, continueSupplierAgent, defaultSessionsDir, getAnyWorkerSession, isRecoverableStreamDrop, listAllWorkerSessions, mergeSupplierAgentWorktree } from './agent.mjs'
 import { createToolExecutor } from './agent_tools.mjs'
 import { defaultHealthStore, loadHealthStore, recordFailure, recordSuccess } from './health.mjs'
 import { defaultMcpBridge } from './mcp_bridge.mjs'
 import { defaultHistoryDir, defaultUiStatePath, loadConversationHistory, loadUiState, saveConversationHistory, saveUiState } from './history_store.mjs'
 import {
+  defaultActiveBindingsPath,
   defaultActiveConversationPath,
   defaultActiveWorkspacePath,
   defaultHostConfigPath,
@@ -21,7 +22,9 @@ import {
   loadMixConfig,
   normalizeConversationId,
   pickMixConfigPatch,
+  recordConversationWorkspace,
   resolveEffectivePermissions,
+  resolveWorkspaceForConversation,
   saveActiveConversation,
   saveActiveWorkspace,
   saveHostMixConfig,
@@ -68,6 +71,28 @@ export function resolvePortFile({
 const defaultPortFile = () => resolvePortFile()
 const MAX_PROMPT = 200_000
 const MAX_MESSAGES = 50
+const DIRECT_READ_ONLY_TOOLS = new Set([
+  'web_search', 'web_fetch', 'list_dir', 'find_files', 'search_files', 'read_file',
+  'mcp_list_servers', 'mcp_list_tools', 'mcp_tool_schema',
+])
+const DIRECT_RETRY_BACKOFFS_MS = [2500, 6000]
+
+function sleepAbortable(ms, signal) {
+  if (!ms || ms <= 0) return Promise.resolve()
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) return reject(signal.reason || new Error('Aborted'))
+    const t = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort)
+      resolve()
+    }, ms)
+    t.unref?.()
+    const onAbort = () => {
+      clearTimeout(t)
+      reject(signal.reason || new Error('Aborted'))
+    }
+    signal?.addEventListener('abort', onAbort, { once: true })
+  })
+}
 
 export function parseWorkspacePath(uriOrPath) {
   const raw = String(uriOrPath || '').trim()
@@ -620,6 +645,9 @@ export function createSupplierInjector({
   mixStore = defaultMixStore(),
   activeWorkspaceStore = defaultActiveWorkspacePath(),
   activeConversationStore = defaultActiveConversationPath(),
+  activeBindingsStore = activeConversationStore === defaultActiveConversationPath()
+    ? defaultActiveBindingsPath()
+    : join(dirname(activeConversationStore), 'active-bindings.json'),
   hostConfigPath = defaultHostConfigPath(),
   healthStore = defaultHealthStore(),
   historyDir = defaultHistoryDir(),
@@ -647,6 +675,21 @@ export function createSupplierInjector({
   let activeWorkspace = loadActiveWorkspace(activeWorkspaceStore)
   let activeRemoteHost = ''
   let activeRemotePath = ''
+
+  const isEntryFocused = async (entry) => {
+    try {
+      return Boolean(await evaluate(entry, 'typeof document === "undefined" ? false : Boolean(document.hasFocus?.())'))
+    } catch {
+      return false
+    }
+  }
+
+  const recordEntryBinding = (entry, cid, cwd) => {
+    const cleanCid = normalizeConversationId(cid)
+    const cleanCwd = typeof cwd === 'string' ? cwd.trim() : ''
+    if (!cleanCid || !cleanCwd) return
+    try { recordConversationWorkspace({ conversationId: cleanCid, cwd: cleanCwd }, activeBindingsStore) } catch {}
+  }
 
   const currentRemoteContext = () => {
     let title = ''
@@ -839,12 +882,32 @@ export function createSupplierInjector({
         activeRemotePath = ''
       }
       const resolved = parseWorkspacePath(payload.cwd)
+      const convFromPayload = normalizeConversationId(
+        payload.conversationId
+        || entry.lastConvId
+        || String(entry.url || '').match(/\/c\/([a-zA-Z0-9_-]+)/)?.[1]
+        || '',
+      )
       if (resolved) {
-        activeWorkspace = resolved
-        saveActiveWorkspace(activeWorkspace, activeWorkspaceStore)
+        entry.lastWorkspace = resolved
+        if (convFromPayload) {
+          entry.lastConvId = convFromPayload
+          recordEntryBinding(entry, convFromPayload, resolved)
+        }
+        const shouldUpdateGlobal = payload.focused === true
+          || (payload.focused !== false && (sockets.size <= 1 || await isEntryFocused(entry)))
+        if (shouldUpdateGlobal) {
+          activeWorkspace = resolved
+          saveActiveWorkspace(activeWorkspace, activeWorkspaceStore)
+        }
       } else if (payload.clear === true) {
-        activeWorkspace = ''
-        saveActiveWorkspace('', activeWorkspaceStore)
+        entry.lastWorkspace = ''
+        const shouldClearGlobal = payload.focused === true
+          || (payload.focused !== false && (sockets.size <= 1 || await isEntryFocused(entry)))
+        if (shouldClearGlobal) {
+          activeWorkspace = ''
+          saveActiveWorkspace('', activeWorkspaceStore)
+        }
       }
       return
     }
@@ -856,7 +919,13 @@ export function createSupplierInjector({
       const cid = String(payload.conversationId || '').slice(0, 120)
       const cleanCid = normalizeConversationId(cid)
       if (cleanCid) {
-        try { saveActiveConversation(cleanCid, activeConversationStore) } catch {}
+        entry.lastConvId = cleanCid
+        if (entry.lastWorkspace) recordEntryBinding(entry, cleanCid, entry.lastWorkspace)
+        const shouldSaveActive = payload.focused === true
+          || (payload.focused !== false && (sockets.size <= 1 || await isEntryFocused(entry)))
+        if (shouldSaveActive) {
+          try { saveActiveConversation(cleanCid, activeConversationStore) } catch {}
+        }
       }
       const turns = loadConversationHistory(cid, historyDir)
       const ui = loadUiState(uiStatePath)
@@ -869,7 +938,11 @@ export function createSupplierInjector({
     }
     if (payload.type === 'setActiveConversation') {
       const cid = normalizeConversationId(payload.conversationId)
-      if (cid) saveActiveConversation(cid, activeConversationStore)
+      if (cid) {
+        entry.lastConvId = cid
+        if (entry.lastWorkspace) recordEntryBinding(entry, cid, entry.lastWorkspace)
+        saveActiveConversation(cid, activeConversationStore)
+      }
       return
     }
     if (payload.type === 'loadWorkerSessions') {
@@ -1147,7 +1220,13 @@ export function createSupplierInjector({
     let sumReasoningTokens = 0
     let lastInputTokens = 0
     let lastOutputTokens = 0
+    let lastCachedTokens = 0
+    let lastReasoningTokens = 0
     let totalGenMs = 0
+    let totalModelMs = 0
+    let totalToolMs = 0
+    let lastTtftMs = 0
+    let modelSteps = 0
     let hasUsage = false
     let knownCacheInputTokens = 0
     let turnCallStartAt = 0
@@ -1159,14 +1238,19 @@ export function createSupplierInjector({
       touchActivityTimeout()
       turnCallStartAt = Date.now()
       turnFirstTokenAt = 0
+      modelSteps += 1
     }
     const markFirstToken = () => {
-      if (turnCallStartAt && !turnFirstTokenAt) turnFirstTokenAt = Date.now()
+      if (turnCallStartAt && !turnFirstTokenAt) {
+        turnFirstTokenAt = Date.now()
+        lastTtftMs = Math.max(1, turnFirstTokenAt - turnCallStartAt)
+      }
     }
     const endModelCall = () => {
       if (turnCallStartAt) {
         const now = Date.now()
         lastModelCallMs = Math.max(1, now - turnCallStartAt)
+        totalModelMs += lastModelCallMs
         const base = turnFirstTokenAt || turnCallStartAt
         totalGenMs += Math.max(1, now - base)
         turnCallStartAt = 0
@@ -1186,16 +1270,23 @@ export function createSupplierInjector({
       sumCachedTokens += cached
       sumReasoningTokens += reas
       if (!u.cacheUnknown) knownCacheInputTokens += inp
-      if (inp > 0) lastInputTokens = inp
-      if (out > 0) lastOutputTokens = out
+      if (inp > 0) {
+        lastInputTokens = inp
+        lastCachedTokens = cached
+      }
+      if (out > 0) {
+        lastOutputTokens = out
+        lastReasoningTokens = reas
+      }
       emitLiveMetrics(true)
     }
     const buildMetrics = () => {
       if (!hasUsage) return null
       const mixForMetrics = loadMixConfig(mixStore)
+      const modelName = resolvedProviderForMetrics?.model || effectiveRef.split('::').slice(1).join('::')
       const contextWindow = inferContextWindow(
         resolvedProviderForMetrics,
-        resolvedProviderForMetrics?.model || effectiveRef.split('::').slice(1).join('::'),
+        modelName,
         mixForMetrics.contextWindows,
       )
       const contextTokens = lastInputTokens + lastOutputTokens
@@ -1205,23 +1296,36 @@ export function createSupplierInjector({
       const cacheHitPct = knownCacheInputTokens > 0
         ? Math.min(100, Math.round((sumCachedTokens / knownCacheInputTokens) * 1000) / 10)
         : null
-      const liveTurnMs = turnCallStartAt ? Math.max(1, Date.now() - (turnFirstTokenAt || turnCallStartAt)) : 0
+      const now = Date.now()
+      const liveTurnMs = turnCallStartAt ? Math.max(1, now - (turnFirstTokenAt || turnCallStartAt)) : 0
+      const liveModelMs = turnCallStartAt ? Math.max(1, now - turnCallStartAt) : 0
       const effectiveGenMs = Math.max(1, totalGenMs + liveTurnMs)
+      const effectiveModelMs = Math.max(1, totalModelMs + liveModelMs)
       const elapsedSec = Math.max(0.05, effectiveGenMs / 1000)
       const tokPerSec = sumOutputTokens > 0
         ? Math.round((sumOutputTokens / elapsedSec) * 10) / 10
         : 0
       return {
+        model: modelName || '',
         inputTokens: sumInputTokens,
         outputTokens: sumOutputTokens,
         cachedTokens: sumCachedTokens,
         reasoningTokens: sumReasoningTokens,
+        lastInputTokens,
+        lastOutputTokens,
+        lastCachedTokens,
+        lastReasoningTokens,
+        knownCacheInputTokens,
         contextTokens,
         contextWindow,
         contextPct,
         cacheHitPct,
         tokPerSec,
         genMs: effectiveGenMs,
+        modelMs: effectiveModelMs,
+        toolMs: Math.max(0, totalToolMs),
+        ttftMs: Math.max(0, lastTtftMs),
+        steps: Math.max(0, modelSteps),
       }
     }
     let lastMetricsPushAt = 0
@@ -1363,10 +1467,17 @@ export function createSupplierInjector({
         })()
         const fromPayloadCwd = parseWorkspacePath(payload.cwd)
         if (fromPayloadCwd) {
-          activeWorkspace = fromPayloadCwd
-          saveActiveWorkspace(activeWorkspace, activeWorkspaceStore)
+          entry.lastWorkspace = fromPayloadCwd
+          recordEntryBinding(entry, convId, fromPayloadCwd)
+          if (sockets.size <= 1 || await isEntryFocused(entry)) {
+            activeWorkspace = fromPayloadCwd
+            saveActiveWorkspace(activeWorkspace, activeWorkspaceStore)
+          }
         }
+        const boundWs = convId ? parseWorkspacePath(resolveWorkspaceForConversation(convId, activeBindingsStore)) : ''
         const cwd = fromPayloadCwd
+          || parseWorkspacePath(entry.lastWorkspace)
+          || boundWs
           || parseWorkspacePath(activeWorkspace)
           || parseWorkspacePath(mixCfg.defaultWorkspace)
           || parseWorkspacePath(localDefaultWs)
@@ -1442,6 +1553,7 @@ export function createSupplierInjector({
         let needsAnswer = false
         let lengthRetries = 0
         let thinkingLengthRetries = 0
+        let streamDropRetries = 0
         let continuing = false
         let effectiveReasoning = String(payload.reasoning || '').slice(0, 16)
         let lastToolSig = ''
@@ -1456,17 +1568,24 @@ export function createSupplierInjector({
         for (let turn = 1; isUnlimited || turn <= maxChatToolTurns; turn++) {
           if (turn > 1) compactProtocolToolOutputs(provider.protocol, protocolMessages, chatCompactBudget)
           let sepAdded = false
+          let turnEmitted = false
           const separateFromPreviousTurn = answer.length > 0 && !continuing
           continuing = false
           const onTurnDelta = d => {
+            if (d) turnEmitted = true
             if (separateFromPreviousTurn && !sepAdded && d) {
               sepAdded = true
               pushDelta('\n\n')
             }
             pushDelta(d)
           }
+          const onTurnReasoning = d => {
+            if (d) turnEmitted = true
+            pushReasoning(d)
+          }
           const onToolDelta = info => {
             if (finished || controller.signal.aborted || !info?.name || !(info.argsChars > 0)) return
+            turnEmitted = true
             touchActivityTimeout()
             hasToolStream = true
             const now = Date.now()
@@ -1490,7 +1609,7 @@ export function createSupplierInjector({
               signal: controller.signal,
               providers,
               onDelta: onTurnDelta,
-              onReasoning: pushReasoning,
+              onReasoning: onTurnReasoning,
               onUsage: recordUsage,
               onToolDelta,
               onConnected,
@@ -1522,6 +1641,14 @@ export function createSupplierInjector({
               })
               endModelCall()
               break
+            }
+            if (!turnEmitted && !controller.signal.aborted && streamDropRetries < DIRECT_RETRY_BACKOFFS_MS.length && isRecoverableStreamDrop(err?.message || err)) {
+              const delayMs = DIRECT_RETRY_BACKOFFS_MS[streamDropRetries++]
+              const retryNote = noticeText(`遇到网络瞬断，${Math.round(delayMs / 1000)}s 后自动重试 (${streamDropRetries}/${DIRECT_RETRY_BACKOFFS_MS.length})…`)
+              void evaluate(entry, `globalThis.__agySupplierHost?.heartbeat?.(${JSON.stringify(id)}, ${JSON.stringify(convId)}, ${JSON.stringify(retryNote)}) ? 1 : 0`).catch(() => {})
+              await sleepAbortable(delayMs, controller.signal)
+              turn -= 1
+              continue
             }
             throw err
           }
@@ -1570,17 +1697,34 @@ export function createSupplierInjector({
           retryEmpty = false
           needsAnswer = true
 
-          const toolResults = []
-          for (const tc of res.toolCalls) {
+          const runOneDirectTool = async tc => {
             controller.signal.throwIfAborted()
             const evId = `${turn}_${tc.id || tc.name}`
             await emitToolEvent({ id: evId, name: tc.name, args: tc.arguments, status: 'running' })
+            const isMalformedRaw = tc.arguments && typeof tc.arguments === 'object' && '_raw' in tc.arguments && Object.keys(tc.arguments).length === 1
+            if (isMalformedRaw) {
+              const output = `Error: invalid or truncated JSON arguments for tool "${tc.name}". Please retry with valid JSON.`
+              await emitToolEvent({ id: evId, name: tc.name, args: tc.arguments, status: 'error', summary: '参数JSON无效' })
+              return { id: tc.id, name: tc.name, ok: false, output }
+            }
+            const toolT0 = Date.now()
             const result = teamBundle && String(tc.name || '').startsWith('team_')
               ? await teamBundle.execute(tc.name, tc.arguments)
               : await executor.execute(tc.name, tc.arguments)
+            totalToolMs += Math.max(0, Date.now() - toolT0)
             controller.signal.throwIfAborted()
             await emitToolEvent({ id: evId, name: tc.name, args: tc.arguments, status: result.ok ? 'ok' : 'error', summary: result.summary })
-            toolResults.push({ id: tc.id, name: tc.name, ok: result.ok, output: result.output })
+            return { id: tc.id, name: tc.name, ok: result.ok, output: result.output }
+          }
+          const canParallelDirectReadOnly = res.toolCalls.length > 1
+            && res.toolCalls.every(tc => DIRECT_READ_ONLY_TOOLS.has(tc.name))
+          const toolResults = canParallelDirectReadOnly
+            ? await Promise.all(res.toolCalls.map(runOneDirectTool))
+            : []
+          if (!canParallelDirectReadOnly) {
+            for (const tc of res.toolCalls) {
+              toolResults.push(await runOneDirectTool(tc))
+            }
           }
           const sig = JSON.stringify(toolResults.map((r, i) => [r.name, res.toolCalls[i]?.arguments || {}, r.ok, String(r.output || '').slice(0, 300)]))
           if (sig === lastToolSig) repeatToolCount++
@@ -1603,7 +1747,7 @@ export function createSupplierInjector({
               messages: protocolMessages,
               system: `${systemPrompt}\n\n[Tool call round limit (${isUnlimited ? 'repeat-guard' : maxChatToolTurns}) reached for this turn. Do NOT call any more tools. Summarize your findings and completed work clearly, and briefly list what remains if the user asks to continue.]`,
               reasoning: effectiveReasoning,
-              tools: activeTools,
+              tools: [],
               signal: controller.signal,
               providers,
               onDelta: d => {
@@ -1684,6 +1828,8 @@ export function createSupplierInjector({
       requestMeta: new Map(),
       lastCatalogRevision: -1,
       subscribedWorkerId: '',
+      lastConvId: '',
+      lastWorkspace: '',
     }
     entry.cdp.onEvent(message => {
       if (message.method !== 'Runtime.bindingCalled' || message.params?.name !== '__agySupplierBridge') return
@@ -1697,7 +1843,10 @@ export function createSupplierInjector({
     sockets.set(target.id, entry)
     const urlConvMatch = String(target.url || '').match(/\/c\/([a-zA-Z0-9_-]+)/)
     if (urlConvMatch?.[1]) {
-      try { saveActiveConversation(urlConvMatch[1], activeConversationStore) } catch {}
+      entry.lastConvId = normalizeConversationId(urlConvMatch[1])
+      if (sockets.size <= 1) {
+        try { saveActiveConversation(urlConvMatch[1], activeConversationStore) } catch {}
+      }
     }
     await install(entry)
     return entry
@@ -1747,7 +1896,12 @@ export function createSupplierInjector({
           entry.url = target.url || entry.url
           const tickConvMatch = String(entry.url || '').match(/\/c\/([a-zA-Z0-9_-]+)/)
           if (tickConvMatch?.[1]) {
-            try { saveActiveConversation(tickConvMatch[1], activeConversationStore) } catch {}
+            const tickCid = normalizeConversationId(tickConvMatch[1])
+            entry.lastConvId = tickCid
+            if (tickCid && entry.lastWorkspace) recordEntryBinding(entry, tickCid, entry.lastWorkspace)
+            if (tickCid && (list.length <= 1 || await isEntryFocused(entry))) {
+              try { saveActiveConversation(tickCid, activeConversationStore) } catch {}
+            }
           }
           const marker = await evaluate(entry, runtimeMarker).catch(() => null)
           if (marker !== VERSION) {
@@ -1788,6 +1942,9 @@ export function createSupplierInjector({
     },
     setWorkspace(dir, remote = null) {
       activeWorkspace = String(dir || '').trim()
+      if (!activeWorkspace) {
+        for (const entry of sockets.values()) entry.lastWorkspace = ''
+      }
       saveActiveWorkspace(activeWorkspace, activeWorkspaceStore)
       if (remote && typeof remote === 'object') {
         const h = tryValidateSshHost(remote.host || '')

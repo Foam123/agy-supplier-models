@@ -1,11 +1,25 @@
 import { execFile } from 'node:child_process'
-import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
+import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import path from 'node:path'
 import { defaultMcpBridge, discoverMcpServers, resolveMcpServerList } from './mcp_bridge.mjs'
 import { webFetch, webSearch } from './web_tools.mjs'
 
-const SKIP_DIRS = new Set(['.git', 'node_modules', '.next', 'dist', 'build'])
+const SKIP_DIRS = new Set([
+  '.git',
+  'node_modules',
+  '.next',
+  'dist',
+  'build',
+  'target',
+  '__pycache__',
+  '.venv',
+  'venv',
+  '.pytest_cache',
+  '.mypy_cache',
+  '.ruff_cache',
+  '.agy-supplier-worktrees',
+])
 const MAX_READ_BYTES = 32 * 1024
 const MAX_READ_FILE_BYTES = 5 * 1024 * 1024
 const MAX_SEARCH_FILE_BYTES = 1024 * 1024
@@ -17,7 +31,8 @@ const SENSITIVE_PATH_RE = /(?:^|[\\/])(?:\.ssh[\\/]id_[^\\/]*|\.aws[\\/]credenti
 const DANGEROUS_COMMAND_PATTERNS = [
   { re: /\brm\s+-[a-z]*r[a-z]*f\s+(?:\/|~|\.\.|[a-z]:\\)/i, reason: '禁止递归强制删除根目录、上级目录或盘符路径' },
   { re: /\bRemove-Item\b[^\n]*-Recurse[^\n]*(?:\.\.|[a-z]:\\)/i, reason: '禁止递归删除工作区外路径' },
-  { re: /\b(?:del|erase)\s+\/[sqf]/i, reason: '禁止批量强制删除命令' },
+  { re: /\b(?:del|erase)\b[^\n&|;]*\/s\b/i, reason: '禁止递归批量删除命令 (del /s)' },
+  { re: /\b(?:del|erase)\b[^\n&|;]*(?:\.\.(?:[\\/]|$)|(?:^|[\s"'=])[a-z]:\\(?:\*\.\*|\*|\s|"|$)|(?:^|[\s"'=])\\(?:\*\.\*|\*(?:\s|"|$)))/i, reason: '禁止使用 del/erase 删除盘符根目录或上级目录' },
   { re: /\b(?:rd|rmdir)\s+\/s/i, reason: '禁止递归目录删除命令' },
   { re: /\b(?:format\s+[a-z]:|mkfs\.)/i, reason: '禁止磁盘格式化命令' },
   { re: /\bgit\s+push\s+(?:--force|-f)\b/i, reason: '禁止 git 强推 (push --force)' },
@@ -26,6 +41,51 @@ const DANGEROUS_COMMAND_PATTERNS = [
   { re: /\s-(?:e|ec|en|enc|encodedcommand)\s+[A-Za-z0-9+/=]{16,}/i, reason: '禁止执行 Base64 编码的 PowerShell 命令' },
   { re: /ai-providers\.json|\.gemini[\\/](?:antigravity[\\/](?:plugin_data|sidecar_data|lib|browser_sandbox)|config[\\/])|\.ssh[\\/]id_|\.aws[\\/]credentials|ANTIGRAVITY_CSRF_TOKEN/i, reason: '禁止访问敏感凭据或 Antigravity 内部配置路径（硬性安全边界，请勿尝试绕过，直接告知用户即可）' },
 ]
+
+export function normalizeToolArgs(rawArgs) {
+  let cur = rawArgs
+  for (let depth = 0; depth < 2; depth++) {
+    if (typeof cur === 'string') {
+      const trimmed = cur.trim()
+      if (!trimmed.startsWith('{')) break
+      try {
+        const parsed = JSON.parse(trimmed)
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+          cur = parsed
+          continue
+        }
+      } catch {
+        break
+      }
+      break
+    }
+    if (!cur || typeof cur !== 'object' || Array.isArray(cur)) break
+    const keys = Object.keys(cur)
+    if (keys.length === 1 && (keys[0] === 'input' || keys[0] === 'arguments' || keys[0] === 'args' || keys[0] === 'parameters')) {
+      const inner = cur[keys[0]]
+      if (inner && typeof inner === 'object' && !Array.isArray(inner)) {
+        cur = inner
+        continue
+      }
+      if (typeof inner === 'string') {
+        const trimmed = inner.trim()
+        if (trimmed.startsWith('{')) {
+          try {
+            const parsed = JSON.parse(trimmed)
+            if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+              cur = parsed
+              continue
+            }
+          } catch {
+            break
+          }
+        }
+      }
+    }
+    break
+  }
+  return cur && typeof cur === 'object' && !Array.isArray(cur) ? cur : {}
+}
 
 export function checkCommandPolicy(command) {
   const cmd = String(command || '').trim()
@@ -64,7 +124,14 @@ export function rotateAuditLogIfNeeded(auditLog = defaultAuditLog(), {
     if (st.size <= maxBytes) return false
     const lines = readFileSync(auditLog, 'utf8').split(/\r?\n/).filter(Boolean)
     const trimmed = `${lines.slice(-keepLines).join('\n')}\n`
-    writeFileSync(auditLog, trimmed, 'utf8')
+    const tmp = `${auditLog}.${process.pid}.${Date.now()}.tmp`
+    try {
+      writeFileSync(tmp, trimmed, 'utf8')
+      renameSync(tmp, auditLog)
+    } catch {
+      try { unlinkSync(tmp) } catch {}
+      writeFileSync(auditLog, trimmed, 'utf8')
+    }
     return true
   } catch {
     return false
@@ -362,10 +429,28 @@ function globToRegex(pattern) {
   return new RegExp(`^${escaped}$`, 'i')
 }
 
+export function decodeShellOutput(raw, { platform = process.platform } = {}) {
+  if (!raw) return ''
+  if (typeof raw === 'string') return raw
+  const buf = Buffer.isBuffer(raw) ? raw : Buffer.from(raw)
+  if (!buf.length) return ''
+  try {
+    return new TextDecoder('utf-8', { fatal: true }).decode(buf)
+  } catch {
+    if (platform === 'win32') {
+      try {
+        return new TextDecoder('gb18030').decode(buf)
+      } catch {}
+    }
+    return buf.toString('utf8')
+  }
+}
+
 function execShell(command, cwd, timeout, env) {
   return new Promise(resolve => {
+    const childEnv = env && !env.PYTHONIOENCODING ? { ...env, PYTHONIOENCODING: 'utf-8' } : env
     if (process.platform !== 'win32') {
-      execFile('/bin/sh', ['-c', command], { cwd, timeout, maxBuffer: 1024 * 1024, env }, (error, stdout, stderr) => {
+      execFile('/bin/sh', ['-c', command], { cwd, timeout, maxBuffer: 1024 * 1024, env: childEnv }, (error, stdout, stderr) => {
         const code = error
           ? (typeof error.code === 'number' ? error.code : (error.killed ? 'TIMEOUT' : 1))
           : 0
@@ -382,14 +467,20 @@ function execShell(command, cwd, timeout, env) {
       cwd,
       timeout,
       maxBuffer: 1024 * 1024,
+      encoding: 'buffer',
       windowsHide: true,
       windowsVerbatimArguments: !needsPowerShell,
-      env,
+      env: childEnv,
     }, (error, stdout, stderr) => {
       const code = error
         ? (typeof error.code === 'number' ? error.code : (error.killed ? 'TIMEOUT' : 1))
         : 0
-      resolve({ code, stdout: String(stdout || ''), stderr: String(stderr || ''), killed: Boolean(error?.killed) })
+      resolve({
+        code,
+        stdout: decodeShellOutput(stdout),
+        stderr: decodeShellOutput(stderr),
+        killed: Boolean(error?.killed),
+      })
     })
   })
 }
@@ -459,7 +550,8 @@ export function createToolExecutor({
     originalSnapshots.set(relPath, existsSync(absPath) ? readFileSync(absPath, 'utf8') : null)
   }
 
-  async function execute(name, args = {}) {
+  async function execute(name, rawArgs = {}) {
+    const args = normalizeToolArgs(rawArgs)
     try {
       if (name === 'web_search') {
         if (!canWeb) return { ok: false, output: 'Permission denied: 联网工具已禁用。', summary: '权限拒绝' }
@@ -551,7 +643,13 @@ export function createToolExecutor({
         const lines = []
         const walk = (dir, prefix, depth) => {
           if (lines.length >= maxEntries) return
-          const entries = readdirSync(dir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))
+          let entries = []
+          try {
+            entries = readdirSync(dir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))
+          } catch {
+            if (depth === 1) throw new Error(`无法读取目录：${relPath}`)
+            return
+          }
           for (const ent of entries) {
             if (lines.length >= maxEntries) break
             const isExplicitTarget = prefix === '' && ent.name === path.basename(absPath)
@@ -580,7 +678,13 @@ export function createToolExecutor({
         let scanLimited = false
         const walk = (dir, prefix) => {
           if (hits.length >= maxResults || scanLimited) return
-          for (const ent of readdirSync(dir, { withFileTypes: true })) {
+          let entries = []
+          try {
+            entries = readdirSync(dir, { withFileTypes: true })
+          } catch {
+            return
+          }
+          for (const ent of entries) {
             if (hits.length >= maxResults || scanLimited) break
             if (ent.isDirectory() && SKIP_DIRS.has(ent.name)) continue
             if (++visited > MAX_WALK_ENTRIES) { scanLimited = true; break }
@@ -615,9 +719,15 @@ export function createToolExecutor({
         let scanLimited = false
         const scanFile = (fileAbs, fileRel) => {
           if (matches.length >= maxResults) return
-          const st = statSync(fileAbs)
-          if (!st.isFile() || st.size > MAX_SEARCH_FILE_BYTES) return
-          const buf = readFileSync(fileAbs)
+          let st
+          let buf
+          try {
+            st = statSync(fileAbs)
+            if (!st.isFile() || st.size > MAX_SEARCH_FILE_BYTES) return
+            buf = readFileSync(fileAbs)
+          } catch {
+            return
+          }
           if (buf.includes(0)) return
           const lines = buf.toString('utf8').split(/\r?\n/)
           for (let i = 0; i < lines.length; i++) {
@@ -631,12 +741,23 @@ export function createToolExecutor({
         }
         const walk = (dir, prefix) => {
           if (matches.length >= maxResults || scanLimited) return
-          const st = statSync(dir)
+          let st
+          try {
+            st = statSync(dir)
+          } catch {
+            return
+          }
           if (st.isFile()) {
             scanFile(dir, relPath)
             return
           }
-          for (const ent of readdirSync(dir, { withFileTypes: true })) {
+          let entries = []
+          try {
+            entries = readdirSync(dir, { withFileTypes: true })
+          } catch {
+            return
+          }
+          for (const ent of entries) {
             if (matches.length >= maxResults || scanLimited) break
             if (ent.isDirectory() && SKIP_DIRS.has(ent.name)) continue
             if (++visited > MAX_WALK_ENTRIES) { scanLimited = true; break }
@@ -708,6 +829,9 @@ export function createToolExecutor({
         const target = String(args.target ?? '')
         const replacement = String(args.replacement ?? '')
         if (!target) return { ok: false, output: 'Error: target 不能为空', summary: '空目标' }
+        if (!existsSync(absPath)) {
+          return { ok: false, output: `File not found: ${relPath}.`, summary: '文件不存在' }
+        }
         captureSnapshot(absPath, relPath)
         const raw = readFileSync(absPath, 'utf8')
         const count = raw.split(target).length - 1
@@ -715,7 +839,7 @@ export function createToolExecutor({
         if (count > 1 && !args.replaceAll) {
           return { ok: false, output: `Error: target 在 ${relPath} 中出现 ${count} 次，请提供更精确上下文或传 replaceAll: true`, summary: `匹配过多(${count})` }
         }
-        const updated = args.replaceAll ? raw.split(target).join(replacement) : raw.replace(target, replacement)
+        const updated = args.replaceAll ? raw.split(target).join(replacement) : raw.replace(target, () => replacement)
         writeFileSync(absPath, updated, 'utf8')
         filesModified.add(relPath)
         return { ok: true, output: `Edited ${relPath} (${args.replaceAll ? count : 1} replacement).`, summary: `编辑 ${relPath}` }
@@ -745,7 +869,10 @@ export function createToolExecutor({
         if (!canCmd) {
           return { ok: false, output: 'Permission denied: 未启用 allowCommands 或处于 read_only 模式，禁止执行命令。', summary: '权限拒绝' }
         }
-        const command = String(args.command || '').trim()
+        const command = String(args.command ?? args.cmd ?? '').trim()
+        if (!command) {
+          return { ok: false, output: 'Error: command 不能为空（请直接传 {"command": "..."}，勿再包一层 input 字段）。', summary: '参数错误(空命令)' }
+        }
         const policy = checkCommandPolicy(command)
         if (!policy.allowed) {
           appendCommandAudit({ at: new Date().toISOString(), cwd: rootReal, command: redact(command), allowed: false, reason: policy.reason }, auditLog)

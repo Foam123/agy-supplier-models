@@ -6,6 +6,7 @@ import path from 'node:path'
 import { after, before, describe, it } from 'node:test'
 import {
   buildLengthContinuePrompt,
+  cancelSupplierAgent,
   clearMemorySessionsForTest,
   continueSupplierAgent,
   isLocalBudgetTimeoutError,
@@ -15,13 +16,14 @@ import {
   stitchContinuationText,
   waitSupplierAgents,
 } from '../agent.mjs'
-import { rotateAuditLogIfNeeded } from '../agent_tools.mjs'
+import { createToolExecutor, decodeShellOutput, rotateAuditLogIfNeeded } from '../agent_tools.mjs'
 import {
   loadHealthStore,
   MAX_HEALTH_LATENCY_SAMPLE_MS,
   pruneOrphanHealthEntries,
   recordSuccess,
 } from '../health.mjs'
+import { compactTurns, loadUiState, pruneOrphanUiState, saveUiState } from '../history_store.mjs'
 import { loadMixConfig, pruneOrphanMixSettings, saveMixConfig } from '../mix_settings.mjs'
 
 describe('v1.8.5 worker timeout, wrap-up, continuation, health clamp, and storage GC', () => {
@@ -319,5 +321,80 @@ describe('v1.8.5 worker timeout, wrap-up, continuation, health clamp, and storag
     assert.equal(JSON.parse(remaining[0]).idx, 100)
 
     fs.rmSync(tmp, { recursive: true, force: true })
+  })
+
+  it('preserves $ replacement patterns in edit_file, decodes GBK on Windows, skips target dir, cleans orphan .cancel & ui-state, and caps history size', async () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-hardening-'))
+    const sessionsDir = path.join(tmp, 'sessions')
+    const mixStore = path.join(tmp, 'mix.json')
+    const uiStatePath = path.join(tmp, 'ui-state.json')
+    try {
+      // 1. edit_file preserves $&, $$, $', $1 literally (no JS String.replace expansion)
+      fs.writeFileSync(path.join(tmp, 'script.sh'), 'echo PLACEHOLDER\n', 'utf8')
+      fs.mkdirSync(path.join(tmp, 'target', 'debug'), { recursive: true })
+      fs.writeFileSync(path.join(tmp, 'target', 'debug', 'huge.txt'), 'PLACEHOLDER', 'utf8')
+      const exec = createToolExecutor({ cwd: tmp, mode: 'workspace_write', allowCommands: false })
+      const editRes = await exec.execute('edit_file', {
+        path: 'script.sh',
+        target: 'PLACEHOLDER',
+        replacement: '$& $$ $\' $1',
+      })
+      assert.equal(editRes.ok, true)
+      assert.equal(fs.readFileSync(path.join(tmp, 'script.sh'), 'utf8'), 'echo $& $$ $\' $1\n')
+
+      // 2. find_files & search_files skip Rust target/ directory
+      const found = await exec.execute('find_files', { pattern: '*.txt' })
+      assert.equal(found.ok, true)
+      assert.equal(found.output.includes('huge.txt'), false)
+
+      // 3. decodeShellOutput decodes GBK bytes on win32 without mojibake
+      const gbkBytes = Buffer.from([0xd6, 0xd0, 0xce, 0xc4]) // "中文" in GBK
+      assert.equal(decodeShellOutput(gbkBytes, { platform: 'win32' }), '中文')
+
+      // 4. cancelSupplierAgent does not leave orphan .cancel for non-existent sessions; GC prunes orphan .cancel
+      fs.mkdirSync(sessionsDir, { recursive: true })
+      fs.writeFileSync(path.join(sessionsDir, 'sa_orphan.cancel'), String(Date.now()), 'utf8')
+      const cancelMissing = await cancelSupplierAgent('sa_nonexistent', { sessionsDir })
+      assert.equal(cancelMissing.status, 'not_found')
+      assert.equal(fs.existsSync(path.join(sessionsDir, 'sa_nonexistent.cancel')), false)
+      const gcDeleted = pruneStaleSessionFiles(sessionsDir)
+      assert.ok(gcDeleted >= 1)
+      assert.equal(fs.existsSync(path.join(sessionsDir, 'sa_orphan.cancel')), false)
+
+      // 5. pruneOrphanMixSettings & pruneOrphanUiState clean all stale provider refs
+      saveMixConfig({
+        blindReviewPreferred: ['live::m1', 'dead::old'],
+        teamworkRoles: { 高级工人: 'live::m1', 旧角色: 'dead::old' },
+        teamworkLead: 'dead::old',
+        excludeFromAutoMix: ['dead::old'],
+      }, mixStore, { skipRuleSync: true })
+      const mixPrune = pruneOrphanMixSettings([{ id: 'live', models: ['m1'] }], mixStore)
+      assert.equal(mixPrune.removed, 4)
+      const mixAfter = loadMixConfig(mixStore)
+      assert.deepEqual(mixAfter.blindReviewPreferred, ['live::m1'])
+      assert.deepEqual(mixAfter.teamworkRoles, { 高级工人: 'live::m1' })
+      assert.equal(mixAfter.teamworkLead, undefined)
+
+      saveUiState({ lastSelection: 'dead::old', conversationId: 'c1', selectedRef: 'dead::old', reasoningRef: 'dead::old', reasoning: 'high' }, uiStatePath)
+      saveUiState({ conversationId: 'c2', selectedRef: 'live::m1', reasoningRef: 'live::m1', reasoning: 'low' }, uiStatePath)
+      const uiPrune = pruneOrphanUiState([{ id: 'live', models: ['m1'] }], uiStatePath)
+      assert.equal(uiPrune.removed, 3)
+      const uiAfter = loadUiState(uiStatePath)
+      assert.equal(uiAfter.lastSelection, '')
+      assert.deepEqual(uiAfter.selections, { c2: 'live::m1' })
+      assert.deepEqual(uiAfter.reasoning, { 'live::m1': 'low' })
+
+      // 6. compactTurns enforces per-field and total payload size budgets
+      const hugeTurns = Array.from({ length: 20 }, (_, i) => ({
+        id: `t_${i}`,
+        prompt: 'p'.repeat(5000),
+        trace: 'r'.repeat(40000),
+        answer: 'a'.repeat(50000),
+      }))
+      const compacted = compactTurns(hugeTurns)
+      assert.ok(JSON.stringify(compacted).length <= 650_000)
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true })
+    }
   })
 })

@@ -10,6 +10,7 @@ import {
   startSupplierAgent,
   waitSupplierAgents,
 } from './agent.mjs'
+import { normalizeToolArgs } from './agent_tools.mjs'
 import { defaultHealthStore, loadHealthStore, pickFallbackModel, recordFailure, recordSuccess } from './health.mjs'
 import { inferContextWindow, loadCatalog, publicCatalog, redactText, resolveModelRef, streamCompletion } from './provider.mjs'
 
@@ -248,7 +249,12 @@ export function parseTeamworkPrompt(text, providers = [], healthData = null) {
   let leadResolutionError = ''
   if (leadQuery && providers.length) {
     const res = resolveTeamModelRef(leadQuery, providers, { healthData })
-    if (res.ok) leadRef = res.ref
+    if (res.ok) {
+      leadRef = res.ref
+      if (/^gm-task::/i.test(leadRef)) {
+        warnings.push('Gemini-Task 是单窗口串行桌面端，且不支持 team_* 编排工具，不适合作为 Lead；建议仅作工人（workers=）。')
+      }
+    }
     else {
       leadResolutionError = res.error
       warnings.push(`Lead 模型指定失败：${res.error}`)
@@ -614,7 +620,8 @@ export function createTeamworkToolBundle({
     },
   ]
 
-  const execute = async (name, args = {}) => {
+  const execute = async (name, rawArgs = {}) => {
+    const args = normalizeToolArgs(rawArgs)
     try {
       if (name === 'team_list_models') {
         const healthData = loadHealthStore(healthStore)
@@ -811,7 +818,8 @@ export function createTeamworkToolBundle({
           }
         }
         if (!targetRefs.length) {
-          const all = sortByHealth(flattenPublicModels(providers), healthData)
+          const excludedForReview = new Set(mixCfg?.excludeFromAutoMix || [])
+          const all = sortByHealth(flattenPublicModels(providers), healthData).filter(m => !excludedForReview.has(m.ref))
           targetRefs = all.slice(0, Math.min(2, all.length)).map(m => m.ref)
         }
         if (!targetRefs.length) return { ok: false, summary: '无可用评审模型', output: 'Error: 当前没有可用的内部模型用于盲评' }
@@ -832,15 +840,36 @@ export function createTeamworkToolBundle({
             parentConversationId: conversationId,
             createdAt: startedAt,
             updatedAt: startedAt,
-            live: { phase: 'thinking', lastActivityAt: startedAt },
+            live: { turn: 1, phase: 'connecting', thinking: '', text: '', activeTools: [], startedAt, updatedAt: startedAt },
           }
           const liveAsksDir = defaultLiveAsksDir(sessionsDir)
-          try { saveLiveAskRecord(rec, liveAsksDir) } catch {}
+          let revPersistTimer = null
+          const flushRev = () => {
+            if (revPersistTimer) { clearTimeout(revPersistTimer); revPersistTimer = null }
+            rec.updatedAt = Date.now()
+            if (rec.live) rec.live.updatedAt = rec.updatedAt
+            try { saveLiveAskRecord(rec, liveAsksDir) } catch {}
+          }
+          const scheduleRev = () => {
+            if (revPersistTimer) return
+            revPersistTimer = setTimeout(() => {
+              revPersistTimer = null
+              if (rec.status !== 'running') return
+              rec.updatedAt = Date.now()
+              if (rec.live) rec.live.updatedAt = rec.updatedAt
+              try { saveLiveAskRecord(rec, liveAsksDir) } catch {}
+            }, 600)
+            revPersistTimer.unref?.()
+          }
+          flushRev()
           onWorkerChange?.()
 
           const runOne = async curRef => {
             const provider = resolveModelRef(curRef, providers)
             let usageObj = null
+            rec.ref = curRef
+            rec.live = { turn: 1, phase: 'connecting', thinking: '', text: '', activeTools: [], startedAt, updatedAt: Date.now() }
+            flushRev()
             const text = await streamCompletion({
               ref: curRef,
               messages: [{ role: 'user', content: prompt }],
@@ -848,8 +877,22 @@ export function createTeamworkToolBundle({
               reasoning: effReasoning,
               signal,
               providers,
-              onDelta: () => { touchActivity() },
-              onReasoning: () => { touchActivity() },
+              onDelta: chunk => {
+                touchActivity()
+                if (chunk && rec.live) {
+                  rec.live.phase = 'responding'
+                  if (rec.live.text.length < 32_000) rec.live.text += chunk
+                  scheduleRev()
+                }
+              },
+              onReasoning: chunk => {
+                touchActivity()
+                if (chunk && rec.live) {
+                  rec.live.phase = 'thinking'
+                  if (rec.live.thinking.length < 16_000) rec.live.thinking += chunk
+                  scheduleRev()
+                }
+              },
               onUsage: u => { usageObj = u; touchActivity() },
             })
             const ms = Date.now() - startedAt
@@ -860,7 +903,6 @@ export function createTeamworkToolBundle({
             rec.ref = curRef
             rec.answer = String(text || '').slice(0, 32_000)
             rec.lastAnswer = rec.answer
-            rec.updatedAt = Date.now()
             rec.live = null
             if (usage.inputTokens || usage.outputTokens) {
               rec.metrics = {
@@ -870,7 +912,7 @@ export function createTeamworkToolBundle({
                 genMs: ms,
               }
             }
-            try { saveLiveAskRecord(rec, liveAsksDir) } catch {}
+            flushRev()
             return { ref: curRef, ok: true, ms, answer: text || '' }
           }
 
@@ -885,15 +927,17 @@ export function createTeamworkToolBundle({
                 excludeSet.add(fb.ref)
                 try { return { ...(await runOne(fb.ref)), fallbackFrom: ref } } catch (fbErr) {
                   const fbMsg = redactText(fbErr?.message || fbErr, providers)
-                  rec.status = 'error'; rec.lastError = fbMsg; rec.live = null; rec.updatedAt = Date.now()
-                  try { saveLiveAskRecord(rec, liveAsksDir) } catch {}
+                  rec.status = 'error'; rec.lastError = fbMsg; rec.live = null
+                  flushRev()
                   return { ref, ok: false, error: fbMsg }
                 }
               }
             }
-            rec.status = 'error'; rec.lastError = msg; rec.live = null; rec.updatedAt = Date.now()
-            try { saveLiveAskRecord(rec, liveAsksDir) } catch {}
+            rec.status = 'error'; rec.lastError = msg; rec.live = null
+            flushRev()
             return { ref, ok: false, error: msg }
+          } finally {
+            if (revPersistTimer) { clearTimeout(revPersistTimer); revPersistTimer = null }
           }
         }))
         onWorkerChange?.()

@@ -157,10 +157,22 @@ export async function removeIsolatedWorktree({ repoRoot, worktreePath } = {}) {
   return { ok: true }
 }
 
-const TRANSIENT_ARTIFACT_RE = /(?:^|[/\\])__pycache__(?:[/\\]|$)|\.py[co]$/i
+const TRANSIENT_ARTIFACT_RE = /(?:^|[/\\])(?:__pycache__|\.pytest_cache|\.mypy_cache|\.ruff_cache)(?:[/\\]|$)|\.py[co]$|(?:^|[/\\])(?:Thumbs\.db|\.DS_Store)$/i
 
 export function isTransientArtifactPath(relPath) {
   return TRANSIENT_ARTIFACT_RE.test(String(relPath || ''))
+}
+
+function parseApplyConflictFiles(stderrText) {
+  const files = new Set()
+  for (const line of String(stderrText || '').split(/\r?\n/)) {
+    const m = line.match(/^error:\s+(?:patch failed:\s+|([^:\r\n]+?):\s+(?:patch does not apply|already exists in working directory|No such file or directory))([^:\r\n]*)/i)
+    if (m) {
+      const candidate = (m[1] || m[2] || '').replace(/:\d+$/, '').trim()
+      if (candidate) files.add(candidate)
+    }
+  }
+  return [...files]
 }
 
 export async function applyWorktreeChanges({
@@ -183,7 +195,7 @@ export async function applyWorktreeChanges({
   }
 
   const base = baseCommit || 'HEAD'
-  const preStatusRes = await runGit(['-C', worktreePath, 'diff', '--cached', '--name-status', base])
+  const preStatusRes = await runGit(['-C', worktreePath, '-c', 'core.quotepath=false', 'diff', '--cached', '--name-status', base])
   const transientAdded = preStatusRes.stdout
     .split(/\r?\n/)
     .map(l => l.trim())
@@ -195,10 +207,11 @@ export async function applyWorktreeChanges({
     await runGit(['-C', worktreePath, 'reset', '-q', '--', ...transientAdded])
   }
 
-  const nameStatusRes = await runGit(['-C', worktreePath, 'diff', '--cached', '--name-status', base])
-  const statRes = await runGit(['-C', worktreePath, 'diff', '--cached', '--stat', base])
-  const patchRes = await runGit(['-C', worktreePath, 'diff', '--cached', '--binary', base])
+  const nameStatusRes = await runGit(['-C', worktreePath, '-c', 'core.quotepath=false', 'diff', '--cached', '--name-status', base])
+  const statRes = await runGit(['-C', worktreePath, '-c', 'core.quotepath=false', 'diff', '--cached', '--stat', base])
+  const patchRes = await runGit(['-C', worktreePath, '-c', 'core.quotepath=false', 'diff', '--cached', '--binary', base])
   if (!patchRes.ok) {
+    if (dryRun) await runGit(['-C', worktreePath, 'reset', '-q']).catch(() => {})
     throw new Error(`生成 worktree 补丁失败：${patchRes.stderr.trim()}`)
   }
 
@@ -211,7 +224,9 @@ export async function applyWorktreeChanges({
 
   if (!patch.trim()) {
     let cleaned = false
-    if (!dryRun && cleanup) {
+    if (dryRun) {
+      await runGit(['-C', worktreePath, 'reset', '-q']).catch(() => {})
+    } else if (cleanup) {
       await removeIsolatedWorktree({ repoRoot, worktreePath })
       cleaned = true
     }
@@ -232,19 +247,24 @@ export async function applyWorktreeChanges({
     input: patch,
   })
   if (!checkRes.ok) {
+    if (dryRun) await runGit(['-C', worktreePath, 'reset', '-q']).catch(() => {})
+    const errText = checkRes.stderr.trim() || 'git apply --check failed (possible merge conflict)'
+    const conflictFiles = parseApplyConflictFiles(errText)
     return {
       ok: false,
       conflict: true,
       dryRun,
       cleaned: false,
       filesChanged,
+      ...(conflictFiles.length ? { conflictFiles } : {}),
       stat,
-      error: checkRes.stderr.trim() || 'git apply --check failed (possible merge conflict)',
+      error: errText,
       patchPreview,
     }
   }
 
   if (dryRun) {
+    await runGit(['-C', worktreePath, 'reset', '-q']).catch(() => {})
     return {
       ok: true,
       canApply: true,
@@ -261,14 +281,17 @@ export async function applyWorktreeChanges({
     input: patch,
   })
   if (!applyRes.ok) {
+    const errText = applyRes.stderr.trim() || 'git apply failed'
+    const conflictFiles = parseApplyConflictFiles(errText)
     return {
       ok: false,
       conflict: true,
       dryRun: false,
       cleaned: false,
       filesChanged,
+      ...(conflictFiles.length ? { conflictFiles } : {}),
       stat,
-      error: applyRes.stderr.trim() || 'git apply failed',
+      error: errText,
       patchPreview,
     }
   }

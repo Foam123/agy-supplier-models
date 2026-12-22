@@ -498,11 +498,16 @@ export function extractUsage(protocol, payload) {
 
 function mergeUsage(prev, next) {
   if (!next) return prev
+  const cachedTokens = next.cachedTokens !== undefined ? next.cachedTokens : (prev?.cachedTokens || 0)
+  const cacheUnknown = cachedTokens > 0
+    ? false
+    : (next.cacheUnknown !== undefined ? Boolean(next.cacheUnknown) : Boolean(prev?.cacheUnknown))
   return {
     inputTokens: next.inputTokens !== undefined ? next.inputTokens : (prev?.inputTokens || 0),
     outputTokens: next.outputTokens !== undefined ? next.outputTokens : (prev?.outputTokens || 0),
-    cachedTokens: next.cachedTokens !== undefined ? next.cachedTokens : (prev?.cachedTokens || 0),
+    cachedTokens,
     reasoningTokens: next.reasoningTokens !== undefined ? next.reasoningTokens : (prev?.reasoningTokens || 0),
+    ...(cacheUnknown ? { cacheUnknown: true } : {}),
   }
 }
 
@@ -794,6 +799,7 @@ export async function streamCompletion({
   onActivity,
   onConnected,
   onKeepalive,
+  idleTimeoutMs = 240_000,
   keepaliveTimeoutMs = 420_000,
   signal,
   providers = loadCatalog(),
@@ -801,132 +807,156 @@ export async function streamCompletion({
   const provider = findModel(ref, providers)
   const { url, headers } = endpointFor(provider)
   const startedAt = Date.now()
-  let res = await safeFetch(url, {
-    method: 'POST',
-    headers,
-    body: JSON.stringify(bodyFor(provider, messages, system, reasoning, { includeUsage: true })),
-    signal,
-  }, providers)
-  if (!res.ok) {
-    const body = await res.text().catch(() => '')
-    if (provider.protocol === 'openai' && isStreamOptionsUnsupportedError(res.status, body)) {
-      res = await safeFetch(url, {
-        method: 'POST',
-        headers,
-        body: JSON.stringify(bodyFor(provider, messages, system, reasoning, { includeUsage: false })),
-        signal,
-      }, providers)
-      if (!res.ok) {
-        const retryBody = await res.text().catch(() => '')
-        throw new Error(`HTTP ${res.status}: ${retryBody.slice(0, 500)}`)
-      }
-    } else {
-      throw new Error(`HTTP ${res.status}: ${body.slice(0, 500)}`)
+  const idleAc = new AbortController()
+  const combinedSignal = signal ? AbortSignal.any([signal, idleAc.signal]) : idleAc.signal
+  let idleTimer = null
+  const bumpIdle = () => {
+    if (idleTimer) clearTimeout(idleTimer)
+    if (idleTimeoutMs > 0) {
+      idleTimer = setTimeout(() => idleAc.abort(new Error(`供应商流式响应空闲超时（${Math.round(idleTimeoutMs / 1000)} 秒无新数据）`)), idleTimeoutMs)
+      idleTimer.unref?.()
     }
   }
-  onConnected?.()
-  const contentType = (res.headers.get('content-type') || '').toLowerCase()
-  let full = ''
-  let reasoningFull = ''
-  let receivedPayload = false
-  let keepaliveCount = 0
-  let usage = null
-  const emit = text => { if (text) { receivedPayload = true; full += text; onDelta?.(text, full) } }
-  const emitReasoning = text => { if (text) { receivedPayload = true; reasoningFull += text; onReasoning?.(text, reasoningFull) } }
+  bumpIdle()
 
-  if (!contentType.includes('text/event-stream')) {
-    const data = await res.json()
-    const items = Array.isArray(data) ? data : [data]
-    for (const item of items) {
-      const errMsg = extractError(provider, item)
+  let reader = null
+  let streamDone = false
+  try {
+    let res = await safeFetch(url, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify(bodyFor(provider, messages, system, reasoning, { includeUsage: true })),
+      signal: combinedSignal,
+    }, providers)
+    if (!res.ok) {
+      const body = await res.text().catch(() => '')
+      if (provider.protocol === 'openai' && isStreamOptionsUnsupportedError(res.status, body)) {
+        res = await safeFetch(url, {
+          method: 'POST',
+          headers,
+          body: JSON.stringify(bodyFor(provider, messages, system, reasoning, { includeUsage: false })),
+          signal: combinedSignal,
+        }, providers)
+        if (!res.ok) {
+          const retryBody = await res.text().catch(() => '')
+          throw new Error(`HTTP ${res.status}: ${retryBody.slice(0, 500)}`)
+        }
+      } else {
+        throw new Error(`HTTP ${res.status}: ${body.slice(0, 500)}`)
+      }
+    }
+    bumpIdle()
+    onConnected?.()
+    const contentType = (res.headers.get('content-type') || '').toLowerCase()
+    let full = ''
+    let reasoningFull = ''
+    let receivedPayload = false
+    let keepaliveCount = 0
+    let usage = null
+    const emit = text => { if (text) { receivedPayload = true; full += text; onDelta?.(text, full) } }
+    const emitReasoning = text => { if (text) { receivedPayload = true; reasoningFull += text; onReasoning?.(text, reasoningFull) } }
+
+    if (!contentType.includes('text/event-stream')) {
+      const data = await res.json()
+      const items = Array.isArray(data) ? data : [data]
+      for (const item of items) {
+        const errMsg = extractError(provider, item)
+        if (errMsg) throw new Error(errMsg)
+        requireCompleteResponse(provider, item)
+        const u = extractUsage(provider.protocol, item)
+        if (u) usage = mergeUsage(usage, u)
+      }
+      for (const item of items) {
+        emitReasoning(extractReasoning(provider, item))
+        emit(extractDelta(provider, item, { streaming: false }))
+      }
+      if (usage) onUsage?.(usage)
+      if (!full && !reasoningFull) {
+        throw new Error('供应商返回空内容（可能触发拦截、配额不足或接口格式不兼容）')
+      }
+      streamDone = true
+      return full
+    }
+
+    const splitter = provider.protocol === 'openai' ? createThinkSplitter(emitReasoning, emit) : null
+    reader = res.body.getReader()
+    const decoder = new TextDecoder()
+    let buffer = ''
+    let dataLines = []
+    let firstChunk = true
+
+    const flush = () => {
+      if (!dataLines.length) return
+      const raw = dataLines.join('\n').trim()
+      dataLines = []
+      if (!raw || raw === '[DONE]') return
+      let payload
+      try {
+        payload = JSON.parse(raw)
+      } catch {
+        return
+      }
+      const errMsg = extractError(provider, payload)
       if (errMsg) throw new Error(errMsg)
-      requireCompleteResponse(provider, item)
-      const u = extractUsage(provider.protocol, item)
+      requireCompleteResponse(provider, payload)
+      const u = extractUsage(provider.protocol, payload)
       if (u) usage = mergeUsage(usage, u)
+      const rText = extractReasoning(provider, payload)
+      if (rText) emitReasoning(rText)
+      const dText = extractDelta(provider, payload, { streaming: true })
+      if (dText) {
+        if (splitter && (splitter.isActive() || !reasoningFull)) splitter.push(dText)
+        else emit(dText)
+      }
     }
-    for (const item of items) {
-      emitReasoning(extractReasoning(provider, item))
-      emit(extractDelta(provider, item, { streaming: false }))
+
+    const processLine = line => {
+      if (line === '') { flush(); return }
+      if (line.startsWith(':')) {
+        keepaliveCount += 1
+        const elapsedMs = Date.now() - startedAt
+        onKeepalive?.({ count: keepaliveCount, elapsedMs })
+        if (!receivedPayload && keepaliveTimeoutMs > 0 && elapsedMs >= keepaliveTimeoutMs) {
+          throw new Error('上游长时间仅返回保活心跳，未输出有效内容，请重试或降低推理强度。')
+        }
+        return
+      }
+      if (line.startsWith('data:')) dataLines.push(line.slice(5).replace(/^ /, ''))
     }
+
+    while (true) {
+      const { done, value } = await reader.read()
+      if (done) { streamDone = true; break }
+      bumpIdle()
+      onActivity?.()
+      let chunkText = decoder.decode(value, { stream: true })
+      if (firstChunk) {
+        firstChunk = false
+        if (chunkText.charCodeAt(0) === 0xfeff) chunkText = chunkText.slice(1)
+      }
+      buffer += chunkText
+      const lines = buffer.split(/\r?\n/)
+      buffer = lines.pop() ?? ''
+      for (const line of lines) processLine(line)
+    }
+    buffer += decoder.decode()
+    if (buffer) {
+      for (const line of buffer.split(/\r?\n/)) processLine(line)
+    }
+    flush()
+    splitter?.end()
     if (usage) onUsage?.(usage)
+
     if (!full && !reasoningFull) {
       throw new Error('供应商返回空内容（可能触发拦截、配额不足或接口格式不兼容）')
     }
     return full
-  }
-
-  const splitter = provider.protocol === 'openai' ? createThinkSplitter(emitReasoning, emit) : null
-  const reader = res.body.getReader()
-  const decoder = new TextDecoder()
-  let buffer = ''
-  let dataLines = []
-  let firstChunk = true
-
-  const flush = () => {
-    if (!dataLines.length) return
-    const raw = dataLines.join('\n').trim()
-    dataLines = []
-    if (!raw || raw === '[DONE]') return
-    let payload
-    try {
-      payload = JSON.parse(raw)
-    } catch {
-      return
-    }
-    const errMsg = extractError(provider, payload)
-    if (errMsg) throw new Error(errMsg)
-    requireCompleteResponse(provider, payload)
-    const u = extractUsage(provider.protocol, payload)
-    if (u) usage = mergeUsage(usage, u)
-    const rText = extractReasoning(provider, payload)
-    if (rText) emitReasoning(rText)
-    const dText = extractDelta(provider, payload, { streaming: true })
-    if (dText) {
-      if (splitter && (splitter.isActive() || !reasoningFull)) splitter.push(dText)
-      else emit(dText)
+  } finally {
+    if (idleTimer) clearTimeout(idleTimer)
+    if (reader && !streamDone) {
+      try { void reader.cancel().catch(() => {}) } catch {}
     }
   }
-
-  const processLine = line => {
-    if (line === '') { flush(); return }
-    if (line.startsWith(':')) {
-      keepaliveCount += 1
-      const elapsedMs = Date.now() - startedAt
-      onKeepalive?.({ count: keepaliveCount, elapsedMs })
-      if (!receivedPayload && keepaliveTimeoutMs > 0 && elapsedMs >= keepaliveTimeoutMs) {
-        throw new Error('上游长时间仅返回保活心跳，未输出有效内容，请重试或降低推理强度。')
-      }
-      return
-    }
-    if (line.startsWith('data:')) dataLines.push(line.slice(5).replace(/^ /, ''))
-  }
-
-  while (true) {
-    const { done, value } = await reader.read()
-    if (done) break
-    onActivity?.()
-    let chunkText = decoder.decode(value, { stream: true })
-    if (firstChunk) {
-      firstChunk = false
-      if (chunkText.charCodeAt(0) === 0xfeff) chunkText = chunkText.slice(1)
-    }
-    buffer += chunkText
-    const lines = buffer.split(/\r?\n/)
-    buffer = lines.pop() ?? ''
-    for (const line of lines) processLine(line)
-  }
-  buffer += decoder.decode()
-  if (buffer) {
-    for (const line of buffer.split(/\r?\n/)) processLine(line)
-  }
-  flush()
-  splitter?.end()
-  if (usage) onUsage?.(usage)
-
-  if (!full && !reasoningFull) {
-    throw new Error('供应商返回空内容（可能触发拦截、配额不足或接口格式不兼容）')
-  }
-  return full
 }
 
 export function resolveModelRef(refOrQuery, providers = loadCatalog()) {
@@ -1214,10 +1244,13 @@ export async function streamTurnWithTools({
     if (idleTimer) clearTimeout(idleTimer)
     if (idleTimeoutMs > 0) {
       idleTimer = setTimeout(() => idleAc.abort(new Error(`供应商流式响应空闲超时（${Math.round(idleTimeoutMs / 1000)} 秒无新数据）`)), idleTimeoutMs)
+      idleTimer.unref?.()
     }
   }
   bumpIdle()
 
+  let reader = null
+  let streamDone = false
   try {
     let res = await safeFetch(url, {
       method: 'POST',
@@ -1277,7 +1310,7 @@ export async function streamTurnWithTools({
     const gemParts = []
     let finishReason = ''
 
-    const reader = res.body.getReader()
+    reader = res.body.getReader()
     const decoder = new TextDecoder()
     let buffer = ''
     let dataLines = []
@@ -1414,7 +1447,7 @@ export async function streamTurnWithTools({
 
     while (true) {
       const { done, value } = await reader.read()
-      if (done) break
+      if (done) { streamDone = true; break }
       bumpIdle()
       onActivity?.()
       let chunkText = decoder.decode(value, { stream: true })
@@ -1486,7 +1519,8 @@ export async function streamTurnWithTools({
         .sort((a, b) => a[0] - b[0])
         .map(([, b]) => {
           const { _json, ...clean } = b
-          if (clean.type === 'tool_use' && _json && !clean.input) clean.input = safeParseArgs(_json)
+          const inputEmpty = !clean.input || (typeof clean.input === 'object' && Object.keys(clean.input).length === 0)
+          if (clean.type === 'tool_use' && _json && inputEmpty) clean.input = safeParseArgs(_json)
           return clean
         })
       const toolCalls = rawContent
@@ -1509,6 +1543,9 @@ export async function streamTurnWithTools({
     return { protocol: 'gemini', text: full, reasoning: reasoningFull, toolCalls, rawParts: gemParts, finishReason, ...(usage ? { usage } : {}) }
   } finally {
     if (idleTimer) clearTimeout(idleTimer)
+    if (reader && !streamDone) {
+      try { void reader.cancel().catch(() => {}) } catch {}
+    }
   }
 }
 

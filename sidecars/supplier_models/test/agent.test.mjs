@@ -23,7 +23,7 @@ import {
   saveLiveAskRecord,
 } from '../agent.mjs'
 import { runGit } from '../worktree.mjs'
-import { buildSafeEnv, checkCommandPolicy, createToolExecutor, resolveSafePath } from '../agent_tools.mjs'
+import { buildSafeEnv, checkCommandPolicy, createToolExecutor, normalizeToolArgs, resolveSafePath } from '../agent_tools.mjs'
 import { loadActiveWorkspace, readHostPermissions, resolveEffectivePermissions, saveActiveWorkspace, saveMixConfig } from '../mix_settings.mjs'
 import { formatFetchError, resolveModelRef } from '../provider.mjs'
 
@@ -464,6 +464,50 @@ describe('agent_tools.mjs path sandboxing and permission modes', () => {
     // Still blocks sensitive credential paths even with allowExternalPaths=true
     assert.throws(() => resolveSafePath(work, 'C:\\Users\\dev\\.gemini\\antigravity\\plugin_data\\agy-powertools\\ai-providers.json', { allowExternalPaths: true }), /安全策略拦截/)
     assert.throws(() => resolveSafePath(work, 'C:\\Users\\dev\\.ssh\\id_rsa', { allowExternalPaths: true }), /安全策略拦截/)
+
+    fs.rmSync(tmp, { recursive: true, force: true })
+  })
+
+  it('unwraps nested input JSON args, distinguishes empty commands from safety blocks, and allows non-recursive del /q while blocking destructive del', async () => {
+    // 1. Nested input/arguments wrapper unwrapping
+    assert.deepEqual(normalizeToolArgs({ input: '{"command":"node -v"}' }), { command: 'node -v' })
+    assert.deepEqual(normalizeToolArgs({ input: { path: 'a.txt' } }), { path: 'a.txt' })
+    assert.deepEqual(normalizeToolArgs({ command: 'node -v', input: 'keep' }), { command: 'node -v', input: 'keep' })
+
+    // 2. Refined del/erase command policy
+    assert.equal(checkCommandPolicy('del /q tools\\_tmp\\_cleanup.ps1').allowed, true)
+    assert.equal(checkCommandPolicy('del /f /q "H:\\Study\\2026\\AI\\tmp\\_inspect.ps1"').allowed, true)
+    assert.equal(checkCommandPolicy('cmd /c "del /q tools\\_tmp\\a*.html 2>nul"').allowed, true)
+    assert.equal(checkCommandPolicy('del /s tools\\_tmp').allowed, false)
+    assert.equal(checkCommandPolicy('del /q /s tools\\_tmp').allowed, false)
+    assert.equal(checkCommandPolicy('del /f /q C:\\*').allowed, false)
+    assert.equal(checkCommandPolicy('del /q C:\\*.*').allowed, false)
+    assert.equal(checkCommandPolicy('del /q ..\\secret.txt').allowed, false)
+    assert.equal(checkCommandPolicy('del /q \\*').allowed, false)
+    assert.equal(checkCommandPolicy('rmdir /s /q tmpdir').allowed, false)
+
+    // 3. Executor executes wrapped run_command / read_file and does not label empty command as 安全策略拦截
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-wrap-'))
+    const audit = path.join(tmp, 'audit.jsonl')
+    fs.writeFileSync(path.join(tmp, 'hello.txt'), 'wrapped ok')
+    const exec = createToolExecutor({ cwd: tmp, mode: 'workspace_write', allowCommands: true, auditLog: audit })
+
+    const wrappedCmd = await exec.execute('run_command', { input: '{"command":"node -e \\"console.log(42)\\""}' })
+    assert.equal(wrappedCmd.ok, true)
+    assert.match(wrappedCmd.output, /42/)
+
+    const aliasCmd = await exec.execute('run_command', { cmd: 'node -e "console.log(99)"' })
+    assert.equal(aliasCmd.ok, true)
+    assert.match(aliasCmd.output, /99/)
+
+    const wrappedRead = await exec.execute('read_file', { input: '{"path":"hello.txt"}' })
+    assert.equal(wrappedRead.ok, true)
+    assert.match(wrappedRead.output, /wrapped ok/)
+
+    const emptyCmd = await exec.execute('run_command', {})
+    assert.equal(emptyCmd.ok, false)
+    assert.equal(emptyCmd.summary, '参数错误(空命令)')
+    assert.doesNotMatch(emptyCmd.summary, /安全策略拦截/)
 
     fs.rmSync(tmp, { recursive: true, force: true })
   })

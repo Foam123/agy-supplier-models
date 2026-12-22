@@ -1894,6 +1894,138 @@ describe('runtime.js DOM, routing, streaming, context, and UX fixes', () => {
     }
   })
 
+  it('opens clickable context window and session stats popovers from composer telemetry and closes on toggle/Escape/dispose', () => {
+    const env = createHarness()
+    try {
+      pickFirstSupplierModel(env)
+      const convId = env.sandbox.__agySupplier.state().conversationId
+      env.sandbox.__agySupplierHost.metrics('req-pop-1', convId, {
+        model: 'group/deepseek-v4-flash',
+        inputTokens: 150000,
+        outputTokens: 4000,
+        cachedTokens: 120000,
+        reasoningTokens: 1200,
+        lastInputTokens: 150000,
+        lastOutputTokens: 4000,
+        lastCachedTokens: 120000,
+        lastReasoningTokens: 1200,
+        contextTokens: 154000,
+        contextWindow: 1000000,
+        contextPct: 15.4,
+        cacheHitPct: 80.0,
+        tokPerSec: 185.2,
+        genMs: 21600,
+        modelMs: 23400,
+        toolMs: 4200,
+        ttftMs: 1800,
+        steps: 3,
+      })
+
+      const ctxBtn = env.doc.querySelector('[data-agy-supplier-tel-btn="context"]')
+      const spdBtn = env.doc.querySelector('[data-agy-supplier-tel-btn="stats"]')
+      assert.ok(ctxBtn && ctxBtn.tagName === 'BUTTON', 'context indicator should be a button')
+      assert.ok(spdBtn && spdBtn.tagName === 'BUTTON', 'speed indicator should be a button')
+
+      // Click context button -> opens context window dialog
+      env.clickEl(ctxBtn)
+      let portal = env.doc.querySelector('[data-agy-supplier-telemetry-portal="context"]')
+      assert.ok(portal, 'context popover should open on click')
+      assert.match(portal.textContent, /上下文窗口/)
+      assert.match(portal.textContent, /已使用 15\.4%/)
+      assert.match(portal.textContent, /缓存复用上下文/)
+      assert.match(portal.textContent, /本步新增输入/)
+      assert.equal(ctxBtn.getAttribute('aria-expanded'), 'true')
+
+      // Repeated tick() / streaming metrics() must reuse buttons and portal DOM nodes in place (no flicker / lost click)
+      env.sandbox.__agySupplier.ping()
+      assert.equal(env.doc.querySelector('[data-agy-supplier-tel-btn="context"]'), ctxBtn)
+      assert.equal(env.doc.querySelector('[data-agy-supplier-tel-btn="stats"]'), spdBtn)
+      assert.equal(env.doc.querySelector('[data-agy-supplier-telemetry-portal="context"]'), portal)
+      const firstPortalChild = portal.children[0]
+      env.sandbox.__agySupplier.ping()
+      assert.equal(portal.children[0], firstPortalChild, 'unchanged popover content should not rebuild children')
+
+      env.sandbox.__agySupplierHost.metrics('req-pop-1', convId, {
+        model: 'group/deepseek-v4-flash',
+        inputTokens: 160000,
+        outputTokens: 6000,
+        cachedTokens: 130000,
+        reasoningTokens: 1500,
+        lastInputTokens: 160000,
+        lastOutputTokens: 6000,
+        lastCachedTokens: 130000,
+        lastReasoningTokens: 1500,
+        contextTokens: 166000,
+        contextWindow: 1000000,
+        contextPct: 16.6,
+        cacheHitPct: 81.3,
+        tokPerSec: 192.4,
+        genMs: 22000,
+        modelMs: 24000,
+        toolMs: 4200,
+        ttftMs: 1800,
+        steps: 4,
+      })
+      assert.equal(env.doc.querySelector('[data-agy-supplier-tel-btn="context"]'), ctxBtn, 'ctx button must survive streaming metrics update')
+      assert.equal(env.doc.querySelector('[data-agy-supplier-tel-btn="stats"]'), spdBtn, 'spd button must survive streaming metrics update')
+      assert.equal(env.doc.querySelector('[data-agy-supplier-telemetry-portal="context"]'), portal, 'portal element must be reused in place on update')
+      assert.match(portal.textContent, /已使用 16\.6%/)
+      assert.match(ctxBtn.textContent, /16\.6%/)
+      assert.match(spdBtn.textContent, /192\.4 tok\/s/)
+
+      // Clicking a bare Text node inside the button should still toggle properly
+      const textTarget = { nodeType: 3, parentElement: ctxBtn }
+      env.listeners.win.find(l => l.type === 'click').fn({
+        target: textTarget, preventDefault() {}, stopPropagation() {}, stopImmediatePropagation() {},
+      })
+      assert.equal(env.doc.querySelector('[data-agy-supplier-telemetry-portal]'), null)
+      assert.equal(ctxBtn.getAttribute('aria-expanded'), 'false')
+
+      // Click speed button -> switches directly to session stats dialog
+      env.clickEl(spdBtn)
+      assert.equal(env.doc.querySelector('[data-agy-supplier-telemetry-portal="context"]'), null)
+      portal = env.doc.querySelector('[data-agy-supplier-telemetry-portal="stats"]')
+      assert.ok(portal, 'stats popover should open on click')
+      assert.match(portal.textContent, /会话统计/)
+      assert.match(portal.textContent, /group\/deepseek-v4-flash/)
+      assert.match(portal.textContent, /192\.4 tok\/s/)
+      assert.match(portal.textContent, /81\.3%/)
+      assert.match(portal.textContent, /模型用时/)
+      assert.match(portal.textContent, /工具用时/)
+      assert.match(portal.textContent, /首 Token 延迟/)
+
+      // Clicking the active button again closes it
+      env.clickEl(spdBtn)
+      assert.equal(env.doc.querySelector('[data-agy-supplier-telemetry-portal]'), null)
+      assert.equal(spdBtn.getAttribute('aria-expanded'), 'false')
+
+      // If the active metric disappears while its popover is open, popover closes cleanly
+      env.clickEl(spdBtn)
+      assert.ok(env.doc.querySelector('[data-agy-supplier-telemetry-portal="stats"]'))
+      env.sandbox.__agySupplierHost.metrics('req-pop-1', convId, {
+        model: 'group/deepseek-v4-flash',
+        contextTokens: 166000,
+        contextWindow: 1000000,
+        contextPct: 16.6,
+        tokPerSec: 0,
+      })
+      assert.equal(env.doc.querySelector('[data-agy-supplier-telemetry-portal]'), null)
+
+      // Re-open and close with Escape
+      env.clickEl(ctxBtn)
+      assert.ok(env.doc.querySelector('[data-agy-supplier-telemetry-portal="context"]'))
+      env.listeners.doc.find(l => l.type === 'keydown').fn({
+        key: 'Escape', target: env.doc.body, preventDefault() {}, stopImmediatePropagation() {},
+      })
+      assert.equal(env.doc.querySelector('[data-agy-supplier-telemetry-portal]'), null)
+
+      env.sandbox.__agySupplier.dispose()
+      assert.equal(env.doc.querySelector('[data-agy-supplier-telemetry-portal]'), null)
+    } finally {
+      env.cleanup()
+    }
+  })
+
   it('prefers fiber.createConversation and sidecar CreateConversation for project-bound landing chats', async () => {
     const env = createHarness({ initialPath: '/' })
     try {

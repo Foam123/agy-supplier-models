@@ -185,8 +185,19 @@ export function normalizeFamily(modelName) {
   return tok ? tok[1] : lower
 }
 
+// gm-task: 手动点名专用的模型（excludeFromAutoMix）不应被自动降级选中。mix-settings.json 与健康库同目录。
+function autoMixExcludedRefs(storePath) {
+  try {
+    const raw = JSON.parse(readFileSync(join(dirname(storePath), 'mix-settings.json'), 'utf8'))
+    return new Set(Array.isArray(raw?.excludeFromAutoMix) ? raw.excludeFromAutoMix.map(String) : [])
+  } catch {
+    return new Set()
+  }
+}
+
 export function pickFallbackModel(failedRef, providers, { excludeRefs = new Set(), storePath = defaultHealthStore(), now = Date.now() } = {}) {
   const store = loadHealthStore(storePath)
+  const mixExcluded = autoMixExcludedRefs(storePath)
   const failedModel = String(failedRef || '').includes('::')
     ? String(failedRef).slice(String(failedRef).indexOf('::') + 2)
     : String(failedRef || '')
@@ -196,7 +207,7 @@ export function pickFallbackModel(failedRef, providers, { excludeRefs = new Set(
   for (const p of providers || []) {
     for (const model of p.models || []) {
       const ref = `${p.id}::${model}`
-      if (ref === failedRef || excludeRefs.has(ref)) continue
+      if (ref === failedRef || excludeRefs.has(ref) || mixExcluded.has(ref)) continue
       const h = store[ref]
       if (h?.cooldownUntil > now) continue
       if (h?.status === 'error' && /\b(?:401|403|404)\b|not_found|model_not_found|unrecognized_model|switched off|is not served/i.test(String(h.lastError || ''))) {

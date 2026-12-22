@@ -95,6 +95,108 @@ export function defaultActiveConversationPath() {
     || join(homedir(), '.gemini', 'antigravity', 'plugin_data', 'agy-supplier-models', 'active-conversation.json')
 }
 
+export function defaultActiveBindingsPath() {
+  return process.env.AGY_SUPPLIER_ACTIVE_BINDINGS_STORE
+    || join(dirname(defaultActiveConversationPath()), 'active-bindings.json')
+}
+
+const MAX_ACTIVE_BINDINGS = 40
+
+function normalizeWorkspaceKey(raw) {
+  let clean = String(raw || '').trim()
+  if (!clean) return ''
+  if (/^file:\/\//i.test(clean)) {
+    try {
+      clean = decodeURIComponent(clean.replace(/^file:\/\/\/?/i, ''))
+      if (process.platform === 'win32' && /^\/[a-zA-Z]:/.test(clean)) clean = clean.slice(1)
+    } catch {}
+  }
+  clean = clean.replace(/\\/g, '/').replace(/\/+$/, '')
+  return process.platform === 'win32' ? clean.toLowerCase() : clean
+}
+
+function readActiveBindings(storePath = defaultActiveBindingsPath()) {
+  try {
+    const parsed = JSON.parse(readFileSync(storePath, 'utf8'))
+    return {
+      byConversation: parsed?.byConversation && typeof parsed.byConversation === 'object' && !Array.isArray(parsed.byConversation)
+        ? parsed.byConversation
+        : {},
+      byWorkspace: parsed?.byWorkspace && typeof parsed.byWorkspace === 'object' && !Array.isArray(parsed.byWorkspace)
+        ? parsed.byWorkspace
+        : {},
+    }
+  } catch {
+    return { byConversation: {}, byWorkspace: {} }
+  }
+}
+
+function pruneBindingsMap(mapObj, limit = MAX_ACTIVE_BINDINGS) {
+  const entries = Object.entries(mapObj)
+    .filter(([, v]) => v && typeof v === 'object')
+    .sort((a, b) => (Date.parse(b[1]?.updatedAt || '') || 0) - (Date.parse(a[1]?.updatedAt || '') || 0))
+    .slice(0, limit)
+  return Object.fromEntries(entries)
+}
+
+export function recordConversationWorkspace({ conversationId, cwd } = {}, storePath = defaultActiveBindingsPath()) {
+  const cid = normalizeConversationId(conversationId)
+  const cleanCwd = typeof cwd === 'string' ? cwd.trim() : ''
+  const wsKey = normalizeWorkspaceKey(cleanCwd)
+  if (!cid || !wsKey) return false
+  const data = readActiveBindings(storePath)
+  const prevConv = data.byConversation[cid]
+  const prevWs = data.byWorkspace[wsKey]
+  const nowIso = new Date().toISOString()
+  if (prevConv?.cwd === cleanCwd && prevWs?.conversationId === cid) {
+    const prevTs = Math.min(Date.parse(prevConv?.updatedAt || '') || 0, Date.parse(prevWs?.updatedAt || '') || 0)
+    if (prevTs > 0 && Date.now() - prevTs < 30_000) return false
+  }
+  data.byConversation[cid] = { cwd: cleanCwd, updatedAt: nowIso }
+  data.byWorkspace[wsKey] = { conversationId: cid, cwd: cleanCwd, updatedAt: nowIso }
+  const payload = JSON.stringify({
+    byConversation: pruneBindingsMap(data.byConversation),
+    byWorkspace: pruneBindingsMap(data.byWorkspace),
+  }, null, 2)
+  const dir = dirname(storePath)
+  mkdirSync(dir, { recursive: true })
+  const tmp = `${storePath}.${process.pid}.${Date.now()}.tmp`
+  try {
+    writeFileSync(tmp, payload, 'utf8')
+    renameSync(tmp, storePath)
+  } catch {
+    try { unlinkSync(tmp) } catch {}
+    writeFileSync(storePath, payload, 'utf8')
+  }
+  return true
+}
+
+export function resolveConversationForWorkspace(cwd, storePath = defaultActiveBindingsPath(), { maxAgeMs = 24 * 60 * 60_000 } = {}) {
+  const wsKey = normalizeWorkspaceKey(cwd)
+  if (!wsKey) return ''
+  const entry = readActiveBindings(storePath).byWorkspace[wsKey]
+  const cid = normalizeConversationId(entry?.conversationId)
+  if (!cid) return ''
+  if (maxAgeMs > 0 && entry?.updatedAt) {
+    const ts = Date.parse(entry.updatedAt)
+    if (Number.isFinite(ts) && Date.now() - ts > maxAgeMs) return ''
+  }
+  return cid
+}
+
+export function resolveWorkspaceForConversation(conversationId, storePath = defaultActiveBindingsPath(), { maxAgeMs = 24 * 60 * 60_000 } = {}) {
+  const cid = normalizeConversationId(conversationId)
+  if (!cid) return ''
+  const entry = readActiveBindings(storePath).byConversation[cid]
+  const cwd = typeof entry?.cwd === 'string' ? entry.cwd.trim() : ''
+  if (!cwd) return ''
+  if (maxAgeMs > 0 && entry?.updatedAt) {
+    const ts = Date.parse(entry.updatedAt)
+    if (Number.isFinite(ts) && Date.now() - ts > maxAgeMs) return ''
+  }
+  return cwd
+}
+
 export function readHostPermissions(configPath = defaultHostConfigPath()) {
   try {
     const raw = JSON.parse(readFileSync(configPath, 'utf8'))
@@ -347,20 +449,53 @@ export function pruneOrphanMixSettings(catalog = [], storePath = defaultMixStore
   )
   if (!activeProviderIds.size || !existsSync(storePath)) return { removed: 0 }
   const cur = loadMixConfig(storePath)
-  const cw = cur.contextWindows && typeof cur.contextWindows === 'object' ? cur.contextWindows : null
-  if (!cw) return { removed: 0 }
-  const nextCw = {}
-  let removed = 0
-  for (const [k, v] of Object.entries(cw)) {
-    const sep = k.indexOf('::')
-    if (sep > 0 && !activeProviderIds.has(k.slice(0, sep))) {
-      removed++
-      continue
-    }
-    nextCw[k] = v
+  const isOrphanRef = ref => {
+    const s = String(ref || '')
+    const sep = s.indexOf('::')
+    return sep > 0 && !activeProviderIds.has(s.slice(0, sep))
   }
+  const patch = {}
+  let removed = 0
+
+  if (cur.contextWindows && typeof cur.contextWindows === 'object') {
+    const nextCw = {}
+    let cwRemoved = 0
+    for (const [k, v] of Object.entries(cur.contextWindows)) {
+      if (isOrphanRef(k)) { cwRemoved++; continue }
+      nextCw[k] = v
+    }
+    if (cwRemoved > 0) { patch.contextWindows = nextCw; removed += cwRemoved }
+  }
+
+  for (const listKey of ['blindReviewPreferred', 'swarmPreferred', 'teamworkPreferred', 'excludeFromAutoMix']) {
+    const arr = Array.isArray(cur[listKey]) ? cur[listKey] : null
+    if (!arr) continue
+    const nextArr = arr.filter(r => !isOrphanRef(r))
+    if (nextArr.length !== arr.length) {
+      patch[listKey] = nextArr
+      removed += arr.length - nextArr.length
+    }
+  }
+
+  if (cur.teamworkRoles && typeof cur.teamworkRoles === 'object') {
+    const nextRoles = {}
+    let roleRemoved = 0
+    for (const [role, ref] of Object.entries(cur.teamworkRoles)) {
+      if (isOrphanRef(ref)) { roleRemoved++; continue }
+      nextRoles[role] = ref
+    }
+    if (roleRemoved > 0) { patch.teamworkRoles = nextRoles; removed += roleRemoved }
+  }
+
+  for (const strKey of ['teamworkLead', 'orchestratorPlanner', 'orchestratorExecutor']) {
+    if (cur[strKey] && isOrphanRef(cur[strKey])) {
+      patch[strKey] = ''
+      removed++
+    }
+  }
+
   if (removed > 0) {
-    saveMixConfig({ contextWindows: nextCw }, storePath, { skipRuleSync: true })
+    saveMixConfig(patch, storePath, { skipRuleSync: !('orchestratorExecutor' in patch) })
   }
   return { removed }
 }

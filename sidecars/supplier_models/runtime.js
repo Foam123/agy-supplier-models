@@ -1,5 +1,5 @@
 (({ locale, setting, t, diagnostic, runtimeHash = '' }) => {
-  const VERSION = '1.8.5'
+  const VERSION = '1.8.6'
   if (globalThis.__agySupplier?.version === VERSION && globalThis.__agySupplier.locale === locale && globalThis.__agySupplier.localeSetting === setting && (!runtimeHash || globalThis.__agySupplier.runtimeHash === runtimeHash)) { globalThis.__agySupplier.ping?.(); return 'already-installed' }
   globalThis.__agySupplier?.dispose?.()
 
@@ -71,6 +71,8 @@
     seenRunningWorkerIds: new Set(),
     workerSessionsBootstrapped: false,
     liveMetricsByConv: new Map(),
+    telemetryPopover: null,
+    telemetrySamplesByConv: new Map(),
     bridgeWaiters: new Map(),
     lastLandingCreate: null,
     hasLsApi: false,
@@ -430,8 +432,10 @@
   function syncWorkspaceToSidecar(anchor) {
     if (!ensureBindings()) return
     const cwd = resolveActiveWorkspaceUri(anchor)
+    const convId = currentRealConversationId()
+    const focused = typeof document !== 'undefined' && typeof document.hasFocus === 'function' ? Boolean(document.hasFocus()) : undefined
     const remote = detectRemoteSshContext(anchor)
-    const key = `${cwd}|${remote.isRemote ? remote.remoteHost : ''}|${remote.remotePath}`
+    const key = `${convId}|${cwd}|${remote.isRemote ? remote.remoteHost : ''}|${remote.remotePath}`
     if ((!cwd && !remote.isRemote && !state.lastSyncedRemoteHost) || key === state.lastSyncedWorkspace) return
     state.lastSyncedWorkspace = key
     state.lastSyncedRemoteHost = remote.isRemote ? remote.remoteHost : ''
@@ -439,6 +443,8 @@
       globalThis.__agySupplierBridge(JSON.stringify({
         type: 'setWorkspace',
         cwd,
+        ...(convId ? { conversationId: convId } : {}),
+        ...(focused !== undefined ? { focused } : {}),
         isRemote: remote.isRemote,
         ...(remote.remoteHost ? { remoteHost: remote.remoteHost } : {}),
         ...(remote.remotePath ? { remotePath: remote.remotePath } : {}),
@@ -752,7 +758,14 @@
     if (!clean || isLandingRoute(clean) || !/^[a-zA-Z0-9_-]{1,120}$/.test(clean)) return
     if (state.hydratedConvs.has(clean) || !ensureBindings()) return
     state.hydratedConvs.add(clean)
-    try { globalThis.__agySupplierBridge(JSON.stringify({ type: 'loadHistory', conversationId: clean })) } catch {}
+    const focused = typeof document !== 'undefined' && typeof document.hasFocus === 'function' ? Boolean(document.hasFocus()) : undefined
+    try {
+      globalThis.__agySupplierBridge(JSON.stringify({
+        type: 'loadHistory',
+        conversationId: clean,
+        ...(focused !== undefined ? { focused } : {}),
+      }))
+    } catch {}
   }
   function readHistoryIds(key = historyKey()) {
     try {
@@ -1149,12 +1162,43 @@
       .agy-sup-w-banner[data-tone="error"]{color:#dc2626;border-color:color-mix(in srgb,#dc2626 35%,transparent);background:color-mix(in srgb,#dc2626 8%,transparent)}
       .agy-sup-w-banner[data-tone="warn"]{color:#b45309;border-color:color-mix(in srgb,#d97706 35%,transparent);background:color-mix(in srgb,#d97706 8%,transparent)}
       .agy-sup-wd-foot{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:7px 13px;border-top:1px solid var(--border,color-mix(in srgb,var(--foreground,#888) 12%,transparent));font-size:11.5px;color:var(--muted-foreground,#52525b);background:var(--secondary,color-mix(in srgb,var(--foreground,#888) 4%,transparent));flex:none}
-      [data-agy-supplier-telemetry]{display:inline-flex;align-items:center;gap:10px;margin-left:6px;padding:0 4px;font-size:12px;line-height:18px;font-weight:500;font-variant-numeric:tabular-nums;white-space:nowrap;user-select:none;flex:none;color:var(--muted-foreground,#a1a1aa)}
-      [data-agy-supplier-telemetry] .agy-sup-tel-item{display:inline-flex;align-items:center;gap:4px}
+      [data-agy-supplier-telemetry]{display:inline-flex;align-items:center;gap:4px;margin-left:6px;padding:0 2px;font-size:12px;line-height:18px;font-weight:500;font-variant-numeric:tabular-nums;white-space:nowrap;user-select:none;flex:none;color:var(--muted-foreground,#a1a1aa)}
+      [data-agy-supplier-telemetry] .agy-sup-tel-item{appearance:none;position:relative;border:1px solid transparent;background:transparent;color:inherit;font:inherit;line-height:18px;display:inline-flex;align-items:center;gap:4px;padding:2px 7px;border-radius:999px;cursor:pointer;transition:background .14s ease,border-color .14s ease,color .14s ease}
+      [data-agy-supplier-telemetry] .agy-sup-tel-item:hover,[data-agy-supplier-telemetry] .agy-sup-tel-item[aria-expanded="true"]{background:color-mix(in srgb,var(--foreground,#fff) 9%,transparent);border-color:var(--border,color-mix(in srgb,var(--foreground,#888) 20%,transparent))}
+      [data-agy-supplier-telemetry] .agy-sup-tel-item:focus-visible{outline:1.5px solid var(--ring,#3b82f6);outline-offset:1px}
       [data-agy-supplier-telemetry] .agy-sup-tel-ctx[data-level="warn"]{color:#eab308}
       [data-agy-supplier-telemetry] .agy-sup-tel-ctx[data-level="high"]{color:#f87171}
       [data-agy-supplier-telemetry] .agy-sup-tel-spd{color:#4ade80}
-      [data-agy-supplier-telemetry] svg{width:14px;height:14px;flex:none;display:block}
+      [data-agy-supplier-telemetry] svg{width:14px;height:14px;flex:none;display:block;pointer-events:none}
+      [data-agy-supplier-telemetry] .agy-sup-tel-item > span{pointer-events:none}
+      [data-agy-supplier-telemetry-portal]{position:fixed;z-index:2147483641;pointer-events:auto!important;width:288px;max-width:min(320px,92vw);padding:12px 13px;border-radius:12px;border:1px solid var(--border,color-mix(in srgb,var(--foreground,#888) 20%,transparent));background:var(--popover,var(--card,var(--background,#18191d)));color:var(--foreground,#e4e4e7);box-shadow:0 14px 36px rgba(0,0,0,.38);font-size:12px;line-height:1.45;font-variant-numeric:tabular-nums;user-select:none}
+      .agy-sup-tp-title{font-size:11.5px;font-weight:500;color:var(--muted-foreground,#a1a1aa);margin-bottom:6px;display:flex;align-items:center;justify-content:space-between;gap:8px}
+      .agy-sup-tp-summary{display:flex;align-items:baseline;justify-content:space-between;gap:8px;margin-bottom:7px;font-size:12.5px}
+      .agy-sup-tp-summary b{font-weight:600;color:var(--foreground,#f4f4f5)}
+      .agy-sup-tp-summary span{color:var(--muted-foreground,#a1a1aa);font-size:12px}
+      .agy-sup-tp-bar{height:5px;border-radius:999px;background:color-mix(in srgb,var(--foreground,#fff) 11%,transparent);overflow:hidden;display:flex;margin-bottom:10px}
+      .agy-sup-tp-bar > i{display:block;height:100%;transition:width .18s ease}
+      .agy-sup-tp-rows{display:flex;flex-direction:column;gap:5px}
+      .agy-sup-tp-row{display:flex;align-items:center;justify-content:space-between;gap:8px;font-size:12px;line-height:18px}
+      .agy-sup-tp-label{display:inline-flex;align-items:center;gap:7px;min-width:0;color:var(--muted-foreground,#a1a1aa)}
+      .agy-sup-tp-label > b{font-weight:500;color:var(--foreground,#e4e4e7);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+      .agy-sup-tp-dot{width:8px;height:8px;border-radius:2px;flex:none;display:inline-block}
+      .agy-sup-tp-dot.round{border-radius:999px}
+      .agy-sup-tp-vals{display:inline-flex;align-items:center;gap:10px;flex:none}
+      .agy-sup-tp-vals .muted{color:var(--muted-foreground,#a1a1aa);min-width:44px;text-align:right}
+      .agy-sup-tp-vals .strong{color:var(--foreground,#f4f4f5);font-weight:600;min-width:40px;text-align:right}
+      .agy-sup-tp-divider{height:1px;background:var(--border,color-mix(in srgb,var(--foreground,#888) 14%,transparent));margin:9px 0}
+      .agy-sup-tp-kv{display:flex;align-items:center;justify-content:space-between;gap:10px;font-size:12px;line-height:20px}
+      .agy-sup-tp-kv > span:first-child{color:var(--muted-foreground,#a1a1aa)}
+      .agy-sup-tp-kv > b{font-weight:600;color:var(--foreground,#f4f4f5);text-align:right;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:170px}
+      .agy-sup-tp-chart-card{margin:8px 0;padding:8px 9px;border-radius:9px;border:1px solid var(--border,color-mix(in srgb,var(--foreground,#888) 15%,transparent));background:color-mix(in srgb,var(--foreground,#fff) 3.5%,transparent)}
+      .agy-sup-tp-chart-head{display:flex;align-items:center;justify-content:space-between;gap:6px;font-size:11px;color:var(--muted-foreground,#a1a1aa);margin-bottom:4px}
+      .agy-sup-tp-chart-legend{display:flex;align-items:center;gap:12px;font-size:11px;color:var(--muted-foreground,#a1a1aa);margin-top:4px}
+      .agy-sup-tp-chart-legend span{display:inline-flex;align-items:center;gap:4px}
+      .agy-sup-tp-chart-legend i{display:inline-block;width:7px;height:2px;border-radius:2px}
+      .agy-sup-tp-chart-foot{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-top:6px;font-size:11px;color:var(--muted-foreground,#a1a1aa)}
+      .agy-sup-tp-badge{padding:1px 6px;border-radius:5px;border:1px solid var(--border,color-mix(in srgb,var(--foreground,#888) 18%,transparent));font-size:10.5px;color:var(--foreground,#e4e4e7)}
+      .agy-sup-tp-note{margin-top:7px;font-size:10.5px;color:var(--muted-foreground,#71717a);line-height:1.35}
       @keyframes agySupplierPulse{0%,100%{opacity:1;transform:scale(1)}50%{opacity:.4;transform:scale(.82)}}
       @keyframes agySupplierBlink{50%{opacity:0}}
       @media (prefers-reduced-motion: reduce){
@@ -1234,17 +1278,513 @@
     return String(Math.round(v))
   }
 
+  function formatDurationZh(ms) {
+    const totalSec = Math.max(0, Number(ms) || 0) / 1000
+    if (totalSec <= 0) return '—'
+    if (totalSec < 60) return `${totalSec < 10 ? totalSec.toFixed(1) : Math.round(totalSec)}秒`
+    const m = Math.floor(totalSec / 60)
+    const s = Math.round(totalSec % 60)
+    return s > 0 ? `${m}分${s}秒` : `${m}分`
+  }
+
+  function recordTelemetrySample(convId, metrics) {
+    if (!convId || !metrics || !(metrics.tokPerSec > 0)) return
+    let arr = state.telemetrySamplesByConv.get(convId)
+    if (!Array.isArray(arr)) {
+      arr = []
+      state.telemetrySamplesByConv.set(convId, arr)
+    }
+    const sample = {
+      tokPerSec: Number(metrics.tokPerSec) || 0,
+      cacheHitPct: (typeof metrics.cacheHitPct === 'number' && Number.isFinite(metrics.cacheHitPct)) ? metrics.cacheHitPct : null,
+      at: Date.now(),
+    }
+    const last = arr[arr.length - 1]
+    if (last && Math.abs(last.tokPerSec - sample.tokPerSec) < 0.05 && last.cacheHitPct === sample.cacheHitPct && sample.at - last.at < 800) {
+      return
+    }
+    arr.push(sample)
+    if (arr.length > 20) arr.splice(0, arr.length - 20)
+  }
+
+  function buildSessionTelemetryStats(convId = conversationId(), currentMetrics = latestConversationMetrics(convId)) {
+    const history = readHistory(historyKeyFor(convId))
+    const completedTurns = Array.isArray(history) ? history : []
+    const speeds = []
+    let totalInput = 0
+    let totalOutput = 0
+    let totalCached = 0
+    let totalCacheKnownInput = 0
+    let totalModelMs = 0
+    let totalToolMs = 0
+    let totalSteps = 0
+    let sawCurrent = false
+    for (const turn of completedTurns) {
+      const m = turn?.metrics
+      if (!m || typeof m !== 'object') continue
+      if (currentMetrics && m === currentMetrics) sawCurrent = true
+      const inp = Number(m.inputTokens) || 0
+      const out = Number(m.outputTokens) || 0
+      const cached = Number(m.cachedTokens) || 0
+      const known = Number(m.knownCacheInputTokens) || (typeof m.cacheHitPct === 'number' && inp > 0 ? inp : 0)
+      totalInput += inp
+      totalOutput += out
+      totalCached += cached
+      totalCacheKnownInput += known
+      totalModelMs += Number(m.modelMs || m.genMs || turn.durationMs) || 0
+      totalToolMs += Number(m.toolMs) || 0
+      totalSteps += Number(m.steps) || 1
+      if (Number(m.tokPerSec) > 0) speeds.push(Number(m.tokPerSec))
+    }
+    const live = state.liveMetricsByConv.get(convId)
+    if (live && !sawCurrent) {
+      const inp = Number(live.inputTokens) || 0
+      const out = Number(live.outputTokens) || 0
+      const cached = Number(live.cachedTokens) || 0
+      const known = Number(live.knownCacheInputTokens) || (typeof live.cacheHitPct === 'number' && inp > 0 ? inp : 0)
+      if (!completedTurns.length || completedTurns[completedTurns.length - 1]?.pending) {
+        totalInput += inp
+        totalOutput += out
+        totalCached += cached
+        totalCacheKnownInput += known
+        totalModelMs += Number(live.modelMs || live.genMs) || 0
+        totalToolMs += Number(live.toolMs) || 0
+        totalSteps += Number(live.steps) || 1
+        if (Number(live.tokPerSec) > 0) speeds.push(Number(live.tokPerSec))
+      }
+    }
+    if (!speeds.length && currentMetrics?.tokPerSec > 0) speeds.push(Number(currentMetrics.tokPerSec))
+    if (totalInput === 0 && totalOutput === 0 && currentMetrics) {
+      totalInput = Number(currentMetrics.inputTokens) || 0
+      totalOutput = Number(currentMetrics.outputTokens) || 0
+      totalCached = Number(currentMetrics.cachedTokens) || 0
+      totalCacheKnownInput = Number(currentMetrics.knownCacheInputTokens) || (typeof currentMetrics.cacheHitPct === 'number' ? totalInput : 0)
+      totalModelMs = Number(currentMetrics.modelMs || currentMetrics.genMs) || 0
+      totalToolMs = Number(currentMetrics.toolMs) || 0
+      totalSteps = Number(currentMetrics.steps) || 1
+    }
+    const liveSamples = state.telemetrySamplesByConv.get(convId)
+    const chartPoints = Array.isArray(liveSamples) && liveSamples.length >= 2
+      ? liveSamples.slice(-14)
+      : (() => {
+          const histPts = completedTurns
+            .map(t => t?.metrics)
+            .filter(m => m && Number(m.tokPerSec) > 0)
+            .map(m => ({ tokPerSec: Number(m.tokPerSec), cacheHitPct: typeof m.cacheHitPct === 'number' ? m.cacheHitPct : null }))
+          if (histPts.length >= 2) return histPts.slice(-14)
+          if (Array.isArray(liveSamples) && liveSamples.length) return liveSamples.slice(-14)
+          if (histPts.length) return histPts
+          if (currentMetrics?.tokPerSec > 0) {
+            return [{ tokPerSec: Number(currentMetrics.tokPerSec), cacheHitPct: typeof currentMetrics.cacheHitPct === 'number' ? currentMetrics.cacheHitPct : null }]
+          }
+          return []
+        })()
+    const avgSpeed = speeds.length ? speeds.reduce((a, b) => a + b, 0) / speeds.length : 0
+    const peakSpeed = speeds.length ? Math.max(...speeds) : 0
+    const recentSpeed = Number(currentMetrics?.tokPerSec) || (speeds.length ? speeds[speeds.length - 1] : 0)
+    const cacheHitPct = totalCacheKnownInput > 0
+      ? Math.min(100, Math.round((totalCached / totalCacheKnownInput) * 1000) / 10)
+      : (typeof currentMetrics?.cacheHitPct === 'number' ? currentMetrics.cacheHitPct : null)
+    const modelName = currentMetrics?.model || state.selected?.model || state.selected?.label || '—'
+    return {
+      turns: Math.max(completedTurns.length, currentMetrics ? 1 : 0),
+      steps: Math.max(totalSteps, completedTurns.length, currentMetrics ? 1 : 0),
+      modelName,
+      totalTokens: totalInput + totalOutput,
+      totalInput,
+      totalOutput,
+      totalCached,
+      totalModelMs,
+      totalToolMs,
+      ttftMs: Number(currentMetrics?.ttftMs) || 0,
+      avgSpeed,
+      peakSpeed,
+      recentSpeed,
+      cacheHitPct,
+      chartPoints,
+      chartAvgSpeed: chartPoints.length ? chartPoints.reduce((a, p) => a + p.tokPerSec, 0) / chartPoints.length : avgSpeed,
+      lastOutput: Number(currentMetrics?.lastOutputTokens ?? currentMetrics?.outputTokens) || 0,
+    }
+  }
+
+  function closeTelemetryPopover() {
+    state.telemetryPopover = null
+    document.querySelectorAll('[data-agy-supplier-telemetry-portal]').forEach(el => el.remove())
+    document.querySelectorAll('[data-agy-supplier-tel-btn]').forEach(btn => {
+      if (btn.getAttribute('aria-expanded') !== 'false') btn.setAttribute('aria-expanded', 'false')
+    })
+  }
+
+  function setAttrIfChanged(el, name, value) {
+    if (el && el.getAttribute(name) !== value) el.setAttribute(name, value)
+  }
+
+  function makeSvgEl(tag) {
+    return typeof document.createElementNS === 'function'
+      ? document.createElementNS('http://www.w3.org/2000/svg', tag)
+      : document.createElement(tag)
+  }
+
+  function renderSparklineSvg(points, avgSpeed) {
+    const W = 244
+    const H = 64
+    const padX = 4
+    const padY = 8
+    const svg = makeSvgEl('svg')
+    svg.setAttribute('viewBox', `0 0 ${W} ${H}`)
+    svg.setAttribute('width', '100%')
+    svg.setAttribute('height', String(H))
+    svg.style.display = 'block'
+    const speeds = points.map(p => Number(p.tokPerSec) || 0)
+    const maxS = Math.max(...speeds, avgSpeed || 0, 1) * 1.15
+    const minS = 0
+    const xAt = (i) => points.length <= 1 ? W / 2 : padX + (i / (points.length - 1)) * (W - padX * 2)
+    const ySpeed = (v) => padY + (1 - Math.max(0, Math.min(1, (v - minS) / Math.max(1, maxS - minS)))) * (H - padY * 2)
+    const yPct = (v) => padY + (1 - Math.max(0, Math.min(1, v / 100))) * (H - padY * 2)
+    if (avgSpeed > 0) {
+      const avgY = ySpeed(avgSpeed)
+      const dash = makeSvgEl('line')
+      dash.setAttribute('x1', String(padX)); dash.setAttribute('x2', String(W - padX))
+      dash.setAttribute('y1', avgY.toFixed(1)); dash.setAttribute('y2', avgY.toFixed(1))
+      dash.setAttribute('stroke', 'currentColor'); dash.setAttribute('stroke-opacity', '0.2')
+      dash.setAttribute('stroke-dasharray', '3 3'); dash.setAttribute('stroke-width', '1')
+      svg.appendChild(dash)
+    }
+    const cachePts = points.map((p, i) => (p.cacheHitPct !== null && p.cacheHitPct !== undefined) ? { x: xAt(i), y: yPct(p.cacheHitPct) } : null).filter(Boolean)
+    if (cachePts.length >= 2) {
+      const cp = makeSvgEl('path')
+      cp.setAttribute('d', cachePts.map((pt, i) => `${i === 0 ? 'M' : 'L'}${pt.x.toFixed(1)},${pt.y.toFixed(1)}`).join(' '))
+      cp.setAttribute('fill', 'none'); cp.setAttribute('stroke', '#4ade80')
+      cp.setAttribute('stroke-width', '1.4'); cp.setAttribute('stroke-linecap', 'round'); cp.setAttribute('stroke-linejoin', 'round')
+      svg.appendChild(cp)
+    }
+    if (cachePts.length >= 1) {
+      const lastC = cachePts[cachePts.length - 1]
+      const cDot = makeSvgEl('circle')
+      cDot.setAttribute('cx', lastC.x.toFixed(1)); cDot.setAttribute('cy', lastC.y.toFixed(1))
+      cDot.setAttribute('r', '2.5'); cDot.setAttribute('fill', '#4ade80')
+      svg.appendChild(cDot)
+    }
+    if (points.length >= 2) {
+      const lineD = points.map((p, i) => `${i === 0 ? 'M' : 'L'}${xAt(i).toFixed(1)},${ySpeed(p.tokPerSec).toFixed(1)}`).join(' ')
+      const area = makeSvgEl('path')
+      area.setAttribute('d', `${lineD} L${xAt(points.length - 1).toFixed(1)},${(H - padY).toFixed(1)} L${xAt(0).toFixed(1)},${(H - padY).toFixed(1)} Z`)
+      area.setAttribute('fill', '#3b82f6'); area.setAttribute('fill-opacity', '0.14')
+      svg.appendChild(area)
+      const sp = makeSvgEl('path')
+      sp.setAttribute('d', lineD)
+      sp.setAttribute('fill', 'none'); sp.setAttribute('stroke', '#3b82f6')
+      sp.setAttribute('stroke-width', '1.8'); sp.setAttribute('stroke-linecap', 'round'); sp.setAttribute('stroke-linejoin', 'round')
+      svg.appendChild(sp)
+    }
+    if (points.length >= 1) {
+      const lastX = xAt(points.length - 1)
+      const lastY = ySpeed(points[points.length - 1].tokPerSec)
+      const sDot = makeSvgEl('circle')
+      sDot.setAttribute('cx', lastX.toFixed(1)); sDot.setAttribute('cy', lastY.toFixed(1))
+      sDot.setAttribute('r', '3'); sDot.setAttribute('fill', '#3b82f6')
+      svg.appendChild(sDot)
+    }
+    return svg
+  }
+
+  function positionTelemetryPortal(portal, anchorEl) {
+    if (!portal || !anchorEl || typeof anchorEl.getBoundingClientRect !== 'function') return
+    const rect = anchorEl.getBoundingClientRect()
+    const pw = portal.offsetWidth || 288
+    const ph = portal.offsetHeight || 220
+    const vw = (typeof window !== 'undefined' && window.innerWidth) || 1280
+    const vh = (typeof window !== 'undefined' && window.innerHeight) || 800
+    let left = rect.left
+    if (left + pw > vw - 10) left = Math.max(8, vw - pw - 10)
+    left = Math.max(8, left)
+    let top = rect.top - ph - 8
+    if (top < 8) top = Math.min(vh - ph - 8, rect.bottom + 8)
+    const nextLeft = `${Math.round(left)}px`
+    const nextTop = `${Math.round(Math.max(8, top))}px`
+    if (portal.style.left !== nextLeft) portal.style.left = nextLeft
+    if (portal.style.top !== nextTop) portal.style.top = nextTop
+  }
+
+  function makeTpRow(dotColor, label, countText, pctText, roundDot = false) {
+    const row = document.createElement('div')
+    row.className = 'agy-sup-tp-row'
+    const lbl = document.createElement('span')
+    lbl.className = 'agy-sup-tp-label'
+    const dot = document.createElement('span')
+    dot.className = roundDot ? 'agy-sup-tp-dot round' : 'agy-sup-tp-dot'
+    dot.style.background = dotColor
+    const name = document.createElement('b')
+    name.textContent = label
+    lbl.append(dot, name)
+    const vals = document.createElement('span')
+    vals.className = 'agy-sup-tp-vals'
+    const c = document.createElement('span')
+    c.className = 'muted'
+    c.textContent = countText
+    const p = document.createElement('span')
+    p.className = 'strong'
+    p.textContent = pctText
+    vals.append(c, p)
+    row.append(lbl, vals)
+    return row
+  }
+
+  function makeTpKv(label, value) {
+    const row = document.createElement('div')
+    row.className = 'agy-sup-tp-kv'
+    const l = document.createElement('span')
+    l.textContent = label
+    const v = document.createElement('b')
+    v.textContent = value
+    row.append(l, v)
+    return row
+  }
+
+  function renderTelemetryPortal(kind = state.telemetryPopover, anchorEl = null) {
+    const existingPortals = [...document.querySelectorAll('[data-agy-supplier-telemetry-portal]')]
+    if (!kind || !state.selected) {
+      existingPortals.forEach(el => el.remove())
+      state.telemetryPopover = null
+      return
+    }
+    const convId = conversationId()
+    const m = latestConversationMetrics(convId)
+    if (!m) {
+      existingPortals.forEach(el => el.remove())
+      state.telemetryPopover = null
+      return
+    }
+    const targetAnchor = anchorEl || document.querySelector(`[data-agy-supplier-tel-btn="${kind}"]`)
+    if (!targetAnchor) return
+
+    let portal = existingPortals.find(el => el.getAttribute('data-agy-supplier-telemetry-portal') === kind) || null
+    for (const el of existingPortals) {
+      if (el !== portal) el.remove()
+    }
+    const isNew = !portal
+
+    let portalSig = ''
+    let stats = null
+    let ctxData = null
+    if (kind === 'context') {
+      const ctxWin = Math.max(0, Number(m.contextWindow) || 0)
+      const ctxTok = Math.max(0, Number(m.contextTokens) || 0)
+      const pct = Math.max(0, Math.min(100, Number(m.contextPct) || (ctxWin > 0 ? (ctxTok / ctxWin) * 100 : 0)))
+      const remain = Math.max(0, ctxWin - ctxTok)
+      const remainPct = Math.max(0, 100 - pct)
+
+      const lastIn = Number(m.lastInputTokens ?? m.inputTokens) || 0
+      const lastCached = Number(m.lastCachedTokens ?? m.cachedTokens) || 0
+      const clampedCached = Math.min(lastIn, Math.max(0, lastCached))
+      const freshIn = Math.max(0, lastIn - clampedCached)
+      const lastOut = Number(m.lastOutputTokens ?? m.outputTokens) || 0
+      const lastReas = Math.min(lastOut, Math.max(0, Number(m.lastReasoningTokens ?? m.reasoningTokens) || 0))
+      const visibleOut = Math.max(0, lastOut - lastReas)
+      ctxData = { ctxWin, ctxTok, pct, remain, remainPct, lastIn, clampedCached, freshIn, lastOut, lastReas, visibleOut }
+      portalSig = JSON.stringify(['context', convId, ctxWin, ctxTok, pct.toFixed(1), lastIn, clampedCached, lastOut, lastReas])
+    } else {
+      stats = buildSessionTelemetryStats(convId, m)
+      portalSig = JSON.stringify([
+        'stats',
+        convId,
+        stats.turns,
+        stats.steps,
+        stats.modelName,
+        stats.totalTokens,
+        stats.avgSpeed.toFixed(1),
+        stats.peakSpeed.toFixed(1),
+        stats.recentSpeed.toFixed(1),
+        stats.cacheHitPct,
+        stats.totalModelMs,
+        stats.totalToolMs,
+        stats.ttftMs,
+        stats.lastOutput,
+        stats.chartPoints.map(p => [Math.round(p.tokPerSec * 10), p.cacheHitPct === null ? null : Math.round(p.cacheHitPct * 10)]),
+      ])
+    }
+
+    if (portal && portal.getAttribute('data-agy-tel-sig') === portalSig) {
+      positionTelemetryPortal(portal, targetAnchor)
+      return
+    }
+
+    if (!portal) {
+      portal = document.createElement('div')
+      portal.setAttribute('data-agy-supplier-telemetry-portal', kind)
+      portal.setAttribute('data-agy-ext-root', 'true')
+      portal.setAttribute('translate', 'no')
+      portal.setAttribute('role', 'dialog')
+      portal.setAttribute('aria-label', kind === 'context' ? '上下文窗口' : '会话统计')
+    }
+    portal.setAttribute('data-agy-tel-sig', portalSig)
+    const content = []
+
+    if (kind === 'context') {
+      const { ctxWin, ctxTok, pct, remain, remainPct, lastIn, clampedCached, freshIn, lastReas, visibleOut } = ctxData
+
+      const title = document.createElement('div')
+      title.className = 'agy-sup-tp-title'
+      title.textContent = '上下文窗口'
+      content.push(title)
+
+      const summary = document.createElement('div')
+      summary.className = 'agy-sup-tp-summary'
+      const sLeft = document.createElement('b')
+      sLeft.textContent = `已使用 ${pct.toFixed(1)}%`
+      const sRight = document.createElement('span')
+      sRight.textContent = `${formatCompactTok(ctxTok)} / ${formatCompactTok(ctxWin)}`
+      summary.append(sLeft, sRight)
+      content.push(summary)
+
+      const bar = document.createElement('div')
+      bar.className = 'agy-sup-tp-bar'
+      const addSeg = (val, color) => {
+        if (val <= 0 || ctxWin <= 0) return
+        const seg = document.createElement('i')
+        seg.style.width = `${Math.min(100, (val / ctxWin) * 100).toFixed(2)}%`
+        seg.style.background = color
+        bar.appendChild(seg)
+      }
+      addSeg(clampedCached, '#2563eb')
+      addSeg(freshIn, '#f59e0b')
+      addSeg(visibleOut, '#10b981')
+      addSeg(lastReas, '#8b5cf6')
+      content.push(bar)
+
+      const rows = document.createElement('div')
+      rows.className = 'agy-sup-tp-rows'
+      const pctOfWin = (v) => ctxWin > 0 ? `${((v / ctxWin) * 100).toFixed(1)}%` : '0.0%'
+      if (clampedCached > 0) rows.appendChild(makeTpRow('#2563eb', '缓存复用输入', formatCompactTok(clampedCached), pctOfWin(clampedCached)))
+      if (freshIn > 0) rows.appendChild(makeTpRow('#f59e0b', '本步新增输入', formatCompactTok(freshIn), pctOfWin(freshIn)))
+      if (clampedCached === 0 && freshIn === 0 && lastIn > 0) {
+        rows.appendChild(makeTpRow('#2563eb', '输入上下文', formatCompactTok(lastIn), pctOfWin(lastIn)))
+      }
+      if (visibleOut > 0) rows.appendChild(makeTpRow('#10b981', '回复输出', formatCompactTok(visibleOut), pctOfWin(visibleOut)))
+      if (lastReas > 0) rows.appendChild(makeTpRow('#8b5cf6', '思考输出', formatCompactTok(lastReas), pctOfWin(lastReas)))
+      rows.appendChild(makeTpRow('rgba(161,161,170,0.28)', '剩余空间', formatCompactTok(remain), `${remainPct.toFixed(1)}%`))
+      content.push(rows)
+
+      if (lastIn > 0) {
+        const divider = document.createElement('div')
+        divider.className = 'agy-sup-tp-divider'
+        content.push(divider)
+
+        const cBar = document.createElement('div')
+        cBar.className = 'agy-sup-tp-bar'
+        const cachedPct = Math.min(100, (clampedCached / lastIn) * 100)
+        const freshPct = Math.max(0, 100 - cachedPct)
+        if (cachedPct > 0) {
+          const seg = document.createElement('i')
+          seg.style.width = `${cachedPct.toFixed(2)}%`
+          seg.style.background = '#2563eb'
+          cBar.appendChild(seg)
+        }
+        if (freshPct > 0) {
+          const seg = document.createElement('i')
+          seg.style.width = `${freshPct.toFixed(2)}%`
+          seg.style.background = '#eab308'
+          cBar.appendChild(seg)
+        }
+        content.push(cBar)
+
+        const cRows = document.createElement('div')
+        cRows.className = 'agy-sup-tp-rows'
+        cRows.appendChild(makeTpRow('#2563eb', '缓存复用上下文', formatCompactTok(clampedCached), `${cachedPct.toFixed(1)}%`, true))
+        cRows.appendChild(makeTpRow('#eab308', '本步新增输入', formatCompactTok(freshIn), `${freshPct.toFixed(1)}%`, true))
+        content.push(cRows)
+      }
+
+      const note = document.createElement('div')
+      note.className = 'agy-sup-tp-note'
+      note.textContent = '基于供应商接口返回的真实 token 用量（不含系统/工具分项估算）'
+      content.push(note)
+    } else {
+      const title = document.createElement('div')
+      title.className = 'agy-sup-tp-title'
+      title.textContent = '会话统计'
+      content.push(title)
+
+      content.push(makeTpKv('轮次 / 步数', `${stats.turns} / ${stats.steps}`))
+      content.push(makeTpKv('实际模型', stats.modelName))
+      content.push(makeTpKv('累计 Token', formatCompactTok(stats.totalTokens)))
+      if (stats.avgSpeed > 0) content.push(makeTpKv('平均速度', `${stats.avgSpeed.toFixed(1)} tok/s`))
+      if (stats.peakSpeed > 0) content.push(makeTpKv('峰值速度', `${stats.peakSpeed.toFixed(1)} tok/s`))
+      if (stats.recentSpeed > 0) content.push(makeTpKv('最近速度', `${stats.recentSpeed.toFixed(1)} tok/s`))
+
+      if (stats.chartPoints.length > 0) {
+        const card = document.createElement('div')
+        card.className = 'agy-sup-tp-chart-card'
+        const chead = document.createElement('div')
+        chead.className = 'agy-sup-tp-chart-head'
+        const cTitle = document.createElement('span')
+        cTitle.textContent = '近期吞吐与缓存'
+        const cMeta = document.createElement('span')
+        cMeta.textContent = `近 ${stats.chartPoints.length} 次 均值 ${stats.chartAvgSpeed.toFixed(1)} tok/s`
+        chead.append(cTitle, cMeta)
+        card.appendChild(chead)
+        card.appendChild(renderSparklineSvg(stats.chartPoints, stats.chartAvgSpeed))
+        const leg = document.createElement('div')
+        leg.className = 'agy-sup-tp-chart-legend'
+        const l1 = document.createElement('span')
+        const i1 = document.createElement('i'); i1.style.background = '#3b82f6'
+        l1.append(i1, document.createTextNode('速度 (tok/s)'))
+        const l2 = document.createElement('span')
+        const i2 = document.createElement('i'); i2.style.background = '#4ade80'
+        l2.append(i2, document.createTextNode('缓存命中率 (%)'))
+        leg.append(l1, l2)
+        card.appendChild(leg)
+        const cfoot = document.createElement('div')
+        cfoot.className = 'agy-sup-tp-chart-foot'
+        const fLeft = document.createElement('span')
+        const footBits = []
+        if (stats.lastOutput > 0) footBits.push(`输出 ${formatCompactTok(stats.lastOutput)}`)
+        if (stats.ttftMs > 0) footBits.push(`TTFT ${formatDurationZh(stats.ttftMs)}`)
+        fLeft.textContent = footBits.join('  ') || `累计输入 ${formatCompactTok(stats.totalInput)}`
+        const badge = document.createElement('span')
+        badge.className = 'agy-sup-tp-badge'
+        badge.textContent = '流式'
+        cfoot.append(fLeft, badge)
+        card.appendChild(cfoot)
+        content.push(card)
+      }
+
+      if (typeof stats.cacheHitPct === 'number') {
+        content.push(makeTpKv('缓存命中', `${stats.cacheHitPct.toFixed(1)}%`))
+      }
+
+      if (stats.totalModelMs > 0 || stats.totalToolMs > 0 || stats.ttftMs > 0) {
+        const divider = document.createElement('div')
+        divider.className = 'agy-sup-tp-divider'
+        content.push(divider)
+        if (stats.totalModelMs > 0) content.push(makeTpKv('模型用时', formatDurationZh(stats.totalModelMs)))
+        if (stats.totalToolMs > 0) content.push(makeTpKv('工具用时', formatDurationZh(stats.totalToolMs)))
+        if (stats.ttftMs > 0) content.push(makeTpKv('首 Token 延迟', formatDurationZh(stats.ttftMs)))
+      }
+    }
+
+    if (isNew) {
+      portal.append(...content)
+      document.body.appendChild(portal)
+    } else {
+      portal.replaceChildren(...content)
+    }
+    positionTelemetryPortal(portal, targetAnchor)
+  }
+
   function renderComposerTelemetry(triggerArg = null) {
     const trigger = triggerArg || findTrigger()
     const parent = trigger?.parentElement
     const existing = parent?.querySelector?.('[data-agy-supplier-telemetry]')
     if (!state.selected || !parent) {
       existing?.remove()
+      closeTelemetryPopover()
       return
     }
     const m = latestConversationMetrics()
     if (!m || (!(m.contextTokens > 0 && m.contextWindow > 0) && !(m.tokPerSec > 0))) {
       existing?.remove()
+      closeTelemetryPopover()
       return
     }
     let box = existing
@@ -1257,58 +1797,92 @@
       const idx = Array.prototype.indexOf.call(parent.children, anchorEl)
       parent.insertBefore(box, idx >= 0 ? (parent.children[idx + 1] || null) : null)
     }
-    const makeSvg = tag => (typeof document.createElementNS === 'function'
-      ? document.createElementNS('http://www.w3.org/2000/svg', tag)
-      : document.createElement(tag))
-    const parts = []
+    const makeSvg = makeSvgEl
+    let ctxBtn = box.querySelector('[data-agy-supplier-tel-btn="context"]')
+    let spdBtn = box.querySelector('[data-agy-supplier-tel-btn="stats"]')
+    const desired = []
     if (m.contextTokens > 0 && m.contextWindow > 0) {
       const pct = Math.max(0, Math.min(100, Number(m.contextPct) || 0))
       const level = pct >= 85 ? 'high' : (pct >= 60 ? 'warn' : 'ok')
       const r = 5.2
       const circ = 2 * Math.PI * r
       const dash = (circ * pct) / 100
-      const ctxEl = document.createElement('span')
-      ctxEl.className = 'agy-sup-tel-item agy-sup-tel-ctx'
-      ctxEl.setAttribute('data-level', level)
-      const svg = makeSvg('svg')
-      svg.setAttribute('viewBox', '0 0 14 14')
-      svg.setAttribute('aria-hidden', 'true')
-      const track = makeSvg('circle')
-      track.setAttribute('cx', '7'); track.setAttribute('cy', '7'); track.setAttribute('r', String(r))
-      track.setAttribute('fill', 'none'); track.setAttribute('stroke', 'currentColor')
-      track.setAttribute('stroke-opacity', '0.25'); track.setAttribute('stroke-width', '2')
-      const prog = makeSvg('circle')
-      prog.setAttribute('cx', '7'); prog.setAttribute('cy', '7'); prog.setAttribute('r', String(r))
-      prog.setAttribute('fill', 'none'); prog.setAttribute('stroke', 'currentColor')
-      prog.setAttribute('stroke-width', '2'); prog.setAttribute('stroke-linecap', 'round')
-      prog.setAttribute('stroke-dasharray', `${dash.toFixed(2)} ${circ.toFixed(2)}`)
-      prog.setAttribute('transform', 'rotate(-90 7 7)')
-      svg.append(track, prog)
-      const pctTxt = document.createElement('span')
-      pctTxt.textContent = `${pct.toFixed(1)}%`
-      ctxEl.append(svg, pctTxt)
-      parts.push(ctxEl)
+      const dashStr = `${dash.toFixed(2)} ${circ.toFixed(2)}`
+      const expStr = state.telemetryPopover === 'context' ? 'true' : 'false'
+      const titleStr = `点击查看上下文窗口详情（${formatCompactTok(m.contextTokens)}/${formatCompactTok(m.contextWindow)}）`
+      const pctStr = `${pct.toFixed(1)}%`
+      if (!ctxBtn) {
+        ctxBtn = document.createElement('button')
+        ctxBtn.type = 'button'
+        ctxBtn.className = 'agy-sup-tel-item agy-sup-tel-ctx'
+        ctxBtn.setAttribute('data-agy-supplier-tel-btn', 'context')
+        ctxBtn.setAttribute('aria-haspopup', 'dialog')
+        const svg = makeSvg('svg')
+        svg.setAttribute('viewBox', '0 0 14 14')
+        svg.setAttribute('aria-hidden', 'true')
+        const track = makeSvg('circle')
+        track.setAttribute('cx', '7'); track.setAttribute('cy', '7'); track.setAttribute('r', String(r))
+        track.setAttribute('fill', 'none'); track.setAttribute('stroke', 'currentColor')
+        track.setAttribute('stroke-opacity', '0.25'); track.setAttribute('stroke-width', '2')
+        const prog = makeSvg('circle')
+        prog.setAttribute('data-agy-tel-prog', '1')
+        prog.setAttribute('cx', '7'); prog.setAttribute('cy', '7'); prog.setAttribute('r', String(r))
+        prog.setAttribute('fill', 'none'); prog.setAttribute('stroke', 'currentColor')
+        prog.setAttribute('stroke-width', '2'); prog.setAttribute('stroke-linecap', 'round')
+        prog.setAttribute('transform', 'rotate(-90 7 7)')
+        svg.append(track, prog)
+        const pctTxt = document.createElement('span')
+        pctTxt.setAttribute('data-agy-tel-label', '1')
+        ctxBtn.append(svg, pctTxt)
+      }
+      setAttrIfChanged(ctxBtn, 'data-level', level)
+      setAttrIfChanged(ctxBtn, 'aria-expanded', expStr)
+      if (ctxBtn.title !== titleStr) ctxBtn.title = titleStr
+      const prog = ctxBtn.querySelector('[data-agy-tel-prog]')
+      setAttrIfChanged(prog, 'stroke-dasharray', dashStr)
+      const pctTxt = ctxBtn.querySelector('[data-agy-tel-label]')
+      if (pctTxt && pctTxt.textContent !== pctStr) pctTxt.textContent = pctStr
+      desired.push(ctxBtn)
+    } else if (ctxBtn) {
+      ctxBtn.remove()
+      ctxBtn = null
     }
     if (m.tokPerSec > 0) {
-      const spdEl = document.createElement('span')
-      spdEl.className = 'agy-sup-tel-item agy-sup-tel-spd'
-      const svg = makeSvg('svg')
-      svg.setAttribute('viewBox', '0 0 16 16')
-      svg.setAttribute('aria-hidden', 'true')
-      const ring = makeSvg('circle')
-      ring.setAttribute('cx', '8'); ring.setAttribute('cy', '8'); ring.setAttribute('r', '6.2')
-      ring.setAttribute('fill', 'none'); ring.setAttribute('stroke', 'currentColor'); ring.setAttribute('stroke-width', '1.4')
-      const arc = makeSvg('path')
-      arc.setAttribute('d', 'M4.5 10.2A4.2 4.2 0 0 1 11.5 10.2')
-      arc.setAttribute('fill', 'none'); arc.setAttribute('stroke', 'currentColor'); arc.setAttribute('stroke-width', '1.3'); arc.setAttribute('stroke-linecap', 'round')
-      const needle = makeSvg('path')
-      needle.setAttribute('d', 'M8 8.6L10.6 5.9')
-      needle.setAttribute('fill', 'none'); needle.setAttribute('stroke', 'currentColor'); needle.setAttribute('stroke-width', '1.5'); needle.setAttribute('stroke-linecap', 'round')
-      svg.append(ring, arc, needle)
-      const spdTxt = document.createElement('span')
-      spdTxt.textContent = `${Number(m.tokPerSec).toFixed(1)} tok/s`
-      spdEl.append(svg, spdTxt)
-      parts.push(spdEl)
+      const expStr = state.telemetryPopover === 'stats' ? 'true' : 'false'
+      const spdNumStr = Number(m.tokPerSec).toFixed(1)
+      const titleStr = `点击查看会话统计（${spdNumStr} tok/s）`
+      const spdLabel = `${spdNumStr} tok/s`
+      if (!spdBtn) {
+        spdBtn = document.createElement('button')
+        spdBtn.type = 'button'
+        spdBtn.className = 'agy-sup-tel-item agy-sup-tel-spd'
+        spdBtn.setAttribute('data-agy-supplier-tel-btn', 'stats')
+        spdBtn.setAttribute('aria-haspopup', 'dialog')
+        const svg = makeSvg('svg')
+        svg.setAttribute('viewBox', '0 0 16 16')
+        svg.setAttribute('aria-hidden', 'true')
+        const ring = makeSvg('circle')
+        ring.setAttribute('cx', '8'); ring.setAttribute('cy', '8'); ring.setAttribute('r', '6.2')
+        ring.setAttribute('fill', 'none'); ring.setAttribute('stroke', 'currentColor'); ring.setAttribute('stroke-width', '1.4')
+        const arc = makeSvg('path')
+        arc.setAttribute('d', 'M4.5 10.2A4.2 4.2 0 0 1 11.5 10.2')
+        arc.setAttribute('fill', 'none'); arc.setAttribute('stroke', 'currentColor'); arc.setAttribute('stroke-width', '1.3'); arc.setAttribute('stroke-linecap', 'round')
+        const needle = makeSvg('path')
+        needle.setAttribute('d', 'M8 8.6L10.6 5.9')
+        needle.setAttribute('fill', 'none'); needle.setAttribute('stroke', 'currentColor'); needle.setAttribute('stroke-width', '1.5'); needle.setAttribute('stroke-linecap', 'round')
+        svg.append(ring, arc, needle)
+        const spdTxt = document.createElement('span')
+        spdTxt.setAttribute('data-agy-tel-label', '1')
+        spdBtn.append(svg, spdTxt)
+      }
+      setAttrIfChanged(spdBtn, 'aria-expanded', expStr)
+      if (spdBtn.title !== titleStr) spdBtn.title = titleStr
+      const spdTxt = spdBtn.querySelector('[data-agy-tel-label]')
+      if (spdTxt && spdTxt.textContent !== spdLabel) spdTxt.textContent = spdLabel
+      desired.push(spdBtn)
+    } else if (spdBtn) {
+      spdBtn.remove()
+      spdBtn = null
     }
     const tipParts = []
     if (m.contextTokens > 0 && m.contextWindow > 0) {
@@ -1317,8 +1891,23 @@
     if (m.tokPerSec > 0) tipParts.push(`速度 ${Number(m.tokPerSec).toFixed(1)} tok/s`)
     if (m.inputTokens > 0 && typeof m.cacheHitPct === 'number') tipParts.push(`缓存命中 ${m.cacheHitPct}%`)
     if (m.inputTokens > 0 || m.outputTokens > 0) tipParts.push(`输入 ${formatCompactTok(m.inputTokens)} / 输出 ${formatCompactTok(m.outputTokens)}`)
-    box.title = tipParts.join(' · ')
-    box.replaceChildren(...parts)
+    const nextTip = tipParts.join(' · ')
+    if (box.title !== nextTip) box.title = nextTip
+    const sameOrder = box.children.length === desired.length && desired.every((el, i) => box.children[i] === el)
+    if (!sameOrder) {
+      for (let i = 0; i < desired.length; i++) {
+        const want = desired[i]
+        if (box.children[i] !== want) box.insertBefore(want, box.children[i] || null)
+      }
+      while (box.children.length > desired.length) {
+        box.children[box.children.length - 1].remove()
+      }
+    }
+    if (state.telemetryPopover) {
+      const activeAnchor = state.telemetryPopover === 'context' ? ctxBtn : spdBtn
+      if (activeAnchor) renderTelemetryPortal(state.telemetryPopover, activeAnchor)
+      else closeTelemetryPopover()
+    }
   }
 
   function applyTrigger() {
@@ -1337,6 +1926,7 @@
       parent?.querySelector?.('[data-agy-supplier-telemetry]')?.remove()
       state.effortPopoverOpen = false
       renderEffortPortal(null)
+      closeTelemetryPopover()
       restoreTriggerAttributes(trigger)
       if (mixOn) trigger.setAttribute('data-agy-supplier-mix-on', 'true')
       else trigger.removeAttribute('data-agy-supplier-mix-on')
@@ -4950,6 +5540,7 @@
       const live = state.liveTurns.get(requestId)
       if (live) live.turn.metrics = metrics
       state.liveMetricsByConv.set(targetConvId, metrics)
+      recordTelemetrySample(targetConvId, metrics)
       if (targetConvId === conversationId()) renderComposerTelemetry()
       return true
     },
@@ -4970,6 +5561,7 @@
       if (metrics && typeof metrics === 'object') {
         patch.metrics = metrics
         state.liveMetricsByConv.set(targetConvId, metrics)
+        recordTelemetrySample(targetConvId, metrics)
       }
       updateTurn(requestId, patch, targetConvId)
       state.liveTurns.delete(requestId)
@@ -5136,7 +5728,7 @@
       document.querySelectorAll('[data-agy-supplier-hide-empty]').forEach(el => {
         el.removeAttribute('data-agy-supplier-hide-empty')
       })
-      document.querySelectorAll('[data-agy-supplier-telemetry]').forEach(el => el.remove())
+      document.querySelectorAll('[data-agy-supplier-telemetry],[data-agy-supplier-telemetry-portal]').forEach(el => el.remove())
       document.querySelectorAll('[data-agy-supplier-generating]').forEach(el => {
         el.removeAttribute('data-agy-supplier-generating')
       })
@@ -5159,7 +5751,7 @@
   }
 
   function isNativeModelPanelSelection(target) {
-    if (!target || target.closest?.('[data-agy-supplier-menu], [data-agy-supplier-portal], [data-agy-supplier-effort-portal], [data-agy-supplier-trigger-effort]')) return false
+    if (!target || target.closest?.('[data-agy-supplier-menu], [data-agy-supplier-portal], [data-agy-supplier-effort-portal], [data-agy-supplier-trigger-effort], [data-agy-supplier-telemetry], [data-agy-supplier-telemetry-portal]')) return false
     if (target.closest?.('[data-testid="model-selector-effort-option"]')) return true
     const panel = target.closest?.('[data-testid="model-selector-panel"]')
     const radio = target.closest?.('[role="menuitemradio"]')
@@ -5226,10 +5818,11 @@
     }
     if (
       event.key === 'Escape'
-      && (state.effortPopoverOpen || state.openSubmenu)
+      && (state.effortPopoverOpen || state.openSubmenu || state.telemetryPopover)
     ) {
       state.effortPopoverOpen = false
       renderEffortPortal(null)
+      closeTelemetryPopover()
       closeSubmenuPortal()
       refreshMenu(true)
       return
@@ -5468,6 +6061,29 @@
         bridgeSend({ type: 'discardWorkerWorktree', sessionId: sid })
       }
       return
+    }
+    const targetEl = event.target?.nodeType === 3 ? event.target.parentElement : event.target
+    const telBtn = targetEl?.closest?.('[data-agy-supplier-tel-btn]')
+    if (telBtn) {
+      event.preventDefault()
+      event.stopPropagation?.()
+      event.stopImmediatePropagation()
+      const kind = telBtn.getAttribute('data-agy-supplier-tel-btn')
+      if (state.telemetryPopover === kind) {
+        closeTelemetryPopover()
+      } else {
+        state.effortPopoverOpen = false
+        renderEffortPortal(null)
+        state.telemetryPopover = kind
+        document.querySelectorAll('[data-agy-supplier-tel-btn]').forEach(b => {
+          setAttrIfChanged(b, 'aria-expanded', b.getAttribute('data-agy-supplier-tel-btn') === kind ? 'true' : 'false')
+        })
+        renderTelemetryPortal(kind, telBtn)
+      }
+      return
+    }
+    if (state.telemetryPopover && !targetEl?.closest?.('[data-agy-supplier-telemetry-portal]')) {
+      closeTelemetryPopover()
     }
     const triggerEffortBtn = event.target.closest?.('[data-agy-supplier-trigger-effort]')
     if (triggerEffortBtn) {

@@ -14,6 +14,7 @@ import {
   waitSupplierAgents,
 } from './agent.mjs'
 import { CONSOLE_APP_URI, renderConsoleAppHtml } from './console_app.mjs'
+import { pruneOrphanUiState } from './history_store.mjs'
 import { defaultHealthStore, isCoolingDown, loadHealthStore, pickFallbackModel, pruneOrphanHealthEntries, recordFailure, recordSuccess, resetHealth } from './health.mjs'
 import { defaultMcpBridge, discoverMcpServers, publicMcpCatalog } from './mcp_bridge.mjs'
 import { loadActiveConversation, loadActiveWorkspace, loadMixConfig, normalizeConversationId, pickMixConfigPatch, pruneOrphanMixSettings, resolveEffectivePermissions, saveMixConfig } from './mix_settings.mjs'
@@ -68,6 +69,7 @@ const TOOLS = [
         includeReasoning: { type: 'boolean', description: '是否返回完整思考流正文（默认 false，仅返回 reasoningChars 以节省主上下文）。' },
         timeoutMs: { type: 'integer', description: '单请求超时毫秒数（5000-300000，默认 60000）。' },
         autoFallback: { type: 'boolean', description: '遇冷却或 429/503/超时 时是否自动降级到同族或健康备选模型（默认 true）。' },
+        conversationId: { type: 'string', description: '可选：所属主会话 ID（多会话并行时传入可防止归属串台）。' },
       },
       required: ['ref', 'prompt'],
     },
@@ -86,6 +88,7 @@ const TOOLS = [
         timeoutMs: { type: 'integer', description: '单模型超时毫秒数（5000-300000，默认 60000）。' },
         quorum: { type: 'integer', description: '可选达标早停数量（如 3 个里成功 2 个即返回，取消慢尾请求）。' },
         autoFallback: { type: 'boolean', description: '冷却/故障时是否自动替换或降级到健康备选模型（默认 true）。' },
+        conversationId: { type: 'string', description: '可选：所属主会话 ID（多会话并行时传入可防止归属串台）。' },
       },
       required: ['refs', 'prompt'],
     },
@@ -98,7 +101,8 @@ const TOOLS = [
       properties: {
         ref: { type: 'string', description: '模型标识（如 "prov_id::glm-5.3" 或模型名）。' },
         task: { type: 'string', description: '明确的子任务目标、文件范围与验收标准。' },
-        cwd: { type: 'string', description: '可选：目标工作区绝对路径（不传时默认跟随主会话当前工作区或默认工作目录；传 "" 表示纯联网模式）。' },
+        cwd: { type: 'string', description: '可选：目标工作区绝对路径（多会话并行时建议显式传入，避免全局活跃工作区被覆盖；传 "" 表示纯联网模式）。' },
+        conversationId: { type: 'string', description: '可选：所属主会话 ID（多会话并行时传入可防止右侧栏工人归属串台）。' },
         mode: { type: 'string', enum: ['read_only', 'workspace_write'], description: '权限模式：read_only（默认）或 workspace_write。' },
         allowCommands: { type: 'boolean', description: '是否在 workspace_write 模式下允许执行 run_command（默认 false）。' },
         allowWeb: { type: 'boolean', description: '是否启用联网工具 web_search 与 web_fetch（默认 true）。' },
@@ -149,7 +153,8 @@ const TOOLS = [
         ref: { type: 'string', description: '模型标识（如 "prov_id::glm-5.3" 或模型名）。' },
         task: { type: 'string', description: '明确的子任务目标、负责文件范围与验收标准。' },
         role: { type: 'string', description: '可选角色标签（如 "Frontend Worker"、"Security Auditor"），用于控制台进度展示。' },
-        cwd: { type: 'string', description: '可选：目标工作区绝对路径（省略时自动跟随主会话当前工作区或默认工作目录；开启 isolateWorktree 时须为 Git 仓库）。' },
+        cwd: { type: 'string', description: '可选：目标工作区绝对路径（多会话并行时建议显式传入，避免全局活跃工作区被覆盖；开启 isolateWorktree 时须为 Git 仓库）。' },
+        conversationId: { type: 'string', description: '可选：所属主会话 ID（多会话并行时传入可防止右侧栏工人归属串台）。' },
         mode: { type: 'string', enum: ['read_only', 'workspace_write'], description: '权限模式：read_only（默认）或 workspace_write。' },
         allowCommands: { type: 'boolean', description: '是否在 workspace_write 模式下允许执行 run_command（默认 false）。' },
         allowWeb: { type: 'boolean', description: '是否启用联网工具 web_search 与 web_fetch（默认 true）。' },
@@ -263,7 +268,7 @@ function clampTimeout(ms, fallback = DEFAULT_CALL_TIMEOUT_MS) {
 }
 
 function isFallbackEligible(errText) {
-  return /\b(?:429|500|502|503|504)\b|no_available_account|冷却|rate[ _-]?limit|overloaded|timeout|timed out|aborted/i.test(String(errText || ''))
+  return /\b(?:404|429|500|502|503|504)\b|not_found_error|model_not_found|unrecognized_model|switched off|is not served|no_available_account|冷却|rate[ _-]?limit|overloaded|timeout|timed out|aborted|ECONNRESET|ETIMEDOUT|fetch failed|socket hang up|terminated/i.test(String(errText || ''))
 }
 
 async function askSingleWithFallback({
@@ -280,6 +285,7 @@ async function askSingleWithFallback({
   healthStore = defaultHealthStore(),
   kind = 'ask',
   role = '',
+  conversationId = '',
   liveAsksDir = defaultLiveAsksDir(),
 }) {
   const resolved = resolveModelRef(ref, providers)
@@ -298,7 +304,7 @@ async function askSingleWithFallback({
 
   const askId = `ask_${randomUUID().slice(0, 8)}`
   const parentConversationId = normalizeConversationId(
-    process.env.ANTIGRAVITY_CONVERSATION_ID || loadActiveConversation(),
+    conversationId || process.env.ANTIGRAVITY_CONVERSATION_ID || loadActiveConversation(),
   )
   const createdAt = Date.now()
   const askRec = {
@@ -469,6 +475,11 @@ async function askSingleWithFallback({
     askRec.lastError = errMsg
     flushAsk()
     throw new Error(errMsg)
+  } finally {
+    if (askPersistTimer) {
+      clearTimeout(askPersistTimer)
+      askPersistTimer = null
+    }
   }
 }
 
@@ -505,7 +516,8 @@ function buildConsoleSnapshot(providers, healthStore) {
   }
 }
 
-async function callTool(name, args = {}, { onProgress } = {}) {
+async function callTool(name, args = {}, { onProgress, conversationId: metaConversationId = '' } = {}) {
+  const effectiveConvId = normalizeConversationId(args.conversationId || metaConversationId || '') || undefined
   const providers = loadCatalog()
   const healthStore = defaultHealthStore()
   if (name === 'supplier_open_console' || name === 'supplier_app_status') {
@@ -546,6 +558,7 @@ async function callTool(name, args = {}, { onProgress } = {}) {
     if (providers.length > 0) {
       try { pruneOrphanHealthEntries(providers, healthStore) } catch {}
       try { pruneOrphanMixSettings(providers) } catch {}
+      try { pruneOrphanUiState(providers) } catch {}
     }
     const healthMap = loadHealthStore(healthStore)
     const now = Date.now()
@@ -587,6 +600,7 @@ async function callTool(name, args = {}, { onProgress } = {}) {
       includeReasoning: Boolean(args.includeReasoning),
       timeoutMs: args.timeoutMs,
       autoFallback: args.autoFallback !== false,
+      conversationId: effectiveConvId,
       providers,
       healthStore,
     })
@@ -629,6 +643,7 @@ async function callTool(name, args = {}, { onProgress } = {}) {
           signal: controllers[idx].signal,
           healthStore,
           kind: 'parallel',
+          conversationId: effectiveConvId,
         })
         results[idx] = res
         succeeded++
@@ -656,6 +671,7 @@ async function callTool(name, args = {}, { onProgress } = {}) {
       : DEFAULT_MCP_SYNC_AGENT_TIMEOUT_MS
     return runSupplierAgent({
       ...args,
+      conversationId: effectiveConvId,
       timeoutMs: syncTimeout,
       allowExternalPaths: typeof args.allowExternalPaths === 'boolean' ? args.allowExternalPaths : undefined,
       autoFallback: args.autoFallback !== false,
@@ -693,6 +709,7 @@ async function callTool(name, args = {}, { onProgress } = {}) {
   if (name === 'supplier_agent_start') {
     return startSupplierAgent({
       ...args,
+      conversationId: effectiveConvId,
       allowExternalPaths: typeof args.allowExternalPaths === 'boolean' ? args.allowExternalPaths : undefined,
       autoFallback: args.autoFallback !== false,
       includeReasoning: Boolean(args.includeReasoning),
@@ -834,8 +851,11 @@ async function handleRequest(msg, framing) {
           }, framing)
         }
         : undefined
+      const metaConversationId = normalizeConversationId(
+        msg.params?._meta?.conversationId || msg.params?._meta?.parentConversationId || '',
+      )
       try {
-        const result = await callTool(toolName, toolArgs, { onProgress })
+        const result = await callTool(toolName, toolArgs, { onProgress, conversationId: metaConversationId })
         sendMessage({
           jsonrpc: '2.0',
           id: msg.id,

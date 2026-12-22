@@ -5,7 +5,17 @@ import os from 'node:os'
 import path from 'node:path'
 import { describe, it } from 'node:test'
 import { fileURLToPath } from 'node:url'
-import { buildMixPolicyMessage, loadMixConfig, saveMixConfig, syncExecutorRuleFile } from '../mix_settings.mjs'
+import {
+  buildMixPolicyMessage,
+  loadMixConfig,
+  recordConversationWorkspace,
+  resolveConversationForWorkspace,
+  resolveWorkspaceForConversation,
+  saveActiveConversation,
+  saveActiveWorkspace,
+  saveMixConfig,
+  syncExecutorRuleFile,
+} from '../mix_settings.mjs'
 
 const HOOK_PATH = fileURLToPath(new URL('../../../hooks/mix_policy_hook.mjs', import.meta.url))
 
@@ -116,7 +126,7 @@ describe('mix_settings.mjs and PreInvocation mix_policy_hook.mjs', () => {
     assert.deepEqual(r5.output, {})
 
     const hooksJson = JSON.parse(fs.readFileSync(new URL('../../../hooks.json', import.meta.url), 'utf8'))
-    assert.equal(hooksJson['agy-supplier-mix-policy'].enabled, false)
+    assert.equal(hooksJson['agy-supplier-mix-policy'].enabled, true)
 
     fs.rmSync(tmp, { recursive: true, force: true })
   })
@@ -194,5 +204,80 @@ describe('mix_settings.mjs and PreInvocation mix_policy_hook.mjs', () => {
     assert.doesNotMatch(fs.readFileSync(rulePath, 'utf8'), /invalid/)
 
     fs.rmSync(tmp, { recursive: true, force: true })
+  })
+
+  it('keeps concurrent conversation<->workspace bindings isolated and prevents cross-chat clobbering', async () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-bind-'))
+    const bindingsStore = path.join(tmp, 'active-bindings.json')
+    const convStore = path.join(tmp, 'active-conversation.json')
+    const wsStore = path.join(tmp, 'active-workspace.json')
+
+    const prevBindings = process.env.AGY_SUPPLIER_ACTIVE_BINDINGS_STORE
+    const prevConv = process.env.AGY_SUPPLIER_ACTIVE_CONVERSATION_STORE
+    const prevWs = process.env.AGY_SUPPLIER_ACTIVE_WORKSPACE_STORE
+    const prevEnvConv = process.env.ANTIGRAVITY_CONVERSATION_ID
+    const prevMix = process.env.AGY_SUPPLIER_MIX_STORE
+    const wsA = path.join(tmp, 'AZToolbox')
+    const wsB = path.join(tmp, '585-ICES')
+    fs.mkdirSync(wsA, { recursive: true })
+    fs.mkdirSync(wsB, { recursive: true })
+
+    try {
+      process.env.AGY_SUPPLIER_ACTIVE_BINDINGS_STORE = bindingsStore
+      process.env.AGY_SUPPLIER_ACTIVE_CONVERSATION_STORE = convStore
+      process.env.AGY_SUPPLIER_ACTIVE_WORKSPACE_STORE = wsStore
+      process.env.AGY_SUPPLIER_MIX_STORE = path.join(tmp, 'mix.json')
+      delete process.env.ANTIGRAVITY_CONVERSATION_ID
+
+      // Record both chats' bindings
+      assert.equal(recordConversationWorkspace({ conversationId: 'conv-az-1111', cwd: wsA }, bindingsStore), true)
+      assert.equal(recordConversationWorkspace({ conversationId: 'conv-ices-2222', cwd: wsB }, bindingsStore), true)
+
+      // Even after trailing slash / file URI normalization, both resolve independently
+      assert.equal(resolveConversationForWorkspace(wsA, bindingsStore), 'conv-az-1111')
+      assert.equal(resolveConversationForWorkspace(wsB, bindingsStore), 'conv-ices-2222')
+      assert.equal(resolveWorkspaceForConversation('conv-az-1111', bindingsStore), wsA)
+      assert.equal(resolveWorkspaceForConversation('conv-ices-2222', bindingsStore), wsB)
+      if (process.platform === 'win32') {
+        const uriA = `file:///${wsA.replace(/\\/g, '/')}/`
+        assert.equal(resolveConversationForWorkspace(uriA, bindingsStore), 'conv-az-1111')
+      }
+
+      // Simulate Chat B clobbering both global singletons right before Chat A spawns a worker
+      saveActiveConversation('conv-ices-2222', convStore)
+      saveActiveWorkspace(wsB, wsStore)
+
+      const { createAgentSession } = await import('../agent.mjs')
+      const providers = [{
+        id: 'mock', name: 'Mock', protocol: 'openai',
+        baseUrl: 'http://127.0.0.1:1/v1', apiKey: 'sk-test', models: ['m1'],
+      }]
+
+      // Case 1: explicit cwd of Chat A (no conversationId) -> binds to Chat A, NOT Chat B
+      const s1 = await createAgentSession({
+        ref: 'mock::m1', task: 'test', cwd: wsA, mode: 'read_only', providers,
+      })
+      assert.equal(s1.parentConversationId, 'conv-az-1111')
+      assert.equal(s1.cwd, wsA)
+
+      // Case 2: explicit conversationId of Chat A (no cwd) -> uses Chat A workspace, NOT Chat B
+      const s2 = await createAgentSession({
+        ref: 'mock::m1', task: 'test', conversationId: 'conv-az-1111', mode: 'read_only', providers,
+      })
+      assert.equal(s2.parentConversationId, 'conv-az-1111')
+      assert.equal(s2.cwd, wsA)
+    } finally {
+      if (prevBindings === undefined) delete process.env.AGY_SUPPLIER_ACTIVE_BINDINGS_STORE
+      else process.env.AGY_SUPPLIER_ACTIVE_BINDINGS_STORE = prevBindings
+      if (prevConv === undefined) delete process.env.AGY_SUPPLIER_ACTIVE_CONVERSATION_STORE
+      else process.env.AGY_SUPPLIER_ACTIVE_CONVERSATION_STORE = prevConv
+      if (prevWs === undefined) delete process.env.AGY_SUPPLIER_ACTIVE_WORKSPACE_STORE
+      else process.env.AGY_SUPPLIER_ACTIVE_WORKSPACE_STORE = prevWs
+      if (prevEnvConv === undefined) delete process.env.ANTIGRAVITY_CONVERSATION_ID
+      else process.env.ANTIGRAVITY_CONVERSATION_ID = prevEnvConv
+      if (prevMix === undefined) delete process.env.AGY_SUPPLIER_MIX_STORE
+      else process.env.AGY_SUPPLIER_MIX_STORE = prevMix
+      fs.rmSync(tmp, { recursive: true, force: true })
+    }
   })
 })

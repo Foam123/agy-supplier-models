@@ -2,11 +2,12 @@ import { createHash } from 'node:crypto'
 import { readdirSync, readFileSync, realpathSync, watch } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { cancelSupplierAgent, getAgentSession, listAgentSessions, mergeSupplierAgentWorktree } from './agent.mjs'
-import { loadHealthStore, resetHealth } from './health.mjs'
+import { cancelSupplierAgent, getAgentSession, getRunningTaskCount, listAgentSessions, mergeSupplierAgentWorktree, pruneStaleSessionFiles } from './agent.mjs'
+import { loadHealthStore, pruneOrphanHealthEntries, resetHealth } from './health.mjs'
+import { pruneOrphanUiState } from './history_store.mjs'
 import { createSupplierInjector } from './injector.mjs'
 import { discoverMcpServers, publicMcpCatalog } from './mcp_bridge.mjs'
-import { loadMixConfig, pickMixConfigPatch, saveHostMixConfig, saveMixConfig, syncExecutorRuleFile } from './mix_settings.mjs'
+import { loadMixConfig, pickMixConfigPatch, pruneOrphanMixSettings, saveHostMixConfig, saveMixConfig, syncExecutorRuleFile } from './mix_settings.mjs'
 import { loadCatalog, probeModel, publicCatalog } from './provider.mjs'
 import { parseSshRemoteUri, pushConfigToRemoteHost } from './ssh_sync.mjs'
 import { localeExpression, readPreferredLocale } from './i18n.mjs'
@@ -844,6 +845,15 @@ if (isMain) {
   const preferredLocale = readPreferredLocale()
   const injector = createSupplierInjector({ preferredLocale })
   syncExecutorRuleFile(loadMixConfig())
+  try {
+    pruneStaleSessionFiles()
+    const startupProviders = loadCatalog()
+    if (startupProviders.length > 0) {
+      pruneOrphanHealthEntries(startupProviders)
+      pruneOrphanMixSettings(startupProviders)
+      pruneOrphanUiState(startupProviders)
+    }
+  } catch {}
   console.log('[agy-supplier] sidecar started')
 
   const status = () => {
@@ -941,13 +951,14 @@ if (isMain) {
   let reloadTimer = null
   let deferTimer = null
   let reloading = false
+  const hasBusyWork = () => (injector.activeRequests?.() || 0) > 0 || getRunningTaskCount() > 0
   const triggerReloadWhenIdle = () => {
     if (reloading) return
-    if (injector.activeRequests?.() > 0) {
+    if (hasBusyWork()) {
       if (!deferTimer) {
         deferTimer = setInterval(() => {
           if (reloading) { clearInterval(deferTimer); deferTimer = null; return }
-          if ((injector.activeRequests?.() || 0) === 0) {
+          if (!hasBusyWork()) {
             clearInterval(deferTimer)
             deferTimer = null
             triggerReloadWhenIdle()

@@ -626,4 +626,57 @@ describe('provider.mjs streaming, reasoning, and error handling', () => {
       /保活心跳/,
     )
   })
+
+  it('preserves cacheUnknown across merged SSE usage, recovers Anthropic tool_use JSON without stop event, and enforces streamCompletion idleTimeoutMs', async () => {
+    // 1. OpenAI SSE usage with magpie_cache_unknown stays cacheUnknown=true after mergeUsage
+    handler = (_req, res) => {
+      res.writeHead(200, { 'content-type': 'text/event-stream' })
+      res.write('data: {"choices":[{"delta":{"content":"hello"}}]}\n\n')
+      res.write('data: {"choices":[],"usage":{"prompt_tokens":500,"completion_tokens":20,"magpie_cache_unknown":true}}\n\n')
+      res.end('data: [DONE]\n\n')
+    }
+    let gotUsage = null
+    const text = await streamCompletion({
+      ref: 'p1::m1',
+      messages: [{ role: 'user', content: 'hi' }],
+      providers: mkProviders('openai'),
+      onUsage: u => { gotUsage = u },
+    })
+    assert.equal(text, 'hello')
+    assert.equal(gotUsage?.cacheUnknown, true)
+    assert.equal(gotUsage?.inputTokens, 500)
+
+    // 2. Anthropic tool_use recovers streamed _json even if content_block_stop is omitted
+    handler = (_req, res) => {
+      res.writeHead(200, { 'content-type': 'text/event-stream' })
+      res.write('data: {"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"tu_1","name":"read_file","input":{}}}\n\n')
+      res.write('data: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\\"path\\":\\"src/app.js\\"}"}}\n\n')
+      res.end()
+    }
+    const anthRes = await streamTurnWithTools({
+      ref: 'p1::m1',
+      messages: [{ role: 'user', content: 'read' }],
+      tools: [{ name: 'read_file', description: 'read', parameters: { type: 'object' } }],
+      providers: mkProviders('anthropic'),
+    })
+    assert.equal(anthRes.toolCalls.length, 1)
+    assert.deepEqual(anthRes.toolCalls[0].arguments, { path: 'src/app.js' })
+
+    // 3. streamCompletion aborts hung SSE streams via idleTimeoutMs
+    handler = (_req, res) => {
+      res.writeHead(200, { 'content-type': 'text/event-stream' })
+      res.write('data: {"choices":[{"delta":{"content":"partial"}}]}\n\n')
+      // Intentionally keep open without sending more bytes
+      setTimeout(() => { try { res.end() } catch {} }, 1500)
+    }
+    await assert.rejects(
+      streamCompletion({
+        ref: 'p1::m1',
+        messages: [{ role: 'user', content: 'hang' }],
+        providers: mkProviders('openai'),
+        idleTimeoutMs: 120,
+      }),
+      /空闲超时/,
+    )
+  })
 })

@@ -70,4 +70,39 @@ describe('worktree.mjs git worktree isolation, dryRun, conflict guard, and clean
 
     fs.rmSync(tmp, { recursive: true, force: true })
   })
+
+  it('keeps worktree index clean after dryRun, reports conflictFiles, and handles non-ASCII paths', async () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-wt-ext-'))
+    const repo = path.join(tmp, 'repo')
+    const wtDir = path.join(tmp, 'worktrees')
+    fs.mkdirSync(repo, { recursive: true })
+    await runGit(['init'], { cwd: repo })
+    await runGit(['config', 'user.email', 'test@example.com'], { cwd: repo })
+    await runGit(['config', 'user.name', 'Test'], { cwd: repo })
+    fs.writeFileSync(path.join(repo, '中文文件.txt'), 'line1\nline2\n', 'utf8')
+    await runGit(['add', '-A'], { cwd: repo })
+    await runGit(['commit', '-m', 'init'], { cwd: repo })
+
+    const wt = await createIsolatedWorktree({ cwd: repo, sessionId: 'sa_zh_check', worktreesDir: wtDir })
+    fs.writeFileSync(path.join(wt.effectiveCwd, '中文文件.txt'), 'line1\nline2-worker\n', 'utf8')
+    fs.mkdirSync(path.join(wt.effectiveCwd, '.pytest_cache'), { recursive: true })
+    fs.writeFileSync(path.join(wt.effectiveCwd, '.pytest_cache', 'v.json'), '{}', 'utf8')
+
+    const dry = await applyWorktreeChanges({ ...wt, dryRun: true, cleanup: false })
+    assert.equal(dry.ok, true)
+    assert.equal(dry.filesChanged.some(l => l.includes('中文文件.txt')), true)
+    assert.equal(dry.filesChanged.some(l => l.includes('.pytest_cache')), false)
+    const cachedAfterDry = await runGit(['-C', wt.worktreePath, 'diff', '--cached', '--name-only'])
+    assert.equal(cachedAfterDry.stdout.trim(), '')
+
+    // Create conflicting change in main repo and verify conflictFiles is populated
+    fs.writeFileSync(path.join(repo, '中文文件.txt'), 'line1\nline2-main-conflict\n', 'utf8')
+    const conflict = await applyWorktreeChanges({ ...wt, dryRun: true, cleanup: false })
+    assert.equal(conflict.ok, false)
+    assert.equal(conflict.conflict, true)
+    assert.ok(Array.isArray(conflict.conflictFiles) && conflict.conflictFiles.length >= 1)
+
+    await removeIsolatedWorktree(wt)
+    fs.rmSync(tmp, { recursive: true, force: true })
+  })
 })

@@ -4,7 +4,16 @@ import { homedir } from 'node:os'
 import path from 'node:path'
 import { createToolExecutor } from './agent_tools.mjs'
 import { defaultHealthStore, isCoolingDown, pickFallbackModel, recordFailure, recordSuccess } from './health.mjs'
-import { loadActiveConversation, loadActiveWorkspace, loadMixConfig, normalizeConversationId, resolveEffectivePermissions } from './mix_settings.mjs'
+import {
+  defaultActiveBindingsPath,
+  loadActiveConversation,
+  loadActiveWorkspace,
+  loadMixConfig,
+  normalizeConversationId,
+  resolveConversationForWorkspace,
+  resolveEffectivePermissions,
+  resolveWorkspaceForConversation,
+} from './mix_settings.mjs'
 import { computeCompactionBudget, inferContextWindow, loadCatalog, redactText, resolveModelRef, streamTurnWithTools } from './provider.mjs'
 import { applyWorktreeChanges, createIsolatedWorktree, isTransientArtifactPath, removeIsolatedWorktree, runGit } from './worktree.mjs'
 
@@ -117,7 +126,8 @@ function reconcileZombieRecord(raw, filePath, { now = Date.now() } = {}) {
   if (!raw || raw.status !== 'running') return raw
   if (raw.id && runningTasks.has(raw.id)) return raw
   const pid = Number(raw.ownerPid) || 0
-  const stale = (Number(raw.updatedAt) || 0) > 0 && (now - Number(raw.updatedAt)) > ZOMBIE_RUNNING_STALE_MS
+  const updatedAt = Number(raw.updatedAt) || 0
+  const stale = updatedAt > 0 && (now - updatedAt) > ZOMBIE_RUNNING_STALE_MS
   const deadPid = pid > 0 && pid !== process.pid && !isPidAlive(pid)
   if (!deadPid && !stale) return raw
   const next = {
@@ -130,10 +140,10 @@ function reconcileZombieRecord(raw, filePath, { now = Date.now() } = {}) {
   if (filePath) {
     try {
       const tmp = `${filePath}.${process.pid}.${now}.tmp`
-      writeFileSync(tmp, JSON.stringify(next, null, 2), 'utf8')
+      writeFileSync(tmp, JSON.stringify(next), 'utf8')
       renameSync(tmp, filePath)
     } catch {
-      try { writeFileSync(filePath, JSON.stringify(next, null, 2), 'utf8') } catch {}
+      try { writeFileSync(filePath, JSON.stringify(next), 'utf8') } catch {}
     }
   }
   return next
@@ -177,7 +187,7 @@ export async function captureWorkspaceSnapshot(cwd, { includeFiles = true } = {}
   const head = headRes.stdout.trim()
   const files = new Map()
   if (includeFiles) {
-    const statusRes = await runGit(['-C', dir, 'status', '--porcelain=v1', '-uall'], { timeoutMs: 10000 })
+    const statusRes = await runGit(['-C', dir, '-c', 'core.quotepath=false', 'status', '--porcelain=v1', '-uall'], { timeoutMs: 10000 })
     if (!statusRes.ok) {
       return { skipped: false, failed: true, includeFiles, head, files }
     }
@@ -240,6 +250,10 @@ const runningTasks = new Map()
 const sessionSummaryCache = new Map()
 const sessionActivityListeners = new Map()
 const lastSessionGcAt = new Map()
+
+export function getRunningTaskCount() {
+  return runningTasks.size
+}
 
 export function subscribeSessionActivity(sessionId, listener) {
   const id = String(sessionId || '').trim()
@@ -341,7 +355,8 @@ export function pruneStaleSessionFiles(sessionsDir = defaultSessionsDir(), {
   let deleted = 0
   try {
     if (!existsSync(sessionsDir)) return 0
-    const entries = readdirSync(sessionsDir)
+    const allNames = readdirSync(sessionsDir)
+    const entries = allNames
       .filter(f => f.endsWith('.json'))
       .map(f => {
         const full = path.join(sessionsDir, f)
@@ -357,6 +372,7 @@ export function pruneStaleSessionFiles(sessionsDir = defaultSessionsDir(), {
 
     const isProtected = e => e.id === preserveId || runningTasks.has(e.id)
     const kept = []
+    const keptIds = new Set()
     let totalBytes = 0
     for (let i = 0; i < entries.length; i++) {
       const e = entries[i]
@@ -369,9 +385,33 @@ export function pruneStaleSessionFiles(sessionsDir = defaultSessionsDir(), {
           unlinkSync(e.full)
           deleted++
         } catch {}
+        clearCancelFlag(sessionsDir, e.id)
       } else {
         kept.push(e)
+        keptIds.add(e.id)
         totalBytes += e.size
+      }
+    }
+    for (const f of allNames) {
+      if (!f.endsWith('.cancel')) continue
+      const id = f.slice(0, -7)
+      const full = path.join(sessionsDir, f)
+      if (!keptIds.has(id)) {
+        try { unlinkSync(full); deleted++ } catch {}
+        continue
+      }
+      if (!runningTasks.has(id)) {
+        try {
+          const st = statSync(full)
+          if (now - st.mtimeMs > 10_000) {
+            const jFile = sessionFilePath(sessionsDir, id)
+            const raw = jFile && existsSync(jFile) ? JSON.parse(readFileSync(jFile, 'utf8')) : null
+            if (!raw || raw.status !== 'running') {
+              unlinkSync(full)
+              deleted++
+            }
+          }
+        } catch {}
       }
     }
   } catch {}
@@ -435,7 +475,7 @@ function persistSession(session, sessionsDir = defaultSessionsDir()) {
       updatedAt: session.updatedAt,
     }
     const tmp = `${file}.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 6)}.tmp`
-    const payload = JSON.stringify(data, null, 2)
+    const payload = JSON.stringify(data)
     try {
       writeFileSync(tmp, payload, 'utf8')
       renameSync(tmp, file)
@@ -470,8 +510,18 @@ function hydrateSession(sessionId, { sessionsDir = defaultSessionsDir(), provide
   const raw = loadRawPersistedSession(id, sessionsDir)
   if (!raw) return null
   const provider = resolveModelRef(raw.ref, providers)
+  let effectiveCwd = raw.cwd || ''
+  let worktree = raw.worktree && typeof raw.worktree === 'object' ? { ...raw.worktree } : null
+  if (effectiveCwd && !existsSync(effectiveCwd)) {
+    if (worktree?.repoRoot && existsSync(worktree.repoRoot)) {
+      effectiveCwd = worktree.repoRoot
+      if (worktree.status === 'active') worktree.status = 'missing'
+    } else {
+      effectiveCwd = ''
+    }
+  }
   const executor = createToolExecutor({
-    cwd: raw.cwd || '',
+    cwd: effectiveCwd,
     mode: raw.mode,
     allowCommands: raw.allowCommands,
     allowWeb: raw.allowWeb !== false,
@@ -509,7 +559,7 @@ function hydrateSession(sessionId, { sessionsDir = defaultSessionsDir(), provide
     lastTool: String(raw.lastTool || ''),
     live: raw.live && typeof raw.live === 'object' ? raw.live : null,
     metrics: raw.metrics && typeof raw.metrics === 'object' ? raw.metrics : null,
-    worktree: raw.worktree && typeof raw.worktree === 'object' ? raw.worktree : null,
+    worktree,
     lastAnswer: String(raw.lastAnswer || ''),
     lastError: String(raw.lastError || ''),
     createdAt: Number(raw.createdAt) || Date.now(),
@@ -902,7 +952,7 @@ async function executeLoop(session, {
       if (session.live) session.live.updatedAt = session.updatedAt
       persistSession(session, sessionsDir)
       emitActivity()
-    }, 320)
+    }, 600)
     livePersistTimer.unref?.()
   }
 
@@ -982,7 +1032,7 @@ async function executeLoop(session, {
         const ctxWin = inferContextWindow(session.provider, session.provider?.model, loadMixConfig().contextWindows)
         compactProtocolToolOutputs(session.protocol, session.protocolMessages, computeCompactionBudget(ctxWin))
       }
-      onProgress?.({ progress: turn, total: turnLimit, message: `第 ${turn}/${turnLimit} 轮：请求 ${session.ref}` })
+      onProgress?.({ progress: turn, total: isUnlimited() ? turn : turnLimit, message: `第 ${turnLabel(turn)} 轮：请求 ${session.ref}` })
       const turnStart = Date.now()
       let res
       while (true) {
@@ -1032,6 +1082,8 @@ async function executeLoop(session, {
               session.live.toolArgsChars = Number(info.argsChars) || 0
               scheduleLivePersist()
             },
+            // gm-task: SSE 保活心跳也算活动，避免首轮被外层空闲计时器提前误杀
+            onKeepalive: () => emitActivity(),
           })
           endModelCall()
           if (hasUsage) session.metrics = buildMetrics()
@@ -1077,8 +1129,8 @@ async function executeLoop(session, {
           autoContinueCount++
           onProgress?.({
             progress: turn,
-            total: turnLimit,
-            message: `第 ${turn}/${turnLimit} 轮遇到可恢复流式中断，${Math.round(delayMs / 1000)}s 后第 ${autoContinueCount}/${retryLimit} 次自动续跑`,
+            total: isUnlimited() ? turn : turnLimit,
+            message: `第 ${turnLabel(turn)} 轮遇到可恢复流式中断，${Math.round(delayMs / 1000)}s 后第 ${autoContinueCount}/${retryLimit} 次自动续跑`,
           })
           await sleepWithAbort(delayMs, controller.signal)
         }
@@ -1232,9 +1284,29 @@ async function executeLoop(session, {
           reasoning: session.reasoning,
           tools: [],
           signal: controller.signal,
+          idleTimeoutMs: effectiveIdleMs > 0 ? Math.min(effectiveIdleMs, deadlineMs) : Math.min(240_000, deadlineMs),
           providers,
-          onDelta: () => emitActivity(),
-          onReasoning: () => emitActivity(),
+          onDelta: chunk => {
+            if (chunk && session.live) {
+              markFirstToken()
+              session.live.phase = 'responding'
+              if (session.live.text.length < 32_000) session.live.text += chunk
+              scheduleLivePersist()
+            } else {
+              emitActivity()
+            }
+          },
+          onReasoning: chunk => {
+            if (chunk && session.live) {
+              markFirstToken()
+              session.live.phase = 'thinking'
+              if (session.live.thinking.length < 16_000) session.live.thinking += chunk
+              scheduleLivePersist()
+            } else {
+              emitActivity()
+            }
+          },
+          onKeepalive: () => emitActivity(),
           onUsage: recordUsage,
         })
         endModelCall()
@@ -1246,8 +1318,9 @@ async function executeLoop(session, {
           lastText = wrapRes.text
           appendAssistantFinal(session, wrapRes)
         }
-      } catch {
+      } catch (wrapErr) {
         endModelCall()
+        if (controller.signal.aborted) throw wrapErr
       }
     }
 
@@ -1376,8 +1449,16 @@ export async function createAgentSession({
   const perms = resolveEffectivePermissions(mixCfg)
   const id = String(sessionId || '').trim() || `sa_${randomUUID().slice(0, 8)}`
   const cleanRole = String(role || '').trim().slice(0, 60)
+  const explicitConversationId = normalizeConversationId(
+    conversationId || process.env.ANTIGRAVITY_CONVERSATION_ID,
+  )
   const requestedCwd = cwd === undefined
-    ? (loadActiveWorkspace() || mixCfg.defaultWorkspace || '')
+    ? (
+      (explicitConversationId ? resolveWorkspaceForConversation(explicitConversationId, defaultActiveBindingsPath()) : '')
+      || loadActiveWorkspace()
+      || mixCfg.defaultWorkspace
+      || ''
+    )
     : String(cwd || '').trim()
   const effectiveExtPaths = isolateWorktree
     ? false
@@ -1419,8 +1500,8 @@ export async function createAgentSession({
       ? perms.executorReasoning
       : '')
   const parentConversationId = normalizeConversationId(
-    conversationId
-      || process.env.ANTIGRAVITY_CONVERSATION_ID
+    explicitConversationId
+      || (requestedCwd ? resolveConversationForWorkspace(requestedCwd, defaultActiveBindingsPath()) : '')
       || loadActiveConversation(),
   )
   const session = {
@@ -1521,7 +1602,31 @@ export async function runSupplierAgent({
     worktreesDir,
     auditLog,
   })
-  return executeLoop(session, { maxTurns, timeoutMs, idleTimeoutMs, softWrapReserveMs, providers, onProgress, onActivity, signal, includeReasoning, healthStore, sessionsDir, retryBackoffsMs, maxAutoContinues })
+  const controller = new AbortController()
+  const promise = executeLoop(session, {
+    maxTurns,
+    timeoutMs,
+    idleTimeoutMs,
+    softWrapReserveMs,
+    providers,
+    onProgress,
+    onActivity,
+    signal,
+    controller,
+    includeReasoning,
+    healthStore,
+    sessionsDir,
+    retryBackoffsMs,
+    maxAutoContinues,
+  })
+  runningTasks.set(session.id, { promise: promise.catch(() => null), controller, startedAt: Date.now() })
+  try {
+    return await promise
+  } finally {
+    if (runningTasks.get(session.id)?.controller === controller) {
+      runningTasks.delete(session.id)
+    }
+  }
 }
 
 export async function startSupplierAgent({
@@ -1737,21 +1842,28 @@ export async function cancelSupplierAgent(sessionId, {
       new Promise(resolve => { timer = setTimeout(resolve, 2000); timer.unref?.() }),
     ])
     if (timer) clearTimeout(timer)
-  } else {
-    const flag = cancelFlagPath(sessionsDir, id)
-    if (flag) {
-      try {
-        mkdirSync(sessionsDir, { recursive: true })
-        writeFileSync(flag, String(Date.now()), 'utf8')
-      } catch {}
-    }
   }
 
   const mem = sessions.get(id)
   const raw = !mem ? loadRawPersistedSession(id, sessionsDir) : null
   const target = mem || raw
   if (!target) {
+    clearCancelFlag(sessionsDir, id)
     return { sessionId: id, ok: true, status: 'not_found', worktreeCleaned: false }
+  }
+
+  if (!task) {
+    if (target.status === 'running') {
+      const flag = cancelFlagPath(sessionsDir, id)
+      if (flag) {
+        try {
+          mkdirSync(sessionsDir, { recursive: true })
+          writeFileSync(flag, String(Date.now()), 'utf8')
+        } catch {}
+      }
+    } else {
+      clearCancelFlag(sessionsDir, id)
+    }
   }
 
   let worktreeCleaned = false
@@ -1763,9 +1875,14 @@ export async function cancelSupplierAgent(sessionId, {
   }
   if (mem) {
     persistSession(mem, sessionsDir)
-  } else if (raw) {
+  } else if (raw && worktreeCleaned) {
     const file = sessionFilePath(sessionsDir, id)
-    if (file) writeFileSync(file, JSON.stringify(raw, null, 2), 'utf8')
+    if (file) {
+      const tmp = `${file}.${process.pid}.${Date.now()}.tmp`
+      const payload = JSON.stringify(raw)
+      try { writeFileSync(tmp, payload, 'utf8'); renameSync(tmp, file) }
+      catch { try { unlinkSync(tmp) } catch {}; writeFileSync(file, payload, 'utf8') }
+    }
   }
   return {
     sessionId: id,
@@ -1801,13 +1918,17 @@ export async function mergeSupplierAgentWorktree(sessionId, {
       mem.worktree.status = nextStatus
       mem.updatedAt = Date.now()
       persistSession(mem, sessionsDir)
-    }
-    if (raw) {
+    } else if (raw) {
       if (!raw.worktree) raw.worktree = { ...wt }
       raw.worktree.status = nextStatus
       raw.updatedAt = Date.now()
       const file = sessionFilePath(sessionsDir, id)
-      if (file) writeFileSync(file, JSON.stringify(raw, null, 2), 'utf8')
+      if (file) {
+        const tmp = `${file}.${process.pid}.${Date.now()}.tmp`
+        const payload = JSON.stringify(raw)
+        try { writeFileSync(tmp, payload, 'utf8'); renameSync(tmp, file) }
+        catch { try { unlinkSync(tmp) } catch {}; writeFileSync(file, payload, 'utf8') }
+      }
     }
   }
 
@@ -2136,6 +2257,15 @@ function compareWorkerSessions(a, b) {
   return String(a?.sessionId || '').localeCompare(String(b?.sessionId || ''))
 }
 
+function effectiveWorktreeStatus(wt) {
+  if (!wt || typeof wt !== 'object') return ''
+  const st = String(wt.status || '')
+  if (st === 'active' && wt.worktreePath && !existsSync(wt.worktreePath)) {
+    return 'missing'
+  }
+  return st
+}
+
 export function listAgentSessions({ limit = 20, sessionsDir = defaultSessionsDir() } = {}) {
   const map = new Map()
   const activeFiles = new Set()
@@ -2169,7 +2299,7 @@ export function listAgentSessions({ limit = 20, sessionsDir = defaultSessionsDir
             livePhase: raw.status === 'running' ? summarizeLivePhase(raw.live) : '',
             metrics: raw.metrics && typeof raw.metrics === 'object' ? raw.metrics : null,
             isolated: Boolean(raw.worktree),
-            worktreeStatus: String(raw.worktree?.status || ''),
+            worktreeStatus: effectiveWorktreeStatus(raw.worktree),
             toolCalls: Array.isArray(raw.toolTrace) ? raw.toolTrace.length : 0,
             filesModified: Array.isArray(raw.filesModified) ? raw.filesModified : [],
             createdAt: Number(raw.createdAt) || 0,
@@ -2203,7 +2333,7 @@ export function listAgentSessions({ limit = 20, sessionsDir = defaultSessionsDir
       livePhase: s.status === 'running' ? summarizeLivePhase(s.live) : '',
       metrics: s.metrics || null,
       isolated: Boolean(s.worktree),
-      worktreeStatus: String(s.worktree?.status || ''),
+      worktreeStatus: effectiveWorktreeStatus(s.worktree),
       toolCalls: s.toolTrace.length,
       filesModified: mergedFilesModified(s),
       createdAt: s.createdAt || 0,
@@ -2226,7 +2356,7 @@ export function saveLiveAskRecord(record, liveAsksDir = defaultLiveAsksDir()) {
       ...(record.status === 'running' ? { ownerPid: process.pid } : {}),
     }
     const tmp = `${file}.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 6)}.tmp`
-    const payload = JSON.stringify(data, null, 2)
+    const payload = JSON.stringify(data)
     try {
       writeFileSync(tmp, payload, 'utf8')
       renameSync(tmp, file)
@@ -2362,6 +2492,7 @@ export function clearFinishedAgentSessions({ conversationId = '', sessionsDir = 
         if (!raw || raw.status === 'running') continue
         if (scopeCid && normalizeConversationId(raw.parentConversationId) !== scopeCid) continue
         unlinkSync(full)
+        if (isMemSessions && raw.id) clearCancelFlag(dir, raw.id)
         sessionSummaryCache.delete(full)
         if (isMemSessions && raw.id && !runningTasks.has(raw.id)) sessions.delete(raw.id)
         removed++

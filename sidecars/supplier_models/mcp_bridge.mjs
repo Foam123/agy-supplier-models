@@ -236,6 +236,31 @@ function formatMcpContent(result) {
   return text
 }
 
+function quoteWinCmdArg(arg) {
+  const s = String(arg ?? '')
+  if (!s) return '""'
+  if (!/[\s"&|<>^()!%]/.test(s)) return s
+  const escaped = s.replace(/(\\*)"/g, '$1$1\\"').replace(/(\\+)$/, '$1$1')
+  return `"${escaped}"`
+}
+
+export function buildSpawnSpec(command, args = [], { platform = process.platform, comspec = process.env.COMSPEC || 'cmd.exe' } = {}) {
+  const safeArgs = Array.isArray(args) ? args.map(a => String(a ?? '')) : []
+  const needsWinCmd = platform === 'win32' && (
+    /\.(?:cmd|bat)$/i.test(command)
+    || (!path.isAbsolute(command) && /^(?:npx|npm|pnpm|yarn|uvx)$/i.test(command))
+  )
+  if (!needsWinCmd) {
+    return { command, args: safeArgs, extraOpts: { shell: false } }
+  }
+  const cmdLine = [quoteWinCmdArg(command), ...safeArgs.map(quoteWinCmdArg)].join(' ')
+  return {
+    command: comspec,
+    args: ['/d', '/s', '/c', `"${cmdLine}"`],
+    extraOpts: { shell: false, windowsVerbatimArguments: true },
+  }
+}
+
 class StdioMcpConnection {
   constructor(server, { idleTimeoutMs = DEFAULT_IDLE_TIMEOUT_MS } = {}) {
     this.server = server
@@ -293,9 +318,8 @@ class StdioMcpConnection {
       stdio: ['pipe', 'pipe', 'pipe'],
       windowsHide: true,
     }
-    const useShell = process.platform === 'win32' && /\.(?:cmd|bat)$/i.test(s.command)
-      || (process.platform === 'win32' && !path.isAbsolute(s.command) && /^(?:npx|npm|pnpm|yarn|uvx)$/i.test(s.command))
-    const proc = spawn(s.command, s.args, { ...spawnOpts, shell: useShell })
+    const spec = buildSpawnSpec(s.command, s.args)
+    const proc = spawn(spec.command, spec.args, { ...spawnOpts, ...spec.extraOpts })
     this.proc = proc
     this.buffer = Buffer.alloc(0)
     this.stderrTail = ''
