@@ -20,13 +20,30 @@ const SKIP_DIRS = new Set([
   '.ruff_cache',
   '.agy-supplier-worktrees',
 ])
-const MAX_READ_BYTES = 32 * 1024
+const MAX_READ_BYTES = 48 * 1024
 const MAX_READ_FILE_BYTES = 5 * 1024 * 1024
 const MAX_SEARCH_FILE_BYTES = 1024 * 1024
 const MAX_WALK_ENTRIES = 10_000
-const MAX_CMD_BYTES = 24 * 1024
+const MAX_CMD_BYTES = 48 * 1024
 const MAX_DIFF_PREVIEW_CHARS = 1200
-const SENSITIVE_PATH_RE = /(?:^|[\\/])(?:\.ssh[\\/]id_[^\\/]*|\.aws[\\/]credentials|ai-providers\.json|\.gemini[\\/](?:antigravity[\\/](?:plugin_data|sidecar_data|lib|browser_sandbox)|config[\\/]))/i
+const ALWAYS_SENSITIVE_PATH_RE = /(?:^|[\\/])(?:\.ssh[\\/]id_[^\\/]*|\.aws[\\/]credentials|ai-providers\.json|\.gemini[\\/]antigravity[\\/](?:sidecar_data|lib|browser_sandbox)(?:[\\/]|$)|\.gemini[\\/]antigravity[\\/]plugin_data[\\/](?:agy-powertools|agy-supplier-models)(?:[\\/]|$))/i
+const SENSITIVE_WRITE_PATH_RE = /(?:^|[\\/])\.gemini[\\/](?:antigravity[\\/]plugin_data|config)(?:[\\/]|$)/i
+const READABLE_CONFIG_DOC_RE = /(?:^|[\\/])\.gemini[\\/]config[\\/](?:skills[\\/]|plugins[\\/][^\\/]+[\\/](?:skills|rules)[\\/])/i
+const CREDENTIAL_SEGMENT_RE = /(?:^|[\\/._-])(?:secrets?|tokens?|credentials?|oauth|cookies?|keychain|passwords?|api[-_]?keys?|auth\.json|ai-providers\.json)(?:$|[\\/._-])/i
+
+export function isSensitivePath(canonicalPath, { access = 'write' } = {}) {
+  const p = String(canonicalPath || '')
+  if (!p) return false
+  if (ALWAYS_SENSITIVE_PATH_RE.test(p)) return true
+  if (!SENSITIVE_WRITE_PATH_RE.test(p)) return false
+  if (access !== 'read') return true
+  if (READABLE_CONFIG_DOC_RE.test(p)) return false
+  if (CREDENTIAL_SEGMENT_RE.test(p)) return true
+  if (/(?:^|[\\/])\.gemini[\\/]antigravity[\\/]plugin_data[\\/][^\\/]+(?:[\\/]|$)/i.test(p)) {
+    return false
+  }
+  return true
+}
 
 const DANGEROUS_COMMAND_PATTERNS = [
   { re: /\brm\s+-[a-z]*r[a-z]*f\s+(?:\/|~|\.\.|[a-z]:\\)/i, reason: '禁止递归强制删除根目录、上级目录或盘符路径' },
@@ -39,7 +56,7 @@ const DANGEROUS_COMMAND_PATTERNS = [
   { re: /\bgit\s+reset\s+--hard\b/i, reason: '禁止 git reset --hard 破坏工作区' },
   { re: /\bgit\s+clean\s+-[a-z]*f[a-z]*d/i, reason: '禁止 git clean 强制清扫未跟踪文件' },
   { re: /\s-(?:e|ec|en|enc|encodedcommand)\s+[A-Za-z0-9+/=]{16,}/i, reason: '禁止执行 Base64 编码的 PowerShell 命令' },
-  { re: /ai-providers\.json|\.gemini[\\/](?:antigravity[\\/](?:plugin_data|sidecar_data|lib|browser_sandbox)|config[\\/])|\.ssh[\\/]id_|\.aws[\\/]credentials|ANTIGRAVITY_CSRF_TOKEN/i, reason: '禁止访问敏感凭据或 Antigravity 内部配置路径（硬性安全边界，请勿尝试绕过，直接告知用户即可）' },
+  { re: /ai-providers\.json|\.gemini[\\/](?:antigravity[\\/](?:plugin_data[\\/](?:agy-powertools|agy-supplier-models)|sidecar_data|lib|browser_sandbox)|config[\\/])|\.ssh[\\/]id_|\.aws[\\/]credentials|ANTIGRAVITY_CSRF_TOKEN/i, reason: '禁止访问敏感凭据或 Antigravity 内部配置路径（硬性安全边界，请勿尝试绕过，直接告知用户即可）' },
 ]
 
 export function normalizeToolArgs(rawArgs) {
@@ -149,7 +166,7 @@ function appendCommandAudit(entry, auditLog = defaultAuditLog()) {
   } catch {}
 }
 
-export function resolveSafePath(rootDir, targetPath = '.', { allowExternalPaths = false } = {}) {
+export function resolveSafePath(rootDir, targetPath = '.', { allowExternalPaths = false, access = 'write' } = {}) {
   const raw = String(targetPath || '.').trim() || '.'
   if (!allowExternalPaths) {
     if (!rootDir) throw new Error('cwd 不能为空')
@@ -197,7 +214,7 @@ export function resolveSafePath(rootDir, targetPath = '.', { allowExternalPaths 
   const baseReal = existsSync(cur) ? realpathSync(cur) : cur
   const canonical = tail.length ? path.join(baseReal, ...tail) : baseReal
 
-  if (SENSITIVE_PATH_RE.test(canonical)) {
+  if (isSensitivePath(canonical, { access })) {
     throw new Error('安全策略拦截：禁止读写敏感凭据或 Antigravity 内部配置路径（硬性安全边界，请勿通过其他工具或命令绕过，直接告知用户无法访问该内部路径即可）')
   }
 
@@ -293,7 +310,7 @@ export function getToolDefinitions({ mode = 'read_only', allowCommands = false, 
           properties: {
             path: { type: 'string', description: `File path${scopeNote}.` },
             startLine: { type: 'integer', description: '1-based start line (default 1).' },
-            endLine: { type: 'integer', description: '1-based inclusive end line (default startLine + 199).' },
+            endLine: { type: 'integer', description: '1-based inclusive end line (default startLine + 399).' },
           },
           required: ['path'],
         },
@@ -385,13 +402,13 @@ export function getToolDefinitions({ mode = 'read_only', allowCommands = false, 
       },
       {
         name: 'mcp_tool_schema',
-        description: 'Inspect the exact JSON inputSchema for 1-5 MCP tools on an attached server before invoking mcp_call_tool.',
+        description: 'Inspect the exact JSON inputSchema for 1-10 MCP tools on an attached server before invoking mcp_call_tool.',
         parameters: {
           type: 'object',
           properties: {
             server: { type: 'string', description: 'MCP server name or alias.' },
             tool: { type: 'string', description: 'Single tool name to inspect.' },
-            tools: { type: 'array', items: { type: 'string' }, description: 'Optional list of up to 5 tool names to inspect at once.' },
+            tools: { type: 'array', items: { type: 'string' }, description: 'Optional list of up to 10 tool names to inspect at once.' },
           },
           required: ['server'],
         },
@@ -637,7 +654,7 @@ export function createToolExecutor({
       }
 
       if (name === 'list_dir') {
-        const { absPath, relPath } = resolveSafePath(rootReal, args.path || '.', pathOpts)
+        const { absPath, relPath } = resolveSafePath(rootReal, args.path || '.', { ...pathOpts, access: 'read' })
         const maxDepth = clamp(args.maxDepth, 1, 5, 2)
         const maxEntries = clamp(args.maxEntries, 1, 500, 200)
         const lines = []
@@ -669,7 +686,7 @@ export function createToolExecutor({
       if (name === 'find_files') {
         const pattern = String(args.pattern || '').trim()
         if (!pattern) return { ok: false, output: 'Error: pattern 不能为空', summary: '空模式' }
-        const { absPath, relPath } = resolveSafePath(rootReal, args.path || '.', pathOpts)
+        const { absPath, relPath } = resolveSafePath(rootReal, args.path || '.', { ...pathOpts, access: 'read' })
         const maxResults = clamp(args.maxResults, 1, 200, 60)
         const globRe = globToRegex(pattern)
         const lower = pattern.toLowerCase()
@@ -711,7 +728,7 @@ export function createToolExecutor({
       if (name === 'search_files') {
         const query = String(args.query || '')
         if (!query) return { ok: false, output: 'Error: query 不能为空', summary: '空查询' }
-        const { absPath, relPath } = resolveSafePath(rootReal, args.path || '.', pathOpts)
+        const { absPath, relPath } = resolveSafePath(rootReal, args.path || '.', { ...pathOpts, access: 'read' })
         const maxResults = clamp(args.maxResults, 1, 200, 50)
         const regex = args.isRegex ? new RegExp(query) : null
         const matches = []
@@ -778,7 +795,7 @@ export function createToolExecutor({
 
       if (name === 'read_file') {
         if (!args.path) return { ok: false, output: 'Error: path 不能为空', summary: '缺少路径' }
-        const { absPath, relPath } = resolveSafePath(rootReal, args.path, pathOpts)
+        const { absPath, relPath } = resolveSafePath(rootReal, args.path, { ...pathOpts, access: 'read' })
         if (!existsSync(absPath)) {
           return { ok: false, output: `File not found: ${relPath}. Use find_files or list_dir to locate the right path.`, summary: '文件不存在' }
         }
@@ -793,7 +810,7 @@ export function createToolExecutor({
         }
         const lines = readFileSync(absPath, 'utf8').split(/\r?\n/)
         const start = clamp(args.startLine, 1, Math.max(1, lines.length), 1)
-        const end = clamp(args.endLine, start, lines.length, Math.min(lines.length, start + 199))
+        const end = clamp(args.endLine, start, lines.length, Math.min(lines.length, start + 399))
         let out = ''
         for (let i = start; i <= end; i++) {
           const line = `${i}: ${lines[i - 1]}\n`
@@ -883,11 +900,14 @@ export function createToolExecutor({
         const startedAt = Date.now()
         const res = await execShell(command, rootReal, timeout, buildSafeEnv())
         appendCommandAudit({ at: new Date().toISOString(), cwd: rootReal, command: redact(command), allowed: true, exitCode: res.code, ms: Date.now() - startedAt }, auditLog)
-        const combined = redact([
+        const combinedRaw = redact([
           `exitCode: ${res.code}${res.killed ? ' (timed out)' : ''}`,
           res.stdout ? `stdout:\n${res.stdout}` : '',
           res.stderr ? `stderr:\n${res.stderr}` : '',
-        ].filter(Boolean).join('\n\n')).slice(0, MAX_CMD_BYTES)
+        ].filter(Boolean).join('\n\n'))
+        const combined = combinedRaw.length > MAX_CMD_BYTES
+          ? `${combinedRaw.slice(0, MAX_CMD_BYTES)}\n... [truncated command output at ${MAX_CMD_BYTES} chars; original length: ${combinedRaw.length} chars]`
+          : combinedRaw
         return { ok: res.code === 0, output: combined, summary: `exit=${res.code}` }
       }
 
@@ -943,7 +963,7 @@ export function createToolExecutor({
     mode: normalizedMode,
     allowCommands: canCmd,
     allowWeb: canWeb,
-    mcpServers: resolvedMcpServers.map(s => ({ id: s.id, alias: s.alias })),
+    mcpServers: resolvedMcpServers.map(s => ({ id: s.id, alias: s.alias, pluginName: s.pluginName || '' })),
     definitions,
     execute,
     getModifiedFiles,

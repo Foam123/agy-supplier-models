@@ -6,7 +6,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url'
 import { appendToolRoundToProtocol, cancelSupplierAgent, clearFinishedAgentSessions, compactProtocolToolOutputs, continueSupplierAgent, defaultSessionsDir, getAnyWorkerSession, isRecoverableStreamDrop, listAllWorkerSessions, mergeSupplierAgentWorktree } from './agent.mjs'
 import { createToolExecutor } from './agent_tools.mjs'
 import { defaultHealthStore, loadHealthStore, recordFailure, recordSuccess } from './health.mjs'
-import { defaultMcpBridge } from './mcp_bridge.mjs'
+import { defaultAgyConfigDir, defaultMcpBridge } from './mcp_bridge.mjs'
 import { defaultHistoryDir, defaultUiStatePath, loadConversationHistory, loadUiState, saveConversationHistory, saveUiState } from './history_store.mjs'
 import {
   defaultActiveBindingsPath,
@@ -607,7 +607,146 @@ export function buildMnemonDirectContext({
   return `<agy-mnemon-context data-dir="${mnemonDataDir}" mode="${modeLabel}">\nMnemon 持久化记忆已注入直连内部工人（与 Antigravity 主对话共享同一套三层记忆库）。\n\n${sections.join('\n\n')}\n</agy-mnemon-context>`
 }
 
-function buildChatSystem(baseSystem, executor, { mnemonDataDir = defaultMnemonDataDir() } = {}) {
+function parseSkillFrontmatter(raw) {
+  const text = String(raw || '').replace(/^\uFEFF/, '')
+  const m = text.match(/^---\r?\n([\s\S]*?)\r?\n---/)
+  if (!m) return { name: '', description: '' }
+  const lines = m[1].split(/\r?\n/)
+  let name = ''
+  let description = ''
+  for (let i = 0; i < lines.length; i++) {
+    const ln = lines[i]
+    const nm = ln.match(/^name:\s*(.+)$/)
+    if (nm && !name) {
+      name = nm[1].trim().replace(/^["']|["']$/g, '')
+      continue
+    }
+    const dm = ln.match(/^description:\s*(.*)$/)
+    if (dm && !description) {
+      const val = dm[1].trim()
+      if (val === '>' || val === '>-' || val === '|' || val === '|-') {
+        const block = []
+        while (i + 1 < lines.length && /^[ \t]+/.test(lines[i + 1])) {
+          i++
+          block.push(lines[i].trim())
+        }
+        description = block.join(' ').trim()
+      } else {
+        description = val.replace(/^["']|["']$/g, '').trim()
+      }
+    }
+  }
+  return { name, description }
+}
+
+function collectSkillsFromDir(skillsDir, out, seen) {
+  if (!skillsDir || !existsSync(skillsDir)) return
+  let entries = []
+  try {
+    entries = readdirSync(skillsDir, { withFileTypes: true }).filter(d => d.isDirectory()).sort((a, b) => a.name.localeCompare(b.name))
+  } catch {
+    return
+  }
+  for (const dir of entries) {
+    const skillMd = join(skillsDir, dir.name, 'SKILL.md')
+    if (!existsSync(skillMd)) continue
+    const raw = readTextSafeLocal(skillMd)
+    if (!raw) continue
+    const fm = parseSkillFrontmatter(raw)
+    const skillName = fm.name || dir.name
+    const key = skillName.toLowerCase()
+    if (seen.has(key)) continue
+    seen.add(key)
+    const desc = String(fm.description || '').replace(/\s+/g, ' ').trim().slice(0, 140)
+    out.push({ name: skillName, path: skillMd, description: desc })
+  }
+}
+
+export function buildPluginsAndSkillsDirectContext({
+  configDir = defaultAgyConfigDir(),
+  homeDir = homedir(),
+  mcpServers = [],
+  allowExternalPaths = false,
+} = {}) {
+  const sections = []
+  const hostCfg = configDir ? readJsonSafeLocal(join(configDir, 'config.json')) : null
+  const pluginsCfg = hostCfg?.plugins && typeof hostCfg.plugins === 'object' ? hostCfg.plugins : {}
+  const attached = Array.isArray(mcpServers) ? mcpServers : []
+
+  // 1. Inject rules/*.md for attached external MCP plugins (parity with native <user_rules>).
+  const attachedPlugins = [...new Set(
+    attached
+      .map(s => String(s?.pluginName || '').trim())
+      .filter(p => p && p !== 'agy-mnemon' && p !== 'agy-supplier-models'),
+  )]
+  for (const pluginName of attachedPlugins) {
+    const rulesDir = join(configDir, 'plugins', pluginName, 'rules')
+    if (!existsSync(rulesDir)) continue
+    let files = []
+    try {
+      files = readdirSync(rulesDir, { withFileTypes: true })
+        .filter(f => f.isFile() && /\.md$/i.test(f.name))
+        .map(f => f.name)
+        .sort()
+    } catch {}
+    for (const fileName of files) {
+      const text = readTextSafeLocal(join(rulesDir, fileName)).trim()
+      if (!text) continue
+      const clipped = text.length > 7000
+        ? `${text.slice(0, 7000).trimEnd()}\n…（规则已截断，可用 read_file 读取完整文件：${join(rulesDir, fileName)}）`
+        : text
+      sections.push(`<plugin-rules plugin="${pluginName}" file="${fileName}">\n${clipped}\n</plugin-rules>`)
+    }
+  }
+
+  // Bridge-specific note when CAD plugin is attached so the model stays accurate about UI parity.
+  if (attached.some(s => s && (s.id === 'cad_cad' || s.pluginName === 'cad'))) {
+    sections.push(
+      '<cad-bridge-notes>\n'
+      + '- `cad_cad` 工具输出若溢写到 `plugin_data/cad/sessions/*/tool_outputs/*.json` 或 `viewer_cache/*`，可直接用 `read_file` 只读查看完整内容。\n'
+      + '- 通过 `mcp_bridge` 调用 `gemcad_viewer_open` / `gemcad_viewer_file` 仅更新共享 `viewer_cache`，无法自动弹出 Antigravity 原生侧边栏 MCP App 3D 视口（`gemcad_viewer_capture` 也会降级为离线线框图）；请诚实告知用户并同时输出可点击的本地模型/四视图 PNG `file:///` 链接。\n'
+      + '</cad-bridge-notes>',
+    )
+  }
+
+  // 2. Inject available skills catalog when read_file can access external skill docs (parity with native <skills>).
+  if (allowExternalPaths && configDir) {
+    const skills = []
+    const seen = new Set()
+    collectSkillsFromDir(join(configDir, 'skills'), skills, seen)
+    if (homeDir) collectSkillsFromDir(join(homeDir, '.agents', 'skills'), skills, seen)
+    const pluginsDir = join(configDir, 'plugins')
+    if (existsSync(pluginsDir)) {
+      let dirs = []
+      try {
+        dirs = readdirSync(pluginsDir, { withFileTypes: true }).filter(d => d.isDirectory()).sort((a, b) => a.name.localeCompare(b.name))
+      } catch {}
+      for (const dir of dirs) {
+        const pluginName = dir.name
+        if (pluginName === 'agy-supplier-models') continue
+        if (pluginsCfg[pluginName]?.enabled === false) continue
+        collectSkillsFromDir(join(pluginsDir, pluginName, 'skills'), skills, seen)
+      }
+    }
+    if (skills.length > 0) {
+      const shown = skills.slice(0, 60)
+      const lines = shown.map(s => `- ${s.name} (${s.path})${s.description ? `: ${s.description}` : ''}`)
+      if (skills.length > shown.length) {
+        lines.push(`（其余 ${skills.length - shown.length} 项技能已折叠）`)
+      }
+      sections.push(
+        '<available-skills>\n'
+        + 'If a skill below matches the current task, read its `SKILL.md` with `read_file` before proceeding:\n'
+        + `${lines.join('\n')}\n`
+        + '</available-skills>',
+      )
+    }
+  }
+
+  return sections.join('\n\n')
+}
+
+function buildChatSystem(baseSystem, executor, { mnemonDataDir = defaultMnemonDataDir(), configDir = defaultAgyConfigDir() } = {}) {
   const parts = [baseSystem || 'You are a helpful assistant answering inside the Antigravity chat box through a custom supplier model.']
   if (executor.allowWeb) {
     parts.push('You have live internet access via `web_search` and `web_fetch`. Use them whenever the user asks for current events, online docs, URLs, or facts you need to verify.')
@@ -619,7 +758,7 @@ function buildChatSystem(baseSystem, executor, { mnemonDataDir = defaultMnemonDa
       : 'You have read-only workspace inspection tools (`list_dir`, `find_files`, `search_files`, `read_file`) inside this workspace.')
   }
   if (executor.allowExternalPaths) {
-    parts.push('Full host filesystem access (Turbo mode) is enabled: in addition to the current workspace, you may read/write/edit/delete files and list/search directories anywhere on this computer using absolute paths. However, internal Antigravity config/credential paths (~/.gemini/config, ~/.gemini/antigravity, ~/.ssh, ~/.aws) are hard-blocked by security policy—if blocked, do NOT retry with other tools or shell commands; inform the user directly.')
+    parts.push('Full host filesystem access (Turbo mode) is enabled: in addition to the current workspace, you may read/write/edit/delete files and list/search directories anywhere on this computer using absolute paths. Read-only access is also permitted for installed skill/rule docs (`SKILL.md`, `rules/*.md`) and non-sensitive plugin tool outputs (such as `plugin_data/cad/`). Sensitive credential stores (`~/.ssh/id_*`, `~/.aws/credentials`, `ai-providers.json`, `plugin_data/agy-powertools`, `plugin_data/agy-supplier-models`) and all writes under `~/.gemini/config` or `~/.gemini/antigravity/plugin_data` remain hard-blocked by security policy.')
   } else if (!executor.hasWorkspace) {
     parts.push('No workspace folder is currently bound, so local file/command tools are unavailable; tell the user to open a project folder in Antigravity or set a default workspace in the Supplier Models Console to enable local read/write tools.')
   }
@@ -641,6 +780,14 @@ function buildChatSystem(baseSystem, executor, { mnemonDataDir = defaultMnemonDa
   })
   if (mnemonBlock) {
     parts.push(mnemonBlock)
+  }
+  const pluginSkillsBlock = buildPluginsAndSkillsDirectContext({
+    configDir,
+    mcpServers: executor.mcpServers || [],
+    allowExternalPaths: Boolean(executor.allowExternalPaths),
+  })
+  if (pluginSkillsBlock) {
+    parts.push(pluginSkillsBlock)
   }
   parts.push('Never claim you cannot access the internet or files when these tools are provided—call the tools directly.')
   return parts.join('\n')
@@ -725,7 +872,7 @@ export function createSupplierInjector({
     const text = String(message || '')
     if (text && text !== lastError) { lastError = text; log?.(`[agy-supplier] ${text}`) }
   }
-  const redact = message => {
+  const redactFull = message => {
     let text = String(message || '')
     for (const provider of getCatalog()) {
       const key = provider.apiKey
@@ -734,8 +881,9 @@ export function createSupplierInjector({
       const encoded = encodeURIComponent(key)
       if (encoded !== key) text = text.split(encoded).join('[REDACTED]')
     }
-    return text.slice(0, 1000)
+    return text
   }
+  const redact = message => redactFull(message).slice(0, 1000)
 
   async function evaluate(entry, expression) {
     const result = await entry.cdp.send('Runtime.evaluate', { expression, returnByValue: true, awaitPromise: true })
@@ -1511,7 +1659,7 @@ export function createSupplierInjector({
             allowWeb: true,
             allowExternalPaths: perms.allowExternalPaths,
             mcpServers: perms.mcpServers,
-            redact,
+            redact: redactFull,
             auditLog,
           })
         } catch {
@@ -1522,7 +1670,7 @@ export function createSupplierInjector({
             allowWeb: true,
             allowExternalPaths: false,
             mcpServers: perms.mcpServers,
-            redact,
+            redact: redactFull,
             auditLog,
           })
         }

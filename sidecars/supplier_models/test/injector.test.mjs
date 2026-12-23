@@ -6,7 +6,7 @@ import os from 'node:os'
 import path from 'node:path'
 import vm from 'node:vm'
 import { after, before, describe, it } from 'node:test'
-import { buildMnemonDirectContext, compactProtocolToolOutputs, createSupplierInjector, openLocalLink, parseWorkspacePath, readLocalImageDataUrl, resolveLocalLinkTarget, resolveMaxChatToolTurns, targetPage } from '../injector.mjs'
+import { buildMnemonDirectContext, buildPluginsAndSkillsDirectContext, compactProtocolToolOutputs, createSupplierInjector, openLocalLink, parseWorkspacePath, readLocalImageDataUrl, resolveLocalLinkTarget, resolveMaxChatToolTurns, targetPage } from '../injector.mjs'
 import { loadConversationHistory, loadUiState, saveConversationHistory, saveUiState } from '../history_store.mjs'
 import { SIDE_PANEL_HTML, snapshotCoreFiles } from '../main.mjs'
 
@@ -1589,6 +1589,186 @@ describe('injector.mjs CDP orchestration and main.mjs Web UI safety', () => {
       assert.equal(orphan.status, 'cancelled')
     } finally {
       try { orphanRes?.end() } catch {}
+      localInj.stop()
+      localCdp.close()
+      mockProv.close()
+      fs.rmSync(tmp, { recursive: true, force: true })
+    }
+  })
+
+  it('buildPluginsAndSkillsDirectContext injects attached plugin rules, CAD bridge notes, and enabled skills catalog', () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-plugins-ctx-'))
+    const cfgDir = path.join(tmp, 'config')
+    const home = path.join(tmp, 'home')
+    try {
+      fs.mkdirSync(path.join(cfgDir, 'skills', 'user-skill'), { recursive: true })
+      fs.mkdirSync(path.join(home, '.agents', 'skills', 'agent-skill'), { recursive: true })
+      fs.mkdirSync(path.join(cfgDir, 'plugins', 'cad', 'rules'), { recursive: true })
+      fs.mkdirSync(path.join(cfgDir, 'plugins', 'cad', 'skills', 'gemcad-opensource'), { recursive: true })
+      fs.mkdirSync(path.join(cfgDir, 'plugins', 'disabled-plug', 'skills', 'hidden-skill'), { recursive: true })
+      fs.writeFileSync(path.join(cfgDir, 'config.json'), JSON.stringify({
+        plugins: { cad: { enabled: true }, 'disabled-plug': { enabled: false } },
+      }), 'utf8')
+      fs.writeFileSync(path.join(cfgDir, 'skills', 'user-skill', 'SKILL.md'), '---\nname: user-skill\ndescription: Custom user skill\n---\nBody', 'utf8')
+      fs.writeFileSync(path.join(home, '.agents', 'skills', 'agent-skill', 'SKILL.md'), '---\nname: agent-skill\ndescription: >-\n  Multi-line agent skill\n  description\n---\nBody', 'utf8')
+      fs.writeFileSync(path.join(cfgDir, 'plugins', 'cad', 'rules', 'AGENTS.md'), '# CAD Rules\nAlways call gemcad_status first.', 'utf8')
+      fs.writeFileSync(path.join(cfgDir, 'plugins', 'cad', 'skills', 'gemcad-opensource', 'SKILL.md'), '---\nname: gemcad-opensource\ndescription: Open-source CAD workflows\n---\nBody', 'utf8')
+      fs.writeFileSync(path.join(cfgDir, 'plugins', 'disabled-plug', 'skills', 'hidden-skill', 'SKILL.md'), '---\nname: hidden-skill\ndescription: Should not appear\n---\nBody', 'utf8')
+
+      const ctx = buildPluginsAndSkillsDirectContext({
+        configDir: cfgDir,
+        homeDir: home,
+        mcpServers: [{ id: 'cad_cad', alias: 'cad', pluginName: 'cad' }],
+        allowExternalPaths: true,
+      })
+      assert.ok(ctx.includes('<plugin-rules plugin="cad" file="AGENTS.md">'))
+      assert.ok(ctx.includes('Always call gemcad_status first.'))
+      assert.ok(ctx.includes('<cad-bridge-notes>'))
+      assert.ok(ctx.includes('<available-skills>'))
+      assert.ok(ctx.includes('- user-skill ('))
+      assert.ok(ctx.includes('- agent-skill ('))
+      assert.ok(ctx.includes('Multi-line agent skill description'))
+      assert.ok(ctx.includes('- gemcad-opensource ('))
+      assert.equal(ctx.includes('hidden-skill'), false, 'disabled plugin skills must not be injected')
+
+      const restricted = buildPluginsAndSkillsDirectContext({
+        configDir: cfgDir,
+        homeDir: home,
+        mcpServers: [{ id: 'cad_cad', alias: 'cad', pluginName: 'cad' }],
+        allowExternalPaths: false,
+      })
+      assert.ok(restricted.includes('<plugin-rules plugin="cad"'))
+      assert.equal(restricted.includes('<available-skills>'), false, 'external skill paths require allowExternalPaths')
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true })
+    }
+  })
+
+  it('direct chat executor preserves >1000-char tool output while still redacting API keys', async () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-noclip-'))
+    const workspace = path.join(tmp, 'ws')
+    const mixStore = path.join(tmp, 'mix.json')
+    const portFile = path.join(tmp, 'DevToolsActivePort')
+    fs.mkdirSync(workspace, { recursive: true })
+    fs.writeFileSync(mixStore, JSON.stringify({ chatToolsMode: 'full', mcpServers: [] }), 'utf8')
+
+    let seenToolOutput = ''
+    let turn = 0
+    const secretKey = 'sk-super-secret-noclip-key-9999'
+    const mockProv = http.createServer((req, res) => {
+      let body = ''
+      req.on('data', c => { body += c })
+      req.on('end', () => {
+        const parsed = JSON.parse(body || '{}')
+        turn++
+        res.writeHead(200, { 'content-type': 'text/event-stream' })
+        if (turn === 1) {
+          const cmd = `node -e "process.stdout.write('X'.repeat(2500) + ' ' + '${secretKey}' + ' TAIL_MARKER')"`
+          res.write(`data: ${JSON.stringify({ choices: [{ delta: { tool_calls: [{ index: 0, id: 'call_long', type: 'function', function: { name: 'run_command', arguments: JSON.stringify({ command: cmd }) } }] } }] })}\n\n`)
+          res.write(`data: ${JSON.stringify({ choices: [{ delta: {}, finish_reason: 'tool_calls' }] })}\n\n`)
+          res.write('data: [DONE]\n\n')
+          res.end()
+          return
+        }
+        const toolMsg = (parsed.messages || []).find(m => m.role === 'tool')
+        seenToolOutput = String(toolMsg?.content || '')
+        res.write(`data: ${JSON.stringify({ choices: [{ delta: { content: `tool_len=${seenToolOutput.length}` }, finish_reason: 'stop' }] })}\n\n`)
+        res.write('data: [DONE]\n\n')
+        res.end()
+      })
+    })
+    await new Promise(resolve => mockProv.listen(0, '127.0.0.1', resolve))
+    const provPort = mockProv.address().port
+
+    const events = []
+    let localWs = null
+    const localCdp = http.createServer((req, res) => {
+      if (req.url === '/json/list') {
+        res.writeHead(200, { 'content-type': 'application/json' })
+        res.end(JSON.stringify([{
+          id: 'p_noclip',
+          type: 'page',
+          title: 'Antigravity',
+          url: 'http://127.0.0.1:4100/c/conv_noclip',
+          webSocketDebuggerUrl: `ws://127.0.0.1:${localCdp.address().port}/devtools/page/p_noclip`,
+        }]))
+        return
+      }
+      res.writeHead(404); res.end()
+    })
+    localCdp.on('upgrade', (req, socket) => {
+      const key = req.headers['sec-websocket-key']
+      const accept = crypto.createHash('sha1').update(`${key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11`).digest('base64')
+      socket.write('HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ' + accept + '\r\n\r\n')
+      localWs = attachWs(socket, raw => {
+        const msg = JSON.parse(raw)
+        if (msg.method === 'Runtime.evaluate') {
+          const expr = msg.params?.expression || ''
+          events.push(expr)
+          if (expr.includes('__agySupplier?.version')) {
+            localWs.send({ id: msg.id, result: { result: { value: PKG_VERSION } } })
+            return
+          }
+          localWs.send({ id: msg.id, result: { result: { value: 1 } } })
+          return
+        }
+        localWs.send({ id: msg.id, result: {} })
+      })
+    })
+    await new Promise(resolve => localCdp.listen(0, '127.0.0.1', resolve))
+    fs.writeFileSync(portFile, `${localCdp.address().port}\n/devtools/browser/test\n`)
+
+    const localInj = createSupplierInjector({
+      getCatalog: () => [{ id: 'mock', name: 'Mock', protocol: 'openai', baseUrl: `http://127.0.0.1:${provPort}/v1`, apiKey: secretKey, models: ['m1'] }],
+      portFile,
+      mixStore,
+      activeWorkspaceStore: path.join(tmp, 'ws.json'),
+      activeConversationStore: path.join(tmp, 'conv.json'),
+      hostConfigPath: path.join(tmp, 'host-cfg.json'),
+      healthStore: path.join(tmp, 'health.json'),
+      historyDir: path.join(tmp, 'history'),
+      uiStatePath: path.join(tmp, 'ui-state.json'),
+      sessionsDir: path.join(tmp, 'sessions'),
+      auditLog: path.join(tmp, 'audit.jsonl'),
+      pollIntervalMs: 50,
+      log: () => {},
+    })
+
+    try {
+      const waitEnd = Date.now() + 3000
+      while (!localWs && Date.now() < waitEnd) await new Promise(r => setTimeout(r, 20))
+      assert.ok(localWs)
+      await new Promise(r => setTimeout(r, 60))
+
+      localWs.send({
+        method: 'Runtime.bindingCalled',
+        params: {
+          name: '__agySupplierBridge',
+          payload: JSON.stringify({
+            type: 'complete',
+            requestId: 'req_noclip',
+            conversationId: 'conv_noclip',
+            ref: 'mock::m1',
+            cwd: workspace,
+            toolsMode: 'full',
+            messages: [{ role: 'user', content: 'run long output check' }],
+          }),
+        },
+      })
+
+      const deadline = Date.now() + 5000
+      let completeExpr = ''
+      while (Date.now() < deadline) {
+        completeExpr = events.find(e => e.includes('__agySupplierHost?.complete("req_noclip"')) || ''
+        if (completeExpr) break
+        await new Promise(r => setTimeout(r, 25))
+      }
+      assert.ok(completeExpr, 'expected complete event')
+      assert.ok(seenToolOutput.length > 2500, `expected >2500 chars tool output (not 1000-char clipped), got ${seenToolOutput.length}`)
+      assert.ok(seenToolOutput.includes('TAIL_MARKER'), 'tail marker must not be silently truncated')
+      assert.equal(seenToolOutput.includes(secretKey), false, 'API key must still be redacted')
+      assert.ok(seenToolOutput.includes('[REDACTED]'), 'redaction placeholder must be present')
+    } finally {
       localInj.stop()
       localCdp.close()
       mockProv.close()

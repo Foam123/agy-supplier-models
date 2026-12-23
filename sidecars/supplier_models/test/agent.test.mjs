@@ -23,7 +23,7 @@ import {
   saveLiveAskRecord,
 } from '../agent.mjs'
 import { runGit } from '../worktree.mjs'
-import { buildSafeEnv, checkCommandPolicy, createToolExecutor, normalizeToolArgs, resolveSafePath } from '../agent_tools.mjs'
+import { buildSafeEnv, checkCommandPolicy, createToolExecutor, isSensitivePath, normalizeToolArgs, resolveSafePath } from '../agent_tools.mjs'
 import { loadActiveWorkspace, readHostPermissions, resolveEffectivePermissions, saveActiveWorkspace, saveMixConfig } from '../mix_settings.mjs'
 import { formatFetchError, resolveModelRef } from '../provider.mjs'
 
@@ -510,6 +510,40 @@ describe('agent_tools.mjs path sandboxing and permission modes', () => {
     assert.doesNotMatch(emptyCmd.summary, /安全策略拦截/)
 
     fs.rmSync(tmp, { recursive: true, force: true })
+  })
+
+  it('allows read-only access to non-sensitive plugin_data (e.g. cad spills) & skill/rule docs while blocking writes and credentials, and marks truncated command output', async () => {
+    const cadSpill = 'C:\\Users\\dev\\.gemini\\antigravity\\plugin_data\\cad\\sessions\\default\\tool_outputs\\gemcad_setup.json'
+    const cadSecret = 'C:\\Users\\dev\\.gemini\\antigravity\\plugin_data\\cad\\oauth_token.json'
+    const supCfg = 'C:\\Users\\dev\\.gemini\\antigravity\\plugin_data\\agy-supplier-models\\config.json'
+    const skillDoc = 'C:\\Users\\dev\\.gemini\\config\\plugins\\chrome-devtools-plugin\\skills\\cookie-debugging\\SKILL.md'
+    const ruleDoc = 'C:\\Users\\dev\\.gemini\\config\\plugins\\cad\\rules\\AGENTS.md'
+    const hostCfg = 'C:\\Users\\dev\\.gemini\\config\\config.json'
+
+    assert.equal(isSensitivePath(cadSpill, { access: 'read' }), false)
+    assert.equal(isSensitivePath(cadSpill, { access: 'write' }), true)
+    assert.equal(isSensitivePath(skillDoc, { access: 'read' }), false)
+    assert.equal(isSensitivePath(skillDoc, { access: 'write' }), true)
+    assert.equal(isSensitivePath(ruleDoc, { access: 'read' }), false)
+    assert.equal(isSensitivePath(ruleDoc, { access: 'write' }), true)
+
+    assert.equal(isSensitivePath(cadSecret, { access: 'read' }), true)
+    assert.equal(isSensitivePath(supCfg, { access: 'read' }), true)
+    assert.equal(isSensitivePath(hostCfg, { access: 'read' }), true)
+    assert.equal(checkCommandPolicy(`type "${cadSpill}"`).allowed, true)
+    assert.equal(checkCommandPolicy(`type "${supCfg}"`).allowed, false)
+
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-trunc-'))
+    const audit = path.join(tmp, 'audit.jsonl')
+    try {
+      const exec = createToolExecutor({ cwd: tmp, mode: 'workspace_write', allowCommands: true, auditLog: audit })
+      const longOut = await exec.execute('run_command', { command: 'node -e "process.stdout.write(\'A\'.repeat(55000))"' })
+      assert.equal(longOut.ok, true)
+      assert.ok(longOut.output.length > 48 * 1024, 'expected full 48KB command budget before truncation marker')
+      assert.match(longOut.output, /\[truncated command output at 49152 chars; original length: \d+ chars\]/)
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true })
+    }
   })
 })
 

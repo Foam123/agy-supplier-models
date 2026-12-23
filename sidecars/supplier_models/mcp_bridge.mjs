@@ -9,7 +9,7 @@ const DEFAULT_CALL_TIMEOUT_MS = 120_000
 const MAX_CALL_TIMEOUT_MS = 900_000
 const MIN_CALL_TIMEOUT_MS = 5_000
 const DEFAULT_IDLE_TIMEOUT_MS = 15 * 60 * 1000
-const MAX_MCP_OUTPUT_CHARS = 48 * 1024
+const MAX_MCP_OUTPUT_CHARS = 64 * 1024
 
 // Hard block self and external-agent recursion by default.
 const BLOCKED_PLUGINS = new Set(['agy-supplier-models'])
@@ -584,7 +584,7 @@ export function createMcpBridge({
     const wanted = [
       ...(tool ? [String(tool).trim()] : []),
       ...(Array.isArray(tools) ? tools.map(x => String(x || '').trim()) : []),
-    ].filter(Boolean).slice(0, 5)
+    ].filter(Boolean).slice(0, 10)
     if (!wanted.length) {
       throw new Error('请至少指定一个工具名（tool 或 tools）')
     }
