@@ -1084,6 +1084,7 @@
       .agy-sup-wo-sub{font-size:11px;line-height:15px;color:var(--muted-foreground,#52525b);white-space:nowrap;flex:none;font-variant-numeric:tabular-nums}
       .agy-sup-w-dot{width:7px;height:7px;border-radius:50%;flex:none;background:#71717a}
       .agy-sup-w-dot[data-status="running"]{background:#d97706;animation:agySupplierPulse 1.3s ease-in-out infinite}
+      .agy-sup-w-dot[data-status="waiting_advisor"]{background:#2563eb;animation:agySupplierPulse 1.6s ease-in-out infinite}
       .agy-sup-w-dot[data-status="completed"]{background:#16a34a}
       .agy-sup-w-dot[data-status="error"],.agy-sup-w-dot[data-status="cancelled"],.agy-sup-w-dot[data-status="interrupted"]{background:#dc2626}
       [data-agy-supplier-worker-pill]{position:fixed;right:18px;bottom:18px;z-index:2147483625;display:inline-flex;align-items:center;gap:6px;padding:0;border-radius:999px;border:1px solid var(--border,color-mix(in srgb,var(--foreground,#888) 22%,transparent));background:var(--card,var(--popover,#fff));color:var(--foreground,#111);box-shadow:0 6px 20px rgba(0,0,0,.16);font-family:"Segoe UI","Microsoft YaHei UI",-apple-system,BlinkMacSystemFont,sans-serif;font-size:12px;line-height:17px}
@@ -4246,6 +4247,7 @@
 
   function workerStatusText(status) {
     if (status === 'running') return t("运行中")
+    if (status === 'waiting_advisor') return t("待答复")
     if (status === 'completed') return t("已完成")
     if (status === 'cancelled') return t("已取消")
     if (status === 'interrupted') return t("已中断")
@@ -4791,8 +4793,8 @@
       Boolean(state.mixConfig?.autoOpenWorkerDrawer),
       curConvId,
       allList.length,
-      list.map(s => [s.sessionId, s.status, s.role, s.ref, s.reasoningEffort, s.currentTurn, s.livePhase, s.metrics?.tokPerSec, s.metrics?.contextPct]),
-      det ? [det.status, det.kind, det.currentTurn, det.maxTurns, det.updatedAt, det.live, det.metrics, det.conversation?.length, det.toolTrace?.length, det.fileDiffs?.length, det.lastAnswer?.length, det.lastError, det.worktree?.status, det.filesModified?.length] : null,
+      list.map(s => [s.sessionId, s.status, s.role, s.ref, s.reasoningEffort, s.currentTurn, s.livePhase, s.metrics?.tokPerSec, s.metrics?.contextPct, s.advisorUses]),
+      det ? [det.status, det.kind, det.currentTurn, det.maxTurns, det.updatedAt, det.live, det.metrics, det.conversation?.length, det.toolTrace?.length, det.fileDiffs?.length, det.lastAnswer?.length, det.lastError, det.worktree?.status, det.filesModified?.length, det.advisorUses, det.advisorRequest?.requestedAt] : null,
       patchPreview ? [patchPreview.ok, patchPreview.conflict, patchPreview.stat, patchPreview.patchPreview?.length, patchPreview.error] : null,
     ])
     let drawer = document.querySelector('[data-agy-supplier-worker-drawer]')
@@ -5022,7 +5024,7 @@
     // Meta bar + metrics + body (rebuilt only when active worker detail or patch preview changes)
     const contentSig = JSON.stringify([
       state.workerActiveId,
-      det ? [det.sessionId, det.status, det.kind, det.ref, det.role, det.reasoningEffort, det.fallbackFrom, det.currentTurn, det.maxTurns, det.mode, det.createdAt, det.updatedAt, det.live, det.metrics, det.conversation?.length, det.toolTrace?.length, det.fileDiffs?.length, det.lastAnswer?.length, det.lastError, det.guardrailWarnings?.length, det.worktree?.status, det.filesModified?.length] : null,
+      det ? [det.sessionId, det.status, det.kind, det.ref, det.role, det.reasoningEffort, det.fallbackFrom, det.currentTurn, det.maxTurns, det.mode, det.createdAt, det.updatedAt, det.live, det.metrics, det.conversation?.length, det.toolTrace?.length, det.fileDiffs?.length, det.lastAnswer?.length, det.lastError, det.guardrailWarnings?.length, det.worktree?.status, det.filesModified?.length, det.advisorUses, det.advisorRequest?.requestedAt] : null,
       patchPreview ? [patchPreview.ok, patchPreview.conflict, patchPreview.stat, patchPreview.patchPreview?.length, patchPreview.error] : null,
     ])
     let body = null
@@ -5103,6 +5105,9 @@
         if (m && (m.inputTokens > 0 || m.outputTokens > 0)) {
           const totTone = (Number(m.inputTokens) || 0) >= 20_000_000 ? 'warn' : ''
           addChip(`累计 ${formatWorkerTokCount(m.inputTokens)}入/${formatWorkerTokCount(m.outputTokens)}出`, totTone, `累计输入 ${m.inputTokens || 0} · 累计输出 ${m.outputTokens || 0}`)
+        }
+        if (det.advisorRef && det.advisorUses > 0) {
+          addChip(`顾问 ${det.advisorUses}/${det.advisorMaxUses || 3}`, '', `顾问模型：${shortWorkerModel(det.advisorRef)}`)
         }
         contentFrag.push(mBar)
       }
@@ -5286,6 +5291,18 @@
         body.appendChild(wrap)
       }
 
+      if (det.status === 'waiting_advisor' && det.advisorRequest?.question) {
+        const req = det.advisorRequest
+        const advBanner = document.createElement('div')
+        advBanner.className = 'agy-sup-w-banner'
+        advBanner.setAttribute('data-tone', 'warn')
+        advBanner.setAttribute('data-agy-supplier-advisor-request', 'true')
+        const optText = Array.isArray(req.options) && req.options.length
+          ? `\n备选方案：${req.options.map((o, idx) => `${idx + 1}) ${o}`).join(' · ')}`
+          : ''
+        advBanner.textContent = `🙋 子代理向主代理求助（等待答复，也可在下方输入框直接回复唤醒）：\n${req.question}${optText}`
+        body.appendChild(advBanner)
+      }
       if (det.guardrailWarnings?.length) {
         const w = document.createElement('div')
         w.className = 'agy-sup-w-banner'

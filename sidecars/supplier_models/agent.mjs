@@ -14,7 +14,7 @@ import {
   resolveEffectivePermissions,
   resolveWorkspaceForConversation,
 } from './mix_settings.mjs'
-import { computeCompactionBudget, inferContextWindow, loadCatalog, redactText, resolveModelRef, streamTurnWithTools } from './provider.mjs'
+import { computeCompactionBudget, inferContextWindow, loadCatalog, redactText, resolveModelRef, streamCompletion, streamTurnWithTools } from './provider.mjs'
 import { applyWorktreeChanges, createIsolatedWorktree, isTransientArtifactPath, removeIsolatedWorktree, runGit } from './worktree.mjs'
 
 export const ESCALATION_PROTOCOL_SUFFIX = [
@@ -37,6 +37,7 @@ export const REVIEW_PROTOCOL_RUBRIC = [
 export const AUTO_CONTINUE_PROMPT = '刚才上游流式连接中断（可能是单次输出过长触发网关截断）。请基于当前会话已保存的上下文接着上一步继续完成剩余任务；若需写入体积较大的文件（如长 HTML/SVG/长源码），请先用 write 写入基础骨架，再用 edit 工具分 2~3 次分段补全，避免单次超长输出再次断流。'
 export const DEFAULT_AGENT_TIMEOUT_MS = 1_800_000
 export const DEFAULT_AGENT_IDLE_TIMEOUT_MS = 180_000
+export const DEFAULT_ADVISOR_MAX_USES = 3
 const MAX_AUTO_CONTINUES = 3
 const DEFAULT_RETRY_BACKOFFS_MS = Object.freeze([2500, 6000, 12000])
 
@@ -463,6 +464,13 @@ function persistSession(session, sessionsDir = defaultSessionsDir()) {
       filesModified: mergedFilesModified(session),
       fileDiffs: mergedFileDiffs(session),
       ...(Array.isArray(session.guardrailWarnings) && session.guardrailWarnings.length ? { guardrailWarnings: session.guardrailWarnings } : {}),
+      ...(session.advisorRef ? { advisorRef: session.advisorRef } : {}),
+      ...(session.advisorReasoning ? { advisorReasoning: session.advisorReasoning } : {}),
+      ...(typeof session.advisorMaxUses === 'number' ? { advisorMaxUses: session.advisorMaxUses } : {}),
+      ...(session.advisorUses > 0 ? { advisorUses: session.advisorUses } : {}),
+      ...(session.enableAskMain === false ? { enableAskMain: false } : {}),
+      ...(session.advisorRequest ? { advisorRequest: session.advisorRequest } : {}),
+      ...(Array.isArray(session.advisorHistory) && session.advisorHistory.length ? { advisorHistory: session.advisorHistory.slice(-12) } : {}),
       status: session.status,
       ...(session.status === 'running' ? { ownerPid: process.pid } : {}),
       currentTurn: session.currentTurn || 0,
@@ -578,6 +586,13 @@ function hydrateSession(sessionId, { sessionsDir = defaultSessionsDir(), provide
     persistedFilesModified: Array.isArray(raw.filesModified) ? raw.filesModified : [],
     persistedFileDiffs: Array.isArray(raw.fileDiffs) ? raw.fileDiffs : [],
     guardrailWarnings: Array.isArray(raw.guardrailWarnings) ? raw.guardrailWarnings : [],
+    advisorRef: String(raw.advisorRef || ''),
+    advisorReasoning: String(raw.advisorReasoning || ''),
+    advisorMaxUses: Number.isFinite(Number(raw.advisorMaxUses)) ? Math.max(0, Math.min(10, Math.floor(Number(raw.advisorMaxUses)))) : DEFAULT_ADVISOR_MAX_USES,
+    advisorUses: Math.max(0, Math.floor(Number(raw.advisorUses) || 0)),
+    enableAskMain: raw.enableAskMain !== false,
+    advisorRequest: raw.advisorRequest && typeof raw.advisorRequest === 'object' ? raw.advisorRequest : null,
+    advisorHistory: Array.isArray(raw.advisorHistory) ? raw.advisorHistory.slice(-12) : [],
     status: raw.status || 'completed',
     currentTurn: Number(raw.currentTurn) || 0,
     maxTurns: Number(raw.maxTurns) || 30,
@@ -594,7 +609,102 @@ function hydrateSession(sessionId, { sessionsDir = defaultSessionsDir(), provide
   return session
 }
 
-function buildDefaultSystem({ cwd, hasWorkspace, mode, allowCommands, allowWeb, allowExternalPaths = false, mcpServers = [], role = '', isolated = false }) {
+function resolveAdvisorConfig({
+  advisorRef,
+  advisorReasoning = '',
+  advisorMaxUses,
+  enableAskMain = true,
+  selfRef = '',
+  mixCfg = {},
+  providers = [],
+} = {}) {
+  const effectiveEnableAskMain = enableAskMain !== false
+  const clampedMaxUses = advisorMaxUses === undefined || advisorMaxUses === null || advisorMaxUses === ''
+    ? DEFAULT_ADVISOR_MAX_USES
+    : Math.max(0, Math.min(10, Math.floor(Number(advisorMaxUses) || 0)))
+
+  let rawQuery = ''
+  if (advisorRef === false || advisorRef === '') {
+    rawQuery = ''
+  } else if (advisorRef !== undefined && advisorRef !== null) {
+    const s = String(advisorRef).trim()
+    rawQuery = /^(?:none|off|false|disabled)$/i.test(s) ? '' : s
+  } else {
+    const roles = mixCfg?.teamworkRoles && typeof mixCfg.teamworkRoles === 'object' ? mixCfg.teamworkRoles : {}
+    rawQuery = String(roles['顾问'] || roles.advisor || roles.Advisor || '').trim()
+  }
+
+  let resolvedAdvisorRef = ''
+  if (rawQuery && clampedMaxUses > 0 && Array.isArray(providers) && providers.length > 0) {
+    try {
+      const p = resolveModelRef(rawQuery, providers)
+      const fullRef = `${p.id}::${p.model}`
+      if (fullRef !== selfRef) {
+        resolvedAdvisorRef = fullRef
+      }
+    } catch {}
+  }
+
+  return {
+    advisorRef: resolvedAdvisorRef,
+    advisorReasoning: String(advisorReasoning || '').trim(),
+    advisorMaxUses: clampedMaxUses,
+    enableAskMain: effectiveEnableAskMain,
+  }
+}
+
+function buildAdvisorToolDefinitions(session) {
+  const defs = []
+  if (session?.advisorRef && (session.advisorMaxUses ?? DEFAULT_ADVISOR_MAX_USES) > 0) {
+    const shortAdv = String(session.advisorRef).split('::').pop()
+    defs.push({
+      name: 'ask_advisor',
+      description: `Consult the stronger advisor model (${shortAdv}) for strategic guidance without modifying files. Use sparingly (max ${session.advisorMaxUses} uses per task) ONLY for: (1) hard-to-reverse architectural/design decisions, (2) breaking out of a debugging/logic loop after 2 failed attempts, or (3) a focused pre-completion review. Pass concise question and relevant code/error context.`,
+      parameters: {
+        type: 'object',
+        properties: {
+          question: { type: 'string', description: 'Clear, specific technical question or decision you need advice on.' },
+          context: { type: 'string', description: 'Concise supporting context: key file paths, code snippets, error output, and what you already tried.' },
+          category: { type: 'string', enum: ['architecture', 'debugging', 'review', 'decision'], description: 'Type of consultation.' },
+        },
+        required: ['question'],
+      },
+    })
+  }
+  if (session?.enableAskMain !== false) {
+    defs.push({
+      name: 'ask_main_agent',
+      description: 'Pause your execution loop (status: waiting_advisor) and escalate directly to the main orchestrator agent when you hit a hard blocker, requirement ambiguity, destructive/irreversible choice, or an issue the advisor could not resolve. Your full context is preserved; the main agent will reply and resume you.',
+      parameters: {
+        type: 'object',
+        properties: {
+          question: { type: 'string', description: 'Exact question or blocker for the main agent.' },
+          context: { type: 'string', description: 'Relevant evidence (file paths, line numbers, verified facts, failed attempts).' },
+          options: { type: 'array', items: { type: 'string' }, description: 'Optional candidate options when asking the main agent to choose.' },
+          urgency: { type: 'string', enum: ['decision', 'blocker', 'ambiguity'], description: 'Reason for escalating to the main agent.' },
+        },
+        required: ['question'],
+      },
+    })
+  }
+  return defs
+}
+
+function formatMainAgentRequestBanner(req) {
+  if (!req || typeof req !== 'object') return '[等待主代理答复]'
+  const lines = [
+    `[等待主代理答复${req.urgency ? ` · ${req.urgency}` : ''}]`,
+    `问题：${req.question || ''}`,
+  ]
+  if (req.context) lines.push(`背景与证据：${String(req.context).slice(0, 1200)}`)
+  if (Array.isArray(req.options) && req.options.length) {
+    lines.push('备选方案：')
+    req.options.forEach((opt, i) => lines.push(`${i + 1}. ${opt}`))
+  }
+  return lines.join('\n')
+}
+
+function buildDefaultSystem({ cwd, hasWorkspace, mode, allowCommands, allowWeb, allowExternalPaths = false, mcpServers = [], role = '', isolated = false, advisorRef = '', advisorMaxUses = DEFAULT_ADVISOR_MAX_USES, enableAskMain = true }) {
   const lines = []
   if (role) {
     lines.push(`Assigned role: ${role}.`)
@@ -629,6 +739,13 @@ function buildDefaultSystem({ cwd, hasWorkspace, mode, allowCommands, allowWeb, 
   }
   lines.push('Use the provided tools directly instead of guessing. Never fabricate file paths, webpage contents, or command output.')
   lines.push('When finished, respond concisely with concrete findings, changes made, and verification evidence.')
+  if (advisorRef && advisorMaxUses > 0) {
+    const shortAdv = String(advisorRef).split('::').pop()
+    lines.push(`You have an \`ask_advisor\` tool backed by a stronger advisor model (${shortAdv}, max ${advisorMaxUses} uses). Consult it ONLY at high-leverage moments: before hard-to-reverse architectural changes, when stuck on the same error/logic after 2 attempts, or for a final review before completing complex work. Never waste advisor calls on trivial lookups.`)
+  }
+  if (enableAskMain !== false) {
+    lines.push('If you hit requirement ambiguity, a destructive/irreversible choice, or a hard blocker that you (and the advisor, if available) cannot resolve, call `ask_main_agent` to pause cleanly with your full context preserved and let the main agent answer and resume you.')
+  }
   if (hasWorkspace && mode === 'workspace_write') {
     lines.push(ESCALATION_PROTOCOL_SUFFIX)
   }
@@ -1026,7 +1143,130 @@ async function executeLoop(session, {
     }
     const t0 = Date.now()
     emitActivity(true)
-    const result = await session.executor.execute(tc.name, tc.arguments)
+    let result
+    if (tc.name === 'ask_advisor') {
+      const args = tc.arguments && typeof tc.arguments === 'object' ? tc.arguments : {}
+      const question = String(args.question || '').trim()
+      const ctxText = String(args.context || '').trim().slice(0, 16_000)
+      const category = String(args.category || '').trim()
+      const maxUses = Number.isFinite(Number(session.advisorMaxUses)) ? session.advisorMaxUses : DEFAULT_ADVISOR_MAX_USES
+      const used = Number(session.advisorUses) || 0
+      if (!session.advisorRef || maxUses <= 0) {
+        result = { ok: false, summary: '未配置顾问模型', output: 'Error: 当前子代理未启用第三方顾问模型。' }
+      } else if (!question) {
+        result = { ok: false, summary: '缺少问题', output: 'Error: ask_advisor 需要提供具体的 question。' }
+      } else if (used >= maxUses) {
+        result = {
+          ok: false,
+          summary: `顾问额度已用完 (${used}/${maxUses})`,
+          output: `本任务顾问咨询次数已用完（已用 ${used}/${maxUses} 次）。请基于已有证据自行完成，或仅在遇到必须由主代理拍板的硬阻塞/需求歧义时调用 ask_main_agent。`,
+        }
+      } else {
+        const recentTrace = (session.toolTrace || []).slice(-10)
+          .map(tr => `T${tr.turn} ${tr.tool}(${tr.ok ? 'ok' : 'err'}): ${String(tr.summary || '').slice(0, 100)}`)
+          .join('\n')
+        const advisorPrompt = [
+          `[执行子代理角色] ${session.role || session.ref} (${session.mode})`,
+          session.cwd ? `[工作区] ${session.cwd}` : '',
+          session.initialTask ? `[原始任务摘要]\n${String(session.initialTask).slice(0, 1500)}` : '',
+          recentTrace ? `[子代理近期工具轨迹]\n${recentTrace}` : '',
+          category ? `[咨询类别] ${category}` : '',
+          `[子代理提问]\n${question}`,
+          ctxText ? `[子代理补充上下文]\n${ctxText}` : '',
+        ].filter(Boolean).join('\n\n')
+        const advisorSystem = [
+          '你是资深技术顾问（Advisor），负责在执行子代理遇到架构决策、排障卡壳或最终复核时提供高密度、直接可执行的专家建议。',
+          '要求：不要寒暄，不要重复背景，直接给出：1) 核心判断/根因；2) 具体可执行方案或修复步骤；3) 关键风险与验证点（控制在 150–450 字内，直击要害）。',
+        ].join('\n')
+        const runAdvisorOnce = async targetRef => {
+          const startedAdv = Date.now()
+          const advice = await streamCompletion({
+            ref: targetRef,
+            messages: [{ role: 'user', content: advisorPrompt }],
+            system: advisorSystem,
+            reasoning: session.advisorReasoning || 'high',
+            signal: controller.signal,
+            providers,
+            onDelta: () => emitActivity(),
+            onReasoning: () => emitActivity(),
+          })
+          recordSuccess(targetRef, Date.now() - startedAdv, healthStore)
+          return { advice: String(advice || '').trim(), usedRef: targetRef, ms: Date.now() - startedAdv }
+        }
+        try {
+          let advOut
+          try {
+            advOut = await runAdvisorOnce(session.advisorRef)
+          } catch (advErr) {
+            const errMsg = redactText(advErr?.message || advErr, providers)
+            recordFailure(session.advisorRef, errMsg, healthStore)
+            if (!controller.signal.aborted && isAgentFallbackEligible(errMsg)) {
+              const fb = pickFallbackModel(session.advisorRef, providers, {
+                excludeRefs: new Set([session.ref, session.advisorRef]),
+                storePath: healthStore,
+              })
+              if (fb?.ref) {
+                advOut = await runAdvisorOnce(fb.ref)
+              } else {
+                throw advErr
+              }
+            } else {
+              throw advErr
+            }
+          }
+          session.advisorUses = used + 1
+          const shortAdv = String(advOut.usedRef).split('::').pop()
+          if (!Array.isArray(session.advisorHistory)) session.advisorHistory = []
+          session.advisorHistory.push({
+            turn,
+            advisorRef: advOut.usedRef,
+            category: category || 'general',
+            question: question.slice(0, 600),
+            advice: advOut.advice.slice(0, 2000),
+            ms: advOut.ms,
+            ok: true,
+          })
+          if (session.advisorHistory.length > 12) session.advisorHistory = session.advisorHistory.slice(-12)
+          result = {
+            ok: true,
+            summary: `顾问已答复 (${session.advisorUses}/${maxUses} · ${shortAdv})`,
+            output: `[顾问建议 · ${shortAdv} · 第 ${session.advisorUses}/${maxUses} 次]\n${advOut.advice || '（顾问未返回正文）'}`,
+          }
+        } catch (advFatal) {
+          const msg = redactText(advFatal?.message || advFatal, providers)
+          result = {
+            ok: false,
+            summary: `顾问调用失败`,
+            output: `Error: 顾问模型调用失败（${msg}）。请自行继续排查，或如遇硬阻塞可调用 ask_main_agent 求助主代理。`,
+          }
+        }
+      }
+    } else if (tc.name === 'ask_main_agent') {
+      const args = tc.arguments && typeof tc.arguments === 'object' ? tc.arguments : {}
+      const question = String(args.question || '').trim()
+      if (session.enableAskMain === false) {
+        result = { ok: false, summary: '未启用主代理求助', output: 'Error: 当前子代理已禁用 ask_main_agent。' }
+      } else if (!question) {
+        result = { ok: false, summary: '缺少问题', output: 'Error: ask_main_agent 需要提供具体的 question。' }
+      } else {
+        const options = Array.isArray(args.options) ? args.options.map(x => String(x || '').trim()).filter(Boolean).slice(0, 6) : []
+        pendingMainAgentRequest = {
+          turn,
+          question: question.slice(0, 2000),
+          ...(args.context ? { context: String(args.context).trim().slice(0, 6000) } : {}),
+          ...(options.length ? { options } : {}),
+          urgency: ['decision', 'blocker', 'ambiguity'].includes(String(args.urgency || '')) ? String(args.urgency) : 'blocker',
+          requestedAt: Date.now(),
+        }
+        result = {
+          ok: true,
+          summary: '已挂起等待主代理答复',
+          output: '已将求助请求提交给主代理并暂停当前执行循环，保留全部上下文，等待主代理答复后恢复。',
+        }
+      }
+    } else {
+      result = await session.executor.execute(tc.name, tc.arguments)
+    }
     const elapsedMs = Date.now() - t0
     emitActivity(true)
     if (activeSlot) {
@@ -1049,6 +1289,7 @@ async function executeLoop(session, {
     }
   }
 
+  let pendingMainAgentRequest = null
   try {
     const loopLimit = disableTools ? 1 : turnLimit
     for (let turn = 1; (!disableTools && isUnlimited()) || turn <= loopLimit; turn++) {
@@ -1105,7 +1346,7 @@ async function executeLoop(session, {
             messages: session.protocolMessages,
             system: turnSystem,
             reasoning: session.reasoning,
-            tools: disableTools ? [] : session.executor.definitions,
+            tools: disableTools ? [] : [...session.executor.definitions, ...buildAdvisorToolDefinitions(session)],
             signal: controller.signal,
             idleTimeoutMs: effectiveIdleMs > 0 ? Math.min(effectiveIdleMs, deadlineMs) : Math.min(240_000, deadlineMs),
             providers,
@@ -1310,6 +1551,35 @@ async function executeLoop(session, {
         onProgress?.({ progress: turn, total: isUnlimited() ? turn : turnLimit, message: `第 ${turnLabel(turn)} 轮：完成 ${tc.name} (${entry.summary})` })
       }
       appendToolRoundToProtocol(session.protocol, session.protocolMessages, res, toolResults)
+      if (pendingMainAgentRequest) {
+        const banner = formatMainAgentRequestBanner(pendingMainAgentRequest)
+        session.status = 'waiting_advisor'
+        session.advisorRequest = pendingMainAgentRequest
+        session.live = null
+        session.lastAnswer = banner
+        flushLivePersist()
+        const fullReasoning = reasoningParts.join('\n\n')
+        return {
+          sessionId: session.id,
+          ...(session.role ? { role: session.role } : {}),
+          ref: session.ref,
+          ...(session.fallbackFrom ? { fallbackFrom: session.fallbackFrom } : {}),
+          status: 'waiting_advisor',
+          advisorRequest: pendingMainAgentRequest,
+          ...(session.advisorRef ? { advisorRef: session.advisorRef, advisorUses: session.advisorUses || 0, advisorMaxUses: session.advisorMaxUses ?? DEFAULT_ADVISOR_MAX_USES } : {}),
+          answer: banner,
+          ...(includeReasoning ? { reasoning: fullReasoning } : {}),
+          reasoningChars: fullReasoning.length,
+          turns: turnsUsed,
+          filesModified: mergedFilesModified(session),
+          fileDiffs: mergedFileDiffs(session),
+          toolTrace: session.toolTrace,
+          ...(session.metrics ? { metrics: session.metrics } : {}),
+          ...(session.guardrailWarnings?.length ? { guardrailWarnings: session.guardrailWarnings } : {}),
+          ...(session.worktree ? { isolated: true, worktreePath: session.worktree.worktreePath, worktreeStatus: session.worktree.status } : {}),
+          ms: Date.now() - startedAt,
+        }
+      }
       const sig = JSON.stringify(toolResults.map((r, i) => [r.name, res.toolCalls[i]?.arguments || {}, r.ok, String(r.output || '').slice(0, 300)]))
       if (sig === lastToolSig) repeatToolCount++
       else { lastToolSig = sig; repeatToolCount = 1 }
@@ -1491,6 +1761,10 @@ export async function createAgentSession({
   reasoning = '',
   system = '',
   maxTurns,
+  advisorRef,
+  advisorReasoning = '',
+  advisorMaxUses,
+  enableAskMain = true,
   sessionId,
   conversationId,
   providers = loadCatalog(),
@@ -1571,6 +1845,15 @@ export async function createAgentSession({
       || (requestedCwd ? resolveConversationForWorkspace(requestedCwd, defaultActiveBindingsPath()) : '')
       || loadActiveConversation(),
   )
+  const advisorCfg = resolveAdvisorConfig({
+    advisorRef,
+    advisorReasoning,
+    advisorMaxUses,
+    enableAskMain,
+    selfRef: resolvedRef,
+    mixCfg,
+    providers,
+  })
   const session = {
     id,
     ref: resolvedRef,
@@ -1588,7 +1871,21 @@ export async function createAgentSession({
     allowExternalPaths: executor.allowExternalPaths,
     mcpServers: executor.mcpServers.map(s => s.id),
     reasoning: effectiveReasoning,
-    system: String(system || '').trim() || buildDefaultSystem({ ...executor, role: cleanRole, isolated: Boolean(worktree) }),
+    advisorRef: advisorCfg.advisorRef,
+    advisorReasoning: advisorCfg.advisorReasoning,
+    advisorMaxUses: advisorCfg.advisorMaxUses,
+    advisorUses: 0,
+    enableAskMain: advisorCfg.enableAskMain,
+    advisorRequest: null,
+    advisorHistory: [],
+    system: String(system || '').trim() || buildDefaultSystem({
+      ...executor,
+      role: cleanRole,
+      isolated: Boolean(worktree),
+      advisorRef: advisorCfg.advisorRef,
+      advisorMaxUses: advisorCfg.advisorMaxUses,
+      enableAskMain: advisorCfg.enableAskMain,
+    }),
     executor,
     protocolMessages: [],
     turnReasonings: [],
@@ -1629,6 +1926,10 @@ export async function runSupplierAgent({
   reasoning = '',
   system = '',
   maxTurns,
+  advisorRef,
+  advisorReasoning = '',
+  advisorMaxUses,
+  enableAskMain = true,
   timeoutMs = DEFAULT_AGENT_TIMEOUT_MS,
   idleTimeoutMs = DEFAULT_AGENT_IDLE_TIMEOUT_MS,
   softWrapReserveMs,
@@ -1662,6 +1963,10 @@ export async function runSupplierAgent({
     reasoning,
     system,
     maxTurns,
+    advisorRef,
+    advisorReasoning,
+    advisorMaxUses,
+    enableAskMain,
     sessionId,
     conversationId,
     providers,
@@ -1712,6 +2017,10 @@ export async function startSupplierAgent({
   reasoning = '',
   system = '',
   maxTurns,
+  advisorRef,
+  advisorReasoning = '',
+  advisorMaxUses,
+  enableAskMain = true,
   timeoutMs = DEFAULT_AGENT_TIMEOUT_MS,
   idleTimeoutMs = DEFAULT_AGENT_IDLE_TIMEOUT_MS,
   softWrapReserveMs,
@@ -1742,6 +2051,10 @@ export async function startSupplierAgent({
     reasoning,
     system,
     maxTurns,
+    advisorRef,
+    advisorReasoning,
+    advisorMaxUses,
+    enableAskMain,
     sessionId,
     conversationId,
     providers,
@@ -1778,6 +2091,8 @@ export async function startSupplierAgent({
     cwd: session.cwd,
     mode: session.mode,
     allowExternalPaths: session.allowExternalPaths,
+    ...(session.advisorRef ? { advisorRef: session.advisorRef, advisorMaxUses: session.advisorMaxUses } : {}),
+    enableAskMain: session.enableAskMain !== false,
     ...(session.mcpServers?.length ? { mcpServers: session.mcpServers } : {}),
     isolated: Boolean(session.worktree),
     ...(session.worktree ? {
@@ -2020,6 +2335,8 @@ export async function waitSupplierAgents({
       fileDiffs: s.fileDiffs,
       ...(s.metrics ? { metrics: s.metrics } : {}),
       ...(s.guardrailWarnings?.length ? { guardrailWarnings: s.guardrailWarnings } : {}),
+      ...(s.advisorRef ? { advisorRef: s.advisorRef, advisorUses: s.advisorUses || 0, advisorMaxUses: s.advisorMaxUses ?? DEFAULT_ADVISOR_MAX_USES } : {}),
+      ...(s.advisorRequest ? { advisorRequest: s.advisorRequest } : {}),
       ...(s.lastError ? { lastError: s.lastError } : {}),
       isolated: Boolean(s.worktree),
       ...(s.worktree ? { worktreeStatus: s.worktree.status || '', worktreePath: s.worktree.worktreePath || '' } : {}),
@@ -2027,11 +2344,13 @@ export async function waitSupplierAgents({
   })
 
   const stillRunningIds = results.filter(r => r.status === 'running').map(r => r.sessionId)
+  const waitingAdvisorIds = results.filter(r => r.status === 'waiting_advisor').map(r => r.sessionId)
   const settledCount = results.filter(r => r.status !== 'running').length
   return {
     completedAll: stillRunningIds.length === 0,
     timedOut: waitAll ? stillRunningIds.length > 0 : (stillRunningIds.length > 0 && settledCount === 0),
     stillRunningIds,
+    ...(waitingAdvisorIds.length ? { waitingAdvisorIds } : {}),
     results,
   }
 }
@@ -2215,6 +2534,7 @@ export async function continueSupplierAgent({
   if (!text) throw new Error('prompt 不能为空')
   appendUserMessageToProtocol(session.protocol, session.protocolMessages, text)
   session.lastError = ''
+  session.advisorRequest = null
   const controller = new AbortController()
   const promise = executeLoop(session, {
     maxTurns,
@@ -2453,6 +2773,9 @@ export function getAgentSession(sessionId, { sessionsDir = defaultSessionsDir(),
       filesModified: mergedFilesModified(mem),
       fileDiffs: mergedFileDiffs(mem),
       ...(mem.guardrailWarnings?.length ? { guardrailWarnings: mem.guardrailWarnings } : {}),
+      ...(mem.advisorRef ? { advisorRef: mem.advisorRef, advisorUses: mem.advisorUses || 0, advisorMaxUses: mem.advisorMaxUses ?? DEFAULT_ADVISOR_MAX_USES } : {}),
+      ...(mem.advisorRequest ? { advisorRequest: mem.advisorRequest } : {}),
+      ...(Array.isArray(mem.advisorHistory) && mem.advisorHistory.length ? { advisorHistory: mem.advisorHistory } : {}),
       toolTrace: mem.toolTrace,
       ...(includeConversation ? { conversation: extractConversation(mem.protocol, mem.protocolMessages, { turnReasonings: mem.turnReasonings, maxItems: maxConversationItems }) } : {}),
       worktree: mem.worktree || null,
@@ -2503,6 +2826,9 @@ export function getAgentSession(sessionId, { sessionsDir = defaultSessionsDir(),
     filesModified: Array.isArray(raw.filesModified) ? raw.filesModified : [],
     fileDiffs: Array.isArray(raw.fileDiffs) ? raw.fileDiffs : [],
     ...(Array.isArray(raw.guardrailWarnings) && raw.guardrailWarnings.length ? { guardrailWarnings: raw.guardrailWarnings } : {}),
+    ...(raw.advisorRef ? { advisorRef: String(raw.advisorRef), advisorUses: Number(raw.advisorUses) || 0, advisorMaxUses: Number.isFinite(Number(raw.advisorMaxUses)) ? Number(raw.advisorMaxUses) : DEFAULT_ADVISOR_MAX_USES } : {}),
+    ...(raw.advisorRequest && typeof raw.advisorRequest === 'object' ? { advisorRequest: raw.advisorRequest } : {}),
+    ...(Array.isArray(raw.advisorHistory) && raw.advisorHistory.length ? { advisorHistory: raw.advisorHistory } : {}),
     toolTrace: Array.isArray(raw.toolTrace) ? raw.toolTrace : [],
     ...(includeConversation ? { conversation: extractConversation(raw.protocol, raw.protocolMessages, { turnReasonings: raw.turnReasonings, maxItems: maxConversationItems }) } : {}),
     worktree: raw.worktree || null,
@@ -2533,10 +2859,11 @@ function summarizeLivePhase(live) {
 }
 
 function compareWorkerSessions(a, b) {
-  const aRun = a?.status === 'running' ? 1 : 0
-  const bRun = b?.status === 'running' ? 1 : 0
-  if (aRun !== bRun) return bRun - aRun
-  if (aRun === 1) {
+  const rank = s => (s?.status === 'running' ? 2 : (s?.status === 'waiting_advisor' ? 1 : 0))
+  const ra = rank(a)
+  const rb = rank(b)
+  if (ra !== rb) return rb - ra
+  if (ra === 2) {
     const ca = Number(a?.createdAt) || 0
     const cb = Number(b?.createdAt) || 0
     if (ca !== cb) return ca - cb
@@ -2592,7 +2919,9 @@ export function listAgentSessions({ limit = 20, sessionsDir = defaultSessionsDir
             currentTurn: Number(raw.currentTurn) || 0,
             maxTurns: Number(raw.maxTurns) || 30,
             lastTool: String(raw.lastTool || ''),
-            livePhase: raw.status === 'running' ? summarizeLivePhase(raw.live) : '',
+            livePhase: raw.status === 'running' ? summarizeLivePhase(raw.live) : (raw.status === 'waiting_advisor' ? '等待主代理答复' : ''),
+            ...(raw.advisorRef ? { advisorRef: String(raw.advisorRef), advisorUses: Number(raw.advisorUses) || 0, advisorMaxUses: Number.isFinite(Number(raw.advisorMaxUses)) ? Number(raw.advisorMaxUses) : DEFAULT_ADVISOR_MAX_USES } : {}),
+            ...(raw.status === 'waiting_advisor' && raw.advisorRequest ? { advisorRequest: { question: String(raw.advisorRequest.question || '').slice(0, 200), urgency: raw.advisorRequest.urgency || 'blocker', requestedAt: raw.advisorRequest.requestedAt || 0 } } : {}),
             metrics: raw.metrics && typeof raw.metrics === 'object' ? raw.metrics : null,
             isolated: Boolean(raw.worktree),
             worktreeStatus: effectiveWorktreeStatus(raw.worktree),
@@ -2628,7 +2957,9 @@ export function listAgentSessions({ limit = 20, sessionsDir = defaultSessionsDir
       currentTurn: s.currentTurn || 0,
       maxTurns: s.maxTurns || 30,
       lastTool: s.lastTool || '',
-      livePhase: s.status === 'running' ? summarizeLivePhase(s.live) : '',
+      livePhase: s.status === 'running' ? summarizeLivePhase(s.live) : (s.status === 'waiting_advisor' ? '等待主代理答复' : ''),
+      ...(s.advisorRef ? { advisorRef: s.advisorRef, advisorUses: s.advisorUses || 0, advisorMaxUses: s.advisorMaxUses ?? DEFAULT_ADVISOR_MAX_USES } : {}),
+      ...(s.status === 'waiting_advisor' && s.advisorRequest ? { advisorRequest: { question: String(s.advisorRequest.question || '').slice(0, 200), urgency: s.advisorRequest.urgency || 'blocker', requestedAt: s.advisorRequest.requestedAt || 0 } } : {}),
       metrics: s.metrics || null,
       isolated: Boolean(s.worktree),
       worktreeStatus: effectiveWorktreeStatus(s.worktree),
@@ -2789,7 +3120,7 @@ export function clearFinishedAgentSessions({ conversationId = '', sessionsDir = 
       const full = path.join(dir, f)
       try {
         const raw = reconcileZombieRecord(JSON.parse(readFileSync(full, 'utf8')), full)
-        if (!raw || raw.status === 'running') continue
+        if (!raw || raw.status === 'running' || raw.status === 'waiting_advisor') continue
         if (scopeCid && normalizeConversationId(raw.parentConversationId) !== scopeCid) continue
         unlinkSync(full)
         if (isMemSessions && raw.id) clearCancelFlag(dir, raw.id)
@@ -2805,7 +3136,7 @@ export function clearFinishedAgentSessions({ conversationId = '', sessionsDir = 
   cleanDir(sessionsDir, true)
   cleanDir(liveAsksDir, false)
   for (const [id, s] of [...sessions.entries()]) {
-    if (s.status === 'running' || runningTasks.has(id)) continue
+    if (s.status === 'running' || s.status === 'waiting_advisor' || runningTasks.has(id)) continue
     if (scopeCid && normalizeConversationId(s.parentConversationId) !== scopeCid) continue
     sessions.delete(id)
   }

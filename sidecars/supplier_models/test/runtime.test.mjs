@@ -2393,6 +2393,32 @@ describe('runtime.js DOM, routing, streaming, context, and UX fixes', () => {
       assert.equal(pauseBtn.disabled, true)
       assert.equal(pauseBtn.textContent, '总结中…')
       assert.ok(env.allBridgeCalls.some(m => m.type === 'pauseAndSummarizeWorker' && m.sessionId === 'sa_tok_run'))
+
+      // Waiting-advisor state displays escalation card and advisor usage badge
+      env.sandbox.__agySupplierHost.workerDetail({
+        sessionId: 'sa_tok_run',
+        ref: 'prov_a::auto/kimi-k3.2-flash',
+        role: '高级工人2号',
+        parentConversationId: 'convTok',
+        mode: 'read_only',
+        status: 'waiting_advisor',
+        currentTurn: 41,
+        maxTurns: -1,
+        advisorRef: 'prov_a::codex/gpt-6.2-sol',
+        advisorUses: 2,
+        advisorMaxUses: 3,
+        advisorRequest: { question: '请确认联锁门控是否允许旁路？', options: ['不允许', '仅测试模式允许'], urgency: 'decision', requestedAt: now + 100 },
+        metrics: { tokPerSec: 130.0, contextTokens: 670000, contextWindow: 1000000, contextPct: 67.0, inputTokens: 115000000, outputTokens: 504000 },
+        conversation: [{ role: 'user', text: '审查联锁' }],
+        createdAt: now - 60000,
+        updatedAt: now + 100,
+      }, 'sa_tok_run')
+
+      const advCard = env.doc.querySelector('[data-agy-supplier-advisor-request]')
+      assert.ok(advCard, 'drawer should render advisor escalation banner when waiting_advisor')
+      assert.match(advCard.textContent, /请确认联锁门控是否允许旁路/)
+      const chips2 = [...env.doc.querySelector('[data-agy-supplier-wd-metrics]').querySelectorAll('.agy-sup-wd-metric')].map(el => el.textContent)
+      assert.ok(chips2.some(c => c.includes('顾问 2/3')))
     } finally {
       env.cleanup()
     }

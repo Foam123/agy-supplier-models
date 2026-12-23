@@ -31,6 +31,7 @@ export const VI = {
   "供应商 / 模型": "Nhà cung cấp / Mô hình",
   "供应商模型控制台": "Bảng điều khiển mô hình nhà cung cấp",
   "停止": "Dừng",
+  "待答复": "Chờ tư vấn",
   "暂停并总结": "Tạm dừng & Tóm tắt",
   "总结中…": "Đang tóm tắt…",
   "暂停当前工具循环并保留上下文，立即基于已有证据输出阶段性总结": "Tạm dừng vòng gọi công cụ hiện tại, giữ nguyên ngữ cảnh và tổng hợp ngay báo cáo giai đoạn từ bằng chứng đã thu thập",

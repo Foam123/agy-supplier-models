@@ -31,6 +31,7 @@ export const EN = {
   "供应商 / 模型": "Providers / Models",
   "供应商模型控制台": "Supplier Models Console",
   "停止": "Stop",
+  "待答复": "Needs Advice",
   "暂停并总结": "Pause & Summarize",
   "总结中…": "Summarizing…",
   "暂停当前工具循环并保留上下文，立即基于已有证据输出阶段性总结": "Pause the active tool loop while keeping context and immediately synthesize a checkpoint summary from gathered evidence",

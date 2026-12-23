@@ -951,7 +951,7 @@ export function createSupplierInjector({
     const sid = String(entry?.subscribedWorkerId || '').trim()
     if (!sid) return
     const detail = getAnyWorkerSession(sid, { sessionsDir, includeConversation: true, maxConversationItems: 120 })
-    const signature = detail ? JSON.stringify([detail.status, detail.currentTurn, detail.updatedAt, detail.live, detail.metrics, detail.conversation?.length, detail.toolTrace?.length, detail.fileDiffs?.length, detail.lastAnswer?.length, detail.lastError, detail.worktree?.status]) : `missing:${sid}`
+    const signature = detail ? JSON.stringify([detail.status, detail.currentTurn, detail.updatedAt, detail.live, detail.metrics, detail.conversation?.length, detail.toolTrace?.length, detail.fileDiffs?.length, detail.lastAnswer?.length, detail.lastError, detail.worktree?.status, detail.advisorUses, detail.advisorRequest?.requestedAt]) : `missing:${sid}`
     if (!force && workerDetailSignature.get(entry.id) === signature) return
     await evaluate(entry, `globalThis.__agySupplierHost?.workerDetail?.(${JSON.stringify(detail)}, ${JSON.stringify(sid)}) ?? null`).catch(() => {})
     workerDetailSignature.set(entry.id, signature)

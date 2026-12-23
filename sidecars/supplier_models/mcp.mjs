@@ -114,6 +114,10 @@ const TOOLS = [
         reasoning: { type: 'string', enum: ['', 'off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'], description: '可选推理强度。' },
         system: { type: 'string', description: '可选覆盖默认系统提示词。' },
         maxTurns: { type: 'integer', description: '最大工具调用轮次（-1 表示不限，1-200；省略则继承控制台「工具轮次上限」设置）。' },
+        advisorRef: { type: 'string', description: '可选：子代理内置 ask_advisor 工具咨询的强顾问模型（默认自动继承控制台「顾问」角色；传 "none" 可禁用）。' },
+        advisorReasoning: { type: 'string', enum: ['', 'off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'], description: '可选：顾问模型的推理强度（默认 high）。' },
+        advisorMaxUses: { type: 'integer', description: '可选：单任务允许子代理调用 ask_advisor 的最大次数（0-10，默认 3）。' },
+        enableAskMain: { type: 'boolean', description: '是否允许子代理在遇硬阻塞/需求歧义时调用 ask_main_agent 挂起（status=waiting_advisor）求助主代理（默认 true）。' },
         timeoutMs: { type: 'integer', description: '同步总超时毫秒数（5000-155000，默认 150000；长任务请改用 supplier_agent_start）。' },
         includeReasoning: { type: 'boolean', description: '是否返回完整思考流（默认 false）。' },
       },
@@ -168,6 +172,10 @@ const TOOLS = [
         reasoning: { type: 'string', enum: ['', 'off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'], description: '可选推理强度。' },
         system: { type: 'string', description: '可选覆盖默认系统提示词。' },
         maxTurns: { type: 'integer', description: '最大工具调用轮次（-1 表示不限，1-200；省略则继承控制台「工具轮次上限」设置）。' },
+        advisorRef: { type: 'string', description: '可选：子代理内置 ask_advisor 工具咨询的强顾问模型（默认自动继承控制台「顾问」角色；传 "none" 可禁用）。' },
+        advisorReasoning: { type: 'string', enum: ['', 'off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'], description: '可选：顾问模型的推理强度（默认 high）。' },
+        advisorMaxUses: { type: 'integer', description: '可选：单任务允许子代理调用 ask_advisor 的最大次数（0-10，默认 3）。' },
+        enableAskMain: { type: 'boolean', description: '是否允许子代理在遇硬阻塞/需求歧义时调用 ask_main_agent 挂起（status=waiting_advisor）求助主代理（默认 true）。' },
         timeoutMs: { type: 'integer', description: '后台总运行时间上限毫秒数（5000-3600000，默认 1800000 即 30 分钟；内置 180s 活跃度空闲检测与软超时收尾，普通多文件任务请省略此项，切勿传 180000 等短超时）。' },
         includeReasoning: { type: 'boolean', description: '是否返回完整思考流（默认 false）。' },
       },
@@ -761,6 +769,13 @@ async function callTool(name, args = {}, { onProgress, conversationId: metaConve
       waitAll: args.waitAll !== false,
       timeoutMs: safeWaitMs,
     })
+    if (res.waitingAdvisorIds?.length) {
+      return {
+        ...res,
+        waitedMsCap: safeWaitMs,
+        nextAction: `有 ${res.waitingAdvisorIds.length} 个子 Agent（${res.waitingAdvisorIds.join(', ')}）主动发起求助进入 waiting_advisor 状态；请查看结果中的 advisorRequest，然后调用 supplier_agent_continue（传入你的指导意见，批量可用 async: true）恢复其执行。`,
+      }
+    }
     if (res.timedOut && res.stillRunningIds?.length) {
       return {
         ...res,

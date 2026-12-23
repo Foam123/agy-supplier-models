@@ -591,4 +591,100 @@ describe('mcp.mjs stdio MCP server end-to-end (v1.5.0)', () => {
       fs.rmSync(tmp, { recursive: true, force: true })
     }
   })
+
+  it('wakes native host via supplier_agent_wait when subagent calls ask_main_agent and resumes via supplier_agent_continue', async () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-mcp-askmain-'))
+    const ws = path.join(tmp, 'ws')
+    const sessionsDir = path.join(tmp, 'sessions')
+    const cfgPath = path.join(tmp, 'local.json')
+    const healthPath = path.join(tmp, 'health.json')
+    fs.mkdirSync(ws, { recursive: true })
+
+    const server = http.createServer((req, res) => {
+      let body = ''
+      req.on('data', c => { body += c })
+      req.on('end', () => {
+        const payload = JSON.parse(body || '{}')
+        const users = (payload.messages || []).filter(m => m.role === 'user').map(m => String(m.content || ''))
+        const lastUser = users[users.length - 1] || ''
+        res.writeHead(200, { 'Content-Type': 'text/event-stream' })
+        if (lastUser.includes('原生主代理回复')) {
+          res.write(`data: ${JSON.stringify({ choices: [{ delta: { content: '收到原生主代理指导，已完成最终处理。' }, finish_reason: null }] })}\n\n`)
+          res.write(`data: ${JSON.stringify({ choices: [{ delta: {}, finish_reason: 'stop' }] })}\n\n`)
+          res.end('data: [DONE]\n\n')
+          return
+        }
+        res.write(`data: ${JSON.stringify({
+          choices: [{
+            delta: {
+              tool_calls: [{
+                index: 0,
+                id: 'mcp_ask_main',
+                type: 'function',
+                function: {
+                  name: 'ask_main_agent',
+                  arguments: JSON.stringify({ question: '这个 PLC 联锁阈值是否允许覆盖？', urgency: 'ambiguity' }),
+                },
+              }],
+            },
+            finish_reason: null,
+          }],
+        })}\n\n`)
+        res.write(`data: ${JSON.stringify({ choices: [{ delta: {}, finish_reason: 'tool_calls' }] })}\n\n`)
+        res.end('data: [DONE]\n\n')
+      })
+    })
+    await new Promise(resolve => server.listen(0, '127.0.0.1', resolve))
+    const { port } = server.address()
+
+    fs.writeFileSync(cfgPath, JSON.stringify({
+      providers: [{
+        id: 'mock',
+        name: 'Mock',
+        protocol: 'openai',
+        baseUrl: `http://127.0.0.1:${port}/v1`,
+        apiKey: 'sk-mcp-ask',
+        models: ['deepseek-v4-flash'],
+      }],
+    }))
+
+    const client = createMcpClient({
+      AGY_SUPPLIER_LOCAL_STORE: cfgPath,
+      AGY_SUPPLIER_SHARED_STORE: path.join(tmp, 'missing-shared.json'),
+      AGY_SUPPLIER_HEALTH_STORE: healthPath,
+      AGY_SUPPLIER_SESSIONS_DIR: sessionsDir,
+      AGY_SUPPLIER_MIX_STORE: path.join(tmp, 'mix.json'),
+    })
+
+    try {
+      await client.request('initialize', { protocolVersion: '2024-11-05' })
+      const startResp = await client.request('tools/call', {
+        name: 'supplier_agent_start',
+        arguments: { ref: 'mock::deepseek-v4-flash', task: '核查阈值', cwd: ws, mode: 'read_only', advisorRef: 'none' },
+      })
+      const sid = JSON.parse(startResp.result.content[0].text).sessionId
+
+      const waitResp = await client.request('tools/call', {
+        name: 'supplier_agent_wait',
+        arguments: { sessionIds: [sid], waitAll: true, timeoutMs: 5000 },
+      })
+      const waitData = JSON.parse(waitResp.result.content[0].text)
+      assert.deepEqual(waitData.waitingAdvisorIds, [sid])
+      assert.equal(waitData.results[0].status, 'waiting_advisor')
+      assert.match(waitData.results[0].advisorRequest.question, /PLC 联锁阈值/)
+      assert.match(waitData.nextAction || '', /waiting_advisor/)
+
+      const contResp = await client.request('tools/call', {
+        name: 'supplier_agent_continue',
+        arguments: { sessionId: sid, prompt: '原生主代理回复：禁止覆盖，只做只读校验。' },
+      })
+      const contData = JSON.parse(contResp.result.content[0].text)
+      assert.equal(contData.status, 'completed')
+      assert.match(contData.answer, /收到原生主代理指导/)
+    } finally {
+      await client.close()
+      server.close()
+      fs.rmSync(tmp, { recursive: true, force: true })
+    }
+  })
 })

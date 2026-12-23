@@ -1047,4 +1047,186 @@ describe('teamwork.mjs parser, free assignment resolver, and orchestration tools
       fs.rmSync(tmp, { recursive: true, force: true })
     }
   })
+
+  it('supports dual-layer advisor strategy: ask_advisor (strong model + maxUses + no self-consult) and ask_main_agent (waiting_advisor -> continue resume)', async () => {
+    clearMemorySessionsForTest()
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-tw-advisor-'))
+    const workspace = path.join(tmp, 'ws')
+    const sessionsDir = path.join(tmp, 'sessions')
+    const healthStore = path.join(tmp, 'health.json')
+    fs.mkdirSync(workspace, { recursive: true })
+
+    let workerStep = 0
+    let advisorCalls = 0
+    let selfWorkerSawAskAdvisor = null
+    const server = http.createServer((req, res) => {
+      let body = ''
+      req.on('data', c => { body += c })
+      req.on('end', () => {
+        const payload = JSON.parse(body || '{}')
+        const model = payload.model
+        const toolNames = (payload.tools || []).map(t => t.function?.name).filter(Boolean)
+        res.writeHead(200, { 'Content-Type': 'text/event-stream' })
+
+        if (model === 'gpt-6.2-sol') {
+          if (toolNames.length > 0) {
+            // Spawned as a worker itself -> must NOT have ask_advisor (self-consult guard)
+            selfWorkerSawAskAdvisor = toolNames.includes('ask_advisor')
+            res.write(`data: ${JSON.stringify({ choices: [{ delta: { content: 'Advisor self-check done' }, finish_reason: null }] })}\n\n`)
+            res.write(`data: ${JSON.stringify({ choices: [{ delta: {}, finish_reason: 'stop' }] })}\n\n`)
+            res.end('data: [DONE]\n\n')
+            return
+          }
+          advisorCalls++
+          res.write(`data: ${JSON.stringify({ choices: [{ delta: { content: '顾问建议：请采用状态机方案并先加单测保护。' }, finish_reason: null }] })}\n\n`)
+          res.write(`data: ${JSON.stringify({ choices: [{ delta: {}, finish_reason: 'stop' }] })}\n\n`)
+          res.end('data: [DONE]\n\n')
+          return
+        }
+
+        const userMsgs = (payload.messages || []).filter(m => m.role === 'user').map(m => String(m.content || ''))
+        const latestUser = userMsgs[userMsgs.length - 1] || ''
+        if (latestUser.includes('主代理拍板：选方案A')) {
+          res.write(`data: ${JSON.stringify({ choices: [{ delta: { content: '已按主代理拍板的方案A与顾问建议完成全部任务。' }, finish_reason: null }] })}\n\n`)
+          res.write(`data: ${JSON.stringify({ choices: [{ delta: {}, finish_reason: 'stop' }] })}\n\n`)
+          res.end('data: [DONE]\n\n')
+          return
+        }
+
+        workerStep++
+        if (workerStep === 1) {
+          assert.ok(toolNames.includes('ask_advisor'), 'worker should receive ask_advisor tool')
+          assert.ok(toolNames.includes('ask_main_agent'), 'worker should receive ask_main_agent tool')
+          res.write(`data: ${JSON.stringify({
+            choices: [{
+              delta: {
+                tool_calls: [{
+                  index: 0,
+                  id: 'adv_1',
+                  type: 'function',
+                  function: { name: 'ask_advisor', arguments: JSON.stringify({ question: '联锁状态机怎么拆最安全？', category: 'architecture' }) },
+                }],
+              },
+              finish_reason: null,
+            }],
+          })}\n\n`)
+          res.write(`data: ${JSON.stringify({ choices: [{ delta: {}, finish_reason: 'tool_calls' }] })}\n\n`)
+          res.end('data: [DONE]\n\n')
+          return
+        }
+        if (workerStep === 2) {
+          // Try exceeding advisorMaxUses=1 -> should get quota message
+          res.write(`data: ${JSON.stringify({
+            choices: [{
+              delta: {
+                tool_calls: [{
+                  index: 0,
+                  id: 'adv_2',
+                  type: 'function',
+                  function: { name: 'ask_advisor', arguments: JSON.stringify({ question: '再问一次' }) },
+                }],
+              },
+              finish_reason: null,
+            }],
+          })}\n\n`)
+          res.write(`data: ${JSON.stringify({ choices: [{ delta: {}, finish_reason: 'tool_calls' }] })}\n\n`)
+          res.end('data: [DONE]\n\n')
+          return
+        }
+        // Step 3: escalate ambiguity to main agent via ask_main_agent
+        const lastToolMsg = (payload.messages || []).filter(m => m.role === 'tool').pop()
+        assert.match(String(lastToolMsg?.content || ''), /顾问咨询次数已用完/)
+        res.write(`data: ${JSON.stringify({
+          choices: [{
+            delta: {
+              tool_calls: [{
+                index: 0,
+                id: 'ask_main_1',
+                type: 'function',
+                function: {
+                  name: 'ask_main_agent',
+                  arguments: JSON.stringify({
+                    question: '旧接口需要保持向下兼容还是直接切换？',
+                    options: ['方案A：保持兼容', '方案B：直接切换'],
+                    urgency: 'decision',
+                  }),
+                },
+              }],
+            },
+            finish_reason: null,
+          }],
+        })}\n\n`)
+        res.write(`data: ${JSON.stringify({ choices: [{ delta: {}, finish_reason: 'tool_calls' }] })}\n\n`)
+        res.end('data: [DONE]\n\n')
+      })
+    })
+    await new Promise(resolve => server.listen(0, '127.0.0.1', resolve))
+    const { port } = server.address()
+
+    const providers = [{
+      id: 'mock',
+      name: 'Mock',
+      protocol: 'openai',
+      baseUrl: `http://127.0.0.1:${port}/v1`,
+      apiKey: 'sk-adv',
+      models: ['deepseek-v4-flash', 'gpt-6.2-sol'],
+    }]
+
+    try {
+      const bundle = createTeamworkToolBundle({
+        cwd: workspace,
+        toolsMode: 'web_readonly',
+        providers,
+        healthStore,
+        sessionsDir,
+        conversationId: 'conv-advisor-e2e',
+        mixCfg: { teamworkRoles: { 顾问: 'mock::gpt-6.2-sol' } },
+      })
+
+      // 1. Self-consultation guard: when worker IS the advisor model, ask_advisor is omitted
+      const selfSpawn = await bundle.execute('team_spawn_worker', {
+        role: '顾问自跑',
+        task: '自查',
+        ref: 'mock::gpt-6.2-sol',
+      })
+      const selfSid = JSON.parse(selfSpawn.output).sessionId
+      await bundle.execute('team_wait_workers', { sessionIds: [selfSid], waitAll: true, timeoutMs: 5000 })
+      assert.equal(selfWorkerSawAskAdvisor, false)
+
+      // 2. Normal worker auto-inherits 顾问 role -> calls ask_advisor -> hits maxUses=1 -> escalates via ask_main_agent
+      const spawnRes = await bundle.execute('team_spawn_worker', {
+        role: '高级工人',
+        task: '改造联锁状态机',
+        ref: 'mock::deepseek-v4-flash',
+        advisorMaxUses: 1,
+      })
+      assert.equal(spawnRes.ok, true)
+      const sid = JSON.parse(spawnRes.output).sessionId
+
+      const waitRes = await bundle.execute('team_wait_workers', { sessionIds: [sid], waitAll: true, timeoutMs: 5000 })
+      assert.equal(waitRes.ok, true)
+      assert.match(waitRes.summary, /待主控答复 1/)
+      const waitData = JSON.parse(waitRes.output)
+      assert.deepEqual(waitData.waitingAdvisorIds, [sid])
+      assert.equal(waitData.results[0].status, 'waiting_advisor')
+      assert.equal(waitData.results[0].advisorUses, 1)
+      assert.equal(waitData.results[0].advisorMaxUses, 1)
+      assert.match(waitData.results[0].advisorRequest.question, /旧接口需要保持向下兼容/)
+      assert.equal(advisorCalls, 1)
+
+      // 3. Lead replies and resumes worker to completion
+      const contRes = await bundle.execute('team_continue_worker', {
+        sessionId: sid,
+        prompt: '主代理拍板：选方案A，保持兼容。',
+      })
+      assert.equal(contRes.ok, true)
+      const contData = JSON.parse(contRes.output)
+      assert.equal(contData.status, 'completed')
+      assert.match(contData.answer, /按主代理拍板的方案A/)
+    } finally {
+      server.close()
+      clearMemorySessionsForTest()
+      fs.rmSync(tmp, { recursive: true, force: true })
+    }
+  })
 })
