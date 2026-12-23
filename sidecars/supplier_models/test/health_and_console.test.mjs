@@ -16,7 +16,7 @@ import {
 } from '../health.mjs'
 import { SIDE_PANEL_HTML } from '../main.mjs'
 import { renderConsoleAppHtml } from '../console_app.mjs'
-import { buildMixPolicyMessage } from '../mix_settings.mjs'
+import { buildMixPolicyMessage, loadMixConfig, saveMixConfig } from '../mix_settings.mjs'
 import { probeModel } from '../provider.mjs'
 
 describe('health.mjs circuit breaker, EWMA latency, fallback, and console UI', () => {
@@ -148,6 +148,13 @@ describe('health.mjs circuit breaker, EWMA latency, fallback, and console UI', (
     assert.ok(SIDE_PANEL_HTML.includes('工具轨迹'))
     assert.ok(SIDE_PANEL_HTML.includes('实时输出'))
 
+    assert.ok(SIDE_PANEL_HTML.includes('双层顾问策略'))
+    assert.ok(SIDE_PANEL_HTML.includes('advisorEnabled'))
+    assert.ok(SIDE_PANEL_HTML.includes('advisorRef'))
+    assert.ok(SIDE_PANEL_HTML.includes('advisorReasoning'))
+    assert.ok(SIDE_PANEL_HTML.includes('advisorMaxUses'))
+    assert.ok(SIDE_PANEL_HTML.includes('enableAskMain'))
+
     const sideScript = SIDE_PANEL_HTML.match(/<script>([\s\S]*)<\/script>/)?.[1] || ''
     assert.doesNotThrow(() => new Function(sideScript))
 
@@ -157,7 +164,36 @@ describe('health.mjs circuit breaker, EWMA latency, fallback, and console UI', (
     assert.ok(consoleHtml.includes('工具轨迹'))
     assert.ok(consoleHtml.includes('refreshExpandedDetails'))
     assert.ok(consoleHtml.includes('app_session_cancel'))
+    assert.ok(consoleHtml.includes('双层顾问策略'))
+    assert.ok(consoleHtml.includes('advisorEnabled'))
+    assert.ok(consoleHtml.includes('advisorMaxUses'))
+    assert.ok(consoleHtml.includes('enableAskMain'))
     const appScript = consoleHtml.match(/<script>([\s\S]*)<\/script>/)?.[1] || ''
     assert.doesNotThrow(() => new Function(appScript))
+
+    const tmpMix = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-adv-mix-'))
+    const mixFile = path.join(tmpMix, 'mix.json')
+    try {
+      const saved = saveMixConfig({
+        advisorEnabled: false,
+        advisorRef: 'p1::gpt-6.2-sol',
+        advisorReasoning: 'xhigh',
+        advisorMaxUses: 5,
+        enableAskMain: false,
+      }, mixFile, { skipRuleSync: true })
+      assert.equal(saved.advisorEnabled, false)
+      assert.equal(saved.advisorRef, 'p1::gpt-6.2-sol')
+      assert.equal(saved.advisorReasoning, 'xhigh')
+      assert.equal(saved.advisorMaxUses, 5)
+      assert.equal(saved.enableAskMain, false)
+      const reloaded = loadMixConfig(mixFile)
+      assert.equal(reloaded.advisorEnabled, false)
+      assert.equal(reloaded.advisorRef, 'p1::gpt-6.2-sol')
+      assert.equal(reloaded.advisorReasoning, 'xhigh')
+      assert.equal(reloaded.advisorMaxUses, 5)
+      assert.equal(reloaded.enableAskMain, false)
+    } finally {
+      fs.rmSync(tmpMix, { recursive: true, force: true })
+    }
   })
 })

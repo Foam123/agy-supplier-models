@@ -613,14 +613,19 @@ function resolveAdvisorConfig({
   advisorRef,
   advisorReasoning = '',
   advisorMaxUses,
-  enableAskMain = true,
+  enableAskMain,
   selfRef = '',
   mixCfg = {},
   providers = [],
 } = {}) {
-  const effectiveEnableAskMain = enableAskMain !== false
+  const effectiveEnableAskMain = typeof enableAskMain === 'boolean'
+    ? enableAskMain
+    : (mixCfg?.enableAskMain !== false)
+  const cfgMaxUses = mixCfg?.advisorMaxUses !== undefined && mixCfg?.advisorMaxUses !== null && Number.isFinite(Number(mixCfg.advisorMaxUses))
+    ? Math.max(0, Math.min(10, Math.floor(Number(mixCfg.advisorMaxUses))))
+    : DEFAULT_ADVISOR_MAX_USES
   const clampedMaxUses = advisorMaxUses === undefined || advisorMaxUses === null || advisorMaxUses === ''
-    ? DEFAULT_ADVISOR_MAX_USES
+    ? cfgMaxUses
     : Math.max(0, Math.min(10, Math.floor(Number(advisorMaxUses) || 0)))
 
   let rawQuery = ''
@@ -629,9 +634,9 @@ function resolveAdvisorConfig({
   } else if (advisorRef !== undefined && advisorRef !== null) {
     const s = String(advisorRef).trim()
     rawQuery = /^(?:none|off|false|disabled)$/i.test(s) ? '' : s
-  } else {
+  } else if (mixCfg?.advisorEnabled !== false) {
     const roles = mixCfg?.teamworkRoles && typeof mixCfg.teamworkRoles === 'object' ? mixCfg.teamworkRoles : {}
-    rawQuery = String(roles['顾问'] || roles.advisor || roles.Advisor || '').trim()
+    rawQuery = String(mixCfg?.advisorRef || roles['顾问'] || roles.advisor || roles.Advisor || '').trim()
   }
 
   let resolvedAdvisorRef = ''
@@ -647,7 +652,7 @@ function resolveAdvisorConfig({
 
   return {
     advisorRef: resolvedAdvisorRef,
-    advisorReasoning: String(advisorReasoning || '').trim(),
+    advisorReasoning: String(advisorReasoning || mixCfg?.advisorReasoning || '').trim(),
     advisorMaxUses: clampedMaxUses,
     enableAskMain: effectiveEnableAskMain,
   }
@@ -1764,7 +1769,7 @@ export async function createAgentSession({
   advisorRef,
   advisorReasoning = '',
   advisorMaxUses,
-  enableAskMain = true,
+  enableAskMain,
   sessionId,
   conversationId,
   providers = loadCatalog(),
@@ -1929,7 +1934,7 @@ export async function runSupplierAgent({
   advisorRef,
   advisorReasoning = '',
   advisorMaxUses,
-  enableAskMain = true,
+  enableAskMain,
   timeoutMs = DEFAULT_AGENT_TIMEOUT_MS,
   idleTimeoutMs = DEFAULT_AGENT_IDLE_TIMEOUT_MS,
   softWrapReserveMs,
@@ -2020,7 +2025,7 @@ export async function startSupplierAgent({
   advisorRef,
   advisorReasoning = '',
   advisorMaxUses,
-  enableAskMain = true,
+  enableAskMain,
   timeoutMs = DEFAULT_AGENT_TIMEOUT_MS,
   idleTimeoutMs = DEFAULT_AGENT_IDLE_TIMEOUT_MS,
   softWrapReserveMs,

@@ -603,8 +603,105 @@ function renderAll(d) {
   addRoleRow.append(roleInp, roleSel, addRoleBtn)
   roleBox.appendChild(addRoleRow)
   orchNodes.push(roleBox)
+
+  // Dual-Layer Advisor Strategy (ask_advisor + ask_main_agent)
+  const advBox = el('div', 'role-section')
+  advBox.setAttribute('data-advisor-section', 'true')
+  const advEnabled = mix.advisorEnabled !== false
+  const askMainEnabled = mix.enableAskMain !== false
+  const roleFallbackAdv = curRoles['顾问'] || curRoles.advisor || curRoles.Advisor || ''
+  const effectiveAdvRef = advEnabled ? (mix.advisorRef || roleFallbackAdv) : ''
+  const curAdvMax = mix.advisorMaxUses !== undefined && mix.advisorMaxUses !== null && Number.isFinite(Number(mix.advisorMaxUses))
+    ? Math.max(0, Math.min(10, Math.floor(Number(mix.advisorMaxUses))))
+    : 3
+  const advHead = el('div', 'role-head')
+  const advStatusText = effectiveAdvRef && curAdvMax > 0
+    ? ('已启用 · ' + shortModel(effectiveAdvRef) + ' · ≤' + curAdvMax + '次')
+    : (askMainEnabled ? '仅主代理求助' : '已关闭')
+  advHead.append(
+    el('div', 'sw-title', '双层顾问策略（子代理主动求助）'),
+    el('span', 'conn' + ((effectiveAdvRef && curAdvMax > 0) || askMainEnabled ? ' ok' : ''), advStatusText),
+  )
+  advBox.append(
+    advHead,
+    el('div', 'muted', '子代理遇架构决策、排障卡壳或交卷复核可先问强第三方顾问，遇硬阻塞/需求歧义可挂起求助主代理'),
+    makeSwitch('启用第三方顾问 (ask_advisor)', '子代理在后台遇到技术难题时可单轮咨询更强的顾问模型（无工具、纯指导）', advEnabled, v => patchMix({ advisorEnabled: v })),
+  )
+
+  const advModelRow = el('div', 'tools-seg')
+  const advModelLeft = el('div')
+  advModelLeft.append(
+    el('div', 'sw-title', '默认顾问模型'),
+    el('div', 'muted', roleFallbackAdv ? ('留空时自动跟随「顾问」角色（当前：' + shortModel(roleFallbackAdv) + '）') : '留空时自动跟随上方「顾问」角色指认'),
+  )
+  const advModelSel = el('select', 'sel advisor-select')
+  const advFollowOpt = el('option', '', roleFallbackAdv ? ('跟随「顾问」角色 (' + shortModel(roleFallbackAdv) + ')') : '跟随「顾问」角色（未指认）')
+  advFollowOpt.value = ''
+  advModelSel.appendChild(advFollowOpt)
+  for (const p of (d.catalog || [])) {
+    for (const m of (p.models || [])) {
+      const opt = el('option', '', p.name + ' / ' + m.model)
+      opt.value = m.ref
+      advModelSel.appendChild(opt)
+    }
+  }
+  advModelSel.value = mix.advisorRef || ''
+  advModelSel.disabled = !advEnabled
+  advModelSel.addEventListener('change', async () => {
+    advModelSel.disabled = true
+    try { await patchMix({ advisorRef: advModelSel.value }); setNote('已更新默认顾问模型'); await tick(true) }
+    catch (e) { setNote('更新失败：' + e.message, true) }
+    finally { advModelSel.disabled = !advEnabled }
+  })
+  advModelRow.append(advModelLeft, advModelSel)
+  advBox.appendChild(advModelRow)
+
+  const advEffRow = el('div', 'tools-seg')
+  const advEffLeft = el('div')
+  advEffLeft.append(el('div', 'sw-title', '顾问思考强度'), el('div', 'muted', '调用第三方顾问模型时使用的推理深度'))
+  const advEffSel = el('select', 'sel advisor-select')
+  for (const [val, label] of [['', '默认 (high)'], ['minimal', 'minimal'], ['low', 'low'], ['medium', 'medium'], ['high', 'high'], ['xhigh', 'xhigh'], ['max', 'max']]) {
+    const opt = el('option', '', label)
+    opt.value = val
+    advEffSel.appendChild(opt)
+  }
+  advEffSel.value = mix.advisorReasoning || ''
+  advEffSel.disabled = !advEnabled
+  advEffSel.addEventListener('change', async () => {
+    advEffSel.disabled = true
+    try { await patchMix({ advisorReasoning: advEffSel.value }); await tick(true) }
+    catch (e) { setNote('更新失败：' + e.message, true) }
+    finally { advEffSel.disabled = !advEnabled }
+  })
+  advEffRow.append(advEffLeft, advEffSel)
+  advBox.appendChild(advEffRow)
+
+  const advMaxRow = el('div', 'tools-seg')
+  const advMaxLeft = el('div')
+  advMaxLeft.append(el('div', 'sw-title', '单任务顾问咨询上限'), el('div', 'muted', '每个子代理任务最多主动调用 ask_advisor 的次数'))
+  const advMaxSeg = el('div', 'seg')
+  for (const n of [1, 2, 3, 5, 10]) {
+    const b = el('button', 'seg-btn' + (curAdvMax === n ? ' active' : ''), n + '次')
+    b.type = 'button'
+    b.disabled = !advEnabled
+    b.addEventListener('click', async () => {
+      b.disabled = true
+      try { await patchMix({ advisorMaxUses: n }); await tick(true) }
+      catch (e) { setNote('更新失败：' + e.message, true) }
+      finally { b.disabled = !advEnabled }
+    })
+    advMaxSeg.appendChild(b)
+  }
+  advMaxRow.append(advMaxLeft, advMaxSeg)
+  advBox.appendChild(advMaxRow)
+
+  advBox.appendChild(
+    makeSwitch('允许求助主代理 (ask_main_agent)', '子代理遇需求歧义、关键拍板或硬阻塞时挂起并唤醒主代理答复续跑', askMainEnabled, v => patchMix({ enableAskMain: v })),
+  )
+  orchNodes.push(advBox)
+
   const ae = document.activeElement
-  const editingRole = ae?.classList?.contains?.('team-role-input') || ae?.classList?.contains?.('team-role-select')
+  const editingRole = ae?.classList?.contains?.('team-role-input') || ae?.classList?.contains?.('team-role-select') || ae?.classList?.contains?.('advisor-select')
   if (!editingRole) {
     document.getElementById('orchBox').replaceChildren(...orchNodes)
   }

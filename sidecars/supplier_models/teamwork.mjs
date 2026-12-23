@@ -881,10 +881,15 @@ export function createTeamworkToolBundle({
           : (Number(rawWorkerTurns) >= 1 ? Math.max(1, Math.min(200, Math.floor(Number(rawWorkerTurns)))) : undefined)
 
         let effectiveAdvisorRef = args.advisorRef
-        if (effectiveAdvisorRef === undefined) {
-          const matchedAdv = matchConfiguredRoleRef('顾问', parsed, mixCfg, providers, healthData)
-            || matchConfiguredRoleRef('advisor', parsed, mixCfg, providers, healthData)
-          if (matchedAdv) effectiveAdvisorRef = matchedAdv
+        if (effectiveAdvisorRef === undefined && mixCfg?.advisorEnabled !== false) {
+          const explicitCfgAdv = String(mixCfg?.advisorRef || '').trim()
+          if (explicitCfgAdv) {
+            effectiveAdvisorRef = explicitCfgAdv
+          } else {
+            const matchedAdv = matchConfiguredRoleRef('顾问', parsed, mixCfg, providers, healthData)
+              || matchConfiguredRoleRef('advisor', parsed, mixCfg, providers, healthData)
+            if (matchedAdv) effectiveAdvisorRef = matchedAdv
+          }
         }
 
         const started = await startSupplierAgent({
@@ -902,9 +907,9 @@ export function createTeamworkToolBundle({
           reasoning: effectiveReasoning,
           maxTurns: effectiveMaxTurns,
           advisorRef: effectiveAdvisorRef,
-          advisorReasoning: args.advisorReasoning,
-          advisorMaxUses: args.advisorMaxUses,
-          enableAskMain: args.enableAskMain !== false,
+          advisorReasoning: args.advisorReasoning ?? mixCfg?.advisorReasoning,
+          advisorMaxUses: args.advisorMaxUses ?? mixCfg?.advisorMaxUses,
+          enableAskMain: typeof args.enableAskMain === 'boolean' ? args.enableAskMain : mixCfg?.enableAskMain,
           timeoutMs: Math.max(10_000, Math.min(3_600_000, Math.floor(Number(args.timeoutMs) || 1_800_000))),
           conversationId,
           providers,

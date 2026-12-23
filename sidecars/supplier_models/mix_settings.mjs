@@ -296,6 +296,11 @@ export function pickMixConfigPatch(data) {
     ...(typeof data.teamworkLead === 'string' ? { teamworkLead: data.teamworkLead } : {}),
     ...(Array.isArray(data.teamworkPreferred) ? { teamworkPreferred: data.teamworkPreferred } : {}),
     ...(data.teamworkRoles && typeof data.teamworkRoles === 'object' && !Array.isArray(data.teamworkRoles) ? { teamworkRoles: data.teamworkRoles } : {}),
+    ...(typeof data.advisorEnabled === 'boolean' ? { advisorEnabled: data.advisorEnabled } : {}),
+    ...(typeof data.advisorRef === 'string' ? { advisorRef: data.advisorRef } : {}),
+    ...(typeof data.advisorReasoning === 'string' ? { advisorReasoning: data.advisorReasoning } : {}),
+    ...(data.advisorMaxUses !== undefined ? { advisorMaxUses: data.advisorMaxUses } : {}),
+    ...(typeof data.enableAskMain === 'boolean' ? { enableAskMain: data.enableAskMain } : {}),
     ...(data.contextWindows && typeof data.contextWindows === 'object' && !Array.isArray(data.contextWindows) ? { contextWindows: data.contextWindows } : {}),
     ...(data.chatToolsMode ? { chatToolsMode: String(data.chatToolsMode) } : {}),
     ...(data.maxChatToolTurns !== undefined ? { maxChatToolTurns: data.maxChatToolTurns } : {}),
@@ -321,6 +326,13 @@ export function clampChatToolTurns(raw) {
   const n = Number(raw)
   if (!Number.isFinite(n) || n < 1) return 0
   return Math.max(1, Math.min(MAX_CHAT_TOOL_TURNS_CEILING, Math.floor(n)))
+}
+
+export function clampAdvisorMaxUses(raw) {
+  if (raw === undefined || raw === null || raw === '') return undefined
+  const n = Number(raw)
+  if (!Number.isFinite(n)) return undefined
+  return Math.max(0, Math.min(10, Math.floor(n)))
 }
 
 function cleanRefList(raw) {
@@ -362,6 +374,9 @@ export function normalizeMixConfig(raw) {
   const teamworkRoles = cleanRoleMap(raw?.teamworkRoles)
   const contextWindows = cleanContextWindowMap(raw?.contextWindows)
   const teamworkLead = typeof raw?.teamworkLead === 'string' ? raw.teamworkLead.trim().slice(0, 160) : ''
+  const advisorRef = typeof raw?.advisorRef === 'string' ? raw.advisorRef.trim().slice(0, 160) : ''
+  const advisorReasoning = normalizeExecutorReasoning(raw?.advisorReasoning)
+  const advisorMaxUses = clampAdvisorMaxUses(raw?.advisorMaxUses)
   const excludeFromAutoMix = cleanRefList(raw?.excludeFromAutoMix)
   const mcpServers = cleanRefList(raw?.mcpServers)
   const maxChatToolTurns = clampChatToolTurns(raw?.maxChatToolTurns)
@@ -384,6 +399,11 @@ export function normalizeMixConfig(raw) {
     ...(teamworkLead ? { teamworkLead } : {}),
     ...(teamworkPreferred.length ? { teamworkPreferred } : {}),
     ...(Object.keys(teamworkRoles).length ? { teamworkRoles } : {}),
+    ...(typeof raw?.advisorEnabled === 'boolean' ? { advisorEnabled: raw.advisorEnabled } : {}),
+    ...(advisorRef ? { advisorRef } : {}),
+    ...(advisorReasoning ? { advisorReasoning } : {}),
+    ...(advisorMaxUses !== undefined ? { advisorMaxUses } : {}),
+    ...(typeof raw?.enableAskMain === 'boolean' ? { enableAskMain: raw.enableAskMain } : {}),
     ...(Object.keys(contextWindows).length ? { contextWindows } : {}),
     ...(maxChatToolTurns ? { maxChatToolTurns } : {}),
     ...(defaultWorkspace ? { defaultWorkspace } : {}),
@@ -487,7 +507,7 @@ export function pruneOrphanMixSettings(catalog = [], storePath = defaultMixStore
     if (roleRemoved > 0) { patch.teamworkRoles = nextRoles; removed += roleRemoved }
   }
 
-  for (const strKey of ['teamworkLead', 'orchestratorPlanner', 'orchestratorExecutor']) {
+  for (const strKey of ['teamworkLead', 'orchestratorPlanner', 'orchestratorExecutor', 'advisorRef']) {
     if (cur[strKey] && isOrphanRef(cur[strKey])) {
       patch[strKey] = ''
       removed++

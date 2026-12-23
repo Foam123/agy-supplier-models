@@ -444,7 +444,7 @@ function renderOrchestrator(d) {
     makeSwitch('orchestratorWorktree', t("并发写任务隔离 Worktree"), t("多工人并行改代码时自动创建独立 git worktree 避免冲突"), mix.orchestratorWorktree !== false),
   )
   const ae = document.activeElement
-  const editingRole = ae?.classList?.contains?.('team-role-input') || ae?.classList?.contains?.('team-role-select')
+  const editingRole = ae?.classList?.contains?.('team-role-input') || ae?.classList?.contains?.('team-role-select') || ae?.classList?.contains?.('advisor-select')
   if (!editingRole) {
     const leadWrap = el('div', 'seg-wrap')
     const leadLeft = el('div', 'sw-copy')
@@ -548,6 +548,90 @@ function renderOrchestrator(d) {
     addRow.append(rInp, rSel, addBtn)
     roleWrap.appendChild(addRow)
     children.push(roleWrap)
+
+    // Dual-Layer Advisor Strategy
+    const advEnabled = mix.advisorEnabled !== false
+    const askMainEnabled = mix.enableAskMain !== false
+    const roleFallbackAdv = curRoles['顾问'] || curRoles.advisor || curRoles.Advisor || ''
+    const curAdvMax = mix.advisorMaxUses !== undefined && mix.advisorMaxUses !== null && Number.isFinite(Number(mix.advisorMaxUses))
+      ? Math.max(0, Math.min(10, Math.floor(Number(mix.advisorMaxUses))))
+      : 3
+    children.push(
+      el('div', 'prov-title', t("双层顾问策略（子代理主动求助）")),
+      makeSwitch('advisorEnabled', t("启用第三方顾问 (ask_advisor)"), t("子代理遇技术难题时可单轮咨询强顾问模型"), advEnabled),
+    )
+    const advModelWrap = el('div', 'seg-wrap')
+    const advModelLeft = el('div', 'sw-copy')
+    advModelLeft.append(el('div', 'sw-title', t("默认顾问模型")), el('div', 'muted', t("留空时自动跟随「顾问」角色指认")))
+    const advModelSel = el('select', 'ws-input advisor-select')
+    advModelSel.style.flex = '0 1 180px'
+    advModelSel.style.minWidth = '145px'
+    advModelSel.style.fontFamily = 'inherit'
+    const advFollowOpt = el('option', '', roleFallbackAdv ? (t("跟随「顾问」角色") + ' (' + shortM(roleFallbackAdv) + ')') : t("跟随「顾问」角色"))
+    advFollowOpt.value = ''
+    advModelSel.appendChild(advFollowOpt)
+    for (const p of (d.catalog || [])) {
+      for (const m of (p.models || [])) {
+        const opt = el('option', '', p.name + ' / ' + m.model)
+        opt.value = m.ref
+        advModelSel.appendChild(opt)
+      }
+    }
+    advModelSel.value = mix.advisorRef || ''
+    advModelSel.disabled = !advEnabled
+    advModelSel.addEventListener('change', async () => {
+      advModelSel.disabled = true
+      try { await postApi('/api/mix', { advisorRef: advModelSel.value }); await tick(true) }
+      catch (e) { document.getElementById('probeNote').textContent = t("更新失败：") + e.message }
+      finally { advModelSel.disabled = !advEnabled }
+    })
+    advModelWrap.append(advModelLeft, advModelSel)
+    children.push(advModelWrap)
+
+    const advEffWrap = el('div', 'seg-wrap')
+    const advEffLeft = el('div', 'sw-copy')
+    advEffLeft.append(el('div', 'sw-title', t("顾问思考强度")), el('div', 'muted', t("调用第三方顾问模型时的推理深度")))
+    const advEffSel = el('select', 'ws-input advisor-select')
+    advEffSel.style.flex = '0 1 120px'
+    advEffSel.style.fontFamily = 'inherit'
+    for (const [val, label] of [['', t("默认 (high)")], ['minimal', 'minimal'], ['low', 'low'], ['medium', 'medium'], ['high', 'high'], ['xhigh', 'xhigh'], ['max', 'max']]) {
+      const opt = el('option', '', label)
+      opt.value = val
+      advEffSel.appendChild(opt)
+    }
+    advEffSel.value = mix.advisorReasoning || ''
+    advEffSel.disabled = !advEnabled
+    advEffSel.addEventListener('change', async () => {
+      advEffSel.disabled = true
+      try { await postApi('/api/mix', { advisorReasoning: advEffSel.value }); await tick(true) }
+      catch (e) { document.getElementById('probeNote').textContent = t("更新失败：") + e.message }
+      finally { advEffSel.disabled = !advEnabled }
+    })
+    advEffWrap.append(advEffLeft, advEffSel)
+    children.push(advEffWrap)
+
+    const advMaxWrap = el('div', 'seg-wrap')
+    const advMaxLeft = el('div', 'sw-copy')
+    advMaxLeft.append(el('div', 'sw-title', t("单任务顾问上限")), el('div', 'muted', t("每个子代理最多调用 ask_advisor 次数")))
+    const advMaxSeg = el('div', 'seg')
+    for (const n of [1, 2, 3, 5, 10]) {
+      const b = el('button', 'seg-btn' + (curAdvMax === n ? ' active' : ''), String(n))
+      b.type = 'button'
+      b.disabled = !advEnabled
+      b.addEventListener('click', async () => {
+        b.disabled = true
+        try { await postApi('/api/mix', { advisorMaxUses: n }); await tick(true) }
+        catch (e) { document.getElementById('probeNote').textContent = t("更新失败：") + e.message }
+        finally { b.disabled = !advEnabled }
+      })
+      advMaxSeg.appendChild(b)
+    }
+    advMaxWrap.append(advMaxLeft, advMaxSeg)
+    children.push(advMaxWrap)
+
+    children.push(
+      makeSwitch('enableAskMain', t("允许求助主代理 (ask_main_agent)"), t("子代理遇需求歧义或硬阻塞时挂起并唤醒主代理答复"), askMainEnabled),
+    )
   }
   const availMcp = Array.isArray(d.availableMcpServers) ? d.availableMcpServers : []
   if (availMcp.length) {
