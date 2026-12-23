@@ -2296,4 +2296,39 @@ describe('runtime.js DOM, routing, streaming, context, and UX fixes', () => {
       env.cleanup()
     }
   })
+
+  it('allows up to 5 concurrent supplier requests across conversations and blocks the 6th until one completes', async () => {
+    const env = createHarness({ initialPath: '/c/conv1', preferredLocale: 'zh-CN' })
+    try {
+      for (let i = 1; i <= 5; i++) {
+        if (i > 1) {
+          env.location.pathname = `/c/conv${i}`
+          env.listeners.win.find(l => l.type === 'popstate').fn()
+        }
+        pickFirstSupplierModel(env)
+        await env.sendText(`prompt ${i}`)
+      }
+      assert.equal(env.bridgeCalls.length, 5)
+      assert.equal(env.sandbox.__agySupplier.state().pending.length, 5)
+
+      // 6th concurrent request should be blocked with status banner
+      env.location.pathname = '/c/conv6'
+      env.listeners.win.find(l => l.type === 'popstate').fn()
+      pickFirstSupplierModel(env)
+      await env.sendText('prompt 6')
+      assert.equal(env.bridgeCalls.length, 5)
+      assert.match(env.doc.querySelector('[data-agy-supplier-status]')?.textContent || '', /已有多个进行中的外接请求/)
+
+      // Completing one request frees a slot for conv6
+      const firstReq = env.bridgeCalls[0]
+      assert.equal(env.sandbox.__agySupplierHost.complete(firstReq.requestId, 'done 1', 'conv1'), true)
+      assert.equal(env.sandbox.__agySupplier.state().pending.length, 4)
+
+      await env.sendText('prompt 6 retry')
+      assert.equal(env.bridgeCalls.length, 6)
+      assert.equal(env.sandbox.__agySupplier.state().pending.length, 5)
+    } finally {
+      env.cleanup()
+    }
+  })
 })

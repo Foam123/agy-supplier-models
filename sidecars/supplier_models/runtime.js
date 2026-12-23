@@ -7,6 +7,7 @@
   const LAST_SELECTION_KEY = 'agySupplierLastSelection'
   const MAX_ATTACH_IMAGES = 4
   const MAX_ATTACH_IMAGE_BYTES = 4 * 1024 * 1024
+  const MAX_CONCURRENT_REQUESTS = 5
   const CHAT_TOOLS = [
     { value: 'off', label: t("仅聊天"), hint: t("纯文字对话，不联网不读文件") },
     { value: 'web_readonly', label: t("联网只读"), hint: t("允许联网搜索并读取当前目录文件") },
@@ -4048,7 +4049,7 @@
     const totalImages = images.length + imageUris.length
     if ((!prompt && !totalImages) || !selected) return
     if (state.creating) return
-    if (state.pending.size >= 2) {
+    if (state.pending.size >= MAX_CONCURRENT_REQUESTS) {
       showLandingStatus(t("已有多个进行中的外接请求，请等待完成或先停止其中一个。"), true, { timeoutMs: 4000 })
       return
     }
