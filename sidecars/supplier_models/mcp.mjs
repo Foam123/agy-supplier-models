@@ -316,6 +316,7 @@ async function askSingleWithFallback({
     parentConversationId,
     prompt: String(prompt || '').slice(0, 6000),
     status: 'running',
+    reasoningEffort: String(reasoning || ''),
     reasoning: '',
     answer: '',
     lastError: '',

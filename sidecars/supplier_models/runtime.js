@@ -1,5 +1,5 @@
 (({ locale, setting, t, diagnostic, runtimeHash = '' }) => {
-  const VERSION = '1.8.6'
+  const VERSION = '1.8.7'
   if (globalThis.__agySupplier?.version === VERSION && globalThis.__agySupplier.locale === locale && globalThis.__agySupplier.localeSetting === setting && (!runtimeHash || globalThis.__agySupplier.runtimeHash === runtimeHash)) { globalThis.__agySupplier.ping?.(); return 'already-installed' }
   globalThis.__agySupplier?.dispose?.()
 
@@ -4208,23 +4208,33 @@
     return parts.join(' · ')
   }
 
+  function workerEffortValue(s) {
+    if (!s || typeof s !== 'object') return ''
+    const raw = String(s.reasoningEffort || (typeof s.reasoning === 'string' && EFFORT_CATALOG[s.reasoning] ? s.reasoning : '') || '').trim().toLowerCase()
+    return EFFORT_CATALOG[raw] ? raw : ''
+  }
+
   function workerRowSubtext(s) {
+    const eff = workerEffortValue(s)
+    const effPart = eff ? `思考 ${effortLabel(eff)}` : ''
     if (s.status === 'running') {
       const turn = `T${s.currentTurn || 1}/${s.maxTurns === -1 ? '∞' : (s.maxTurns || 30)}`
       const spd = s.metrics?.tokPerSec > 0 ? ` · ${Math.round(s.metrics.tokPerSec)} tok/s` : ''
       const ctx = s.metrics?.contextPct > 0 ? ` · ${Number(s.metrics.contextPct).toFixed(0)}%` : ''
-      return s.livePhase ? `${turn} · ${s.livePhase}${ctx}` : (s.lastTool ? `${turn} · ${s.lastTool}${spd}` : `${turn}${spd}${ctx}`)
+      const effBit = effPart ? ` · ${effPart}` : ''
+      return s.livePhase ? `${turn} · ${s.livePhase}${effBit}${ctx}` : (s.lastTool ? `${turn} · ${s.lastTool}${effBit}${spd}` : `${turn}${effBit}${spd}${ctx}`)
     }
     const m = s.metrics
     if (m && (m.tokPerSec > 0 || m.contextPct > 0)) {
       const bits = []
+      if (effPart) bits.push(effPart)
       if (m.tokPerSec > 0) bits.push(`${Math.round(m.tokPerSec)} tok/s`)
       if (m.contextPct > 0) bits.push(`${Number(m.contextPct).toFixed(1)}%`)
       return bits.join(' · ')
     }
     const steps = `${s.toolCalls || 0}步`
     const files = (s.filesModified || []).length ? ` · 改${s.filesModified.length}文件` : ''
-    return `${workerStatusText(s.status)} · ${steps}${files}`
+    return `${workerStatusText(s.status)}${effPart ? ` · ${effPart}` : ''} · ${steps}${files}`
   }
 
   function bridgeSend(payload) {
@@ -4690,7 +4700,7 @@
       Boolean(state.mixConfig?.autoOpenWorkerDrawer),
       curConvId,
       allList.length,
-      list.map(s => [s.sessionId, s.status, s.role, s.ref, s.currentTurn, s.livePhase, s.metrics?.tokPerSec, s.metrics?.contextPct]),
+      list.map(s => [s.sessionId, s.status, s.role, s.ref, s.reasoningEffort, s.currentTurn, s.livePhase, s.metrics?.tokPerSec, s.metrics?.contextPct]),
       det ? [det.status, det.kind, det.currentTurn, det.maxTurns, det.updatedAt, det.live, det.metrics, det.conversation?.length, det.toolTrace?.length, det.fileDiffs?.length, det.lastAnswer?.length, det.lastError, det.worktree?.status, det.filesModified?.length] : null,
       patchPreview ? [patchPreview.ok, patchPreview.conflict, patchPreview.stat, patchPreview.patchPreview?.length, patchPreview.error] : null,
     ])
@@ -4909,7 +4919,7 @@
     // Meta bar + metrics + body (rebuilt only when active worker detail or patch preview changes)
     const contentSig = JSON.stringify([
       state.workerActiveId,
-      det ? [det.sessionId, det.status, det.kind, det.ref, det.role, det.fallbackFrom, det.currentTurn, det.maxTurns, det.mode, det.createdAt, det.updatedAt, det.live, det.metrics, det.conversation?.length, det.toolTrace?.length, det.fileDiffs?.length, det.lastAnswer?.length, det.lastError, det.guardrailWarnings?.length, det.worktree?.status, det.filesModified?.length] : null,
+      det ? [det.sessionId, det.status, det.kind, det.ref, det.role, det.reasoningEffort, det.fallbackFrom, det.currentTurn, det.maxTurns, det.mode, det.createdAt, det.updatedAt, det.live, det.metrics, det.conversation?.length, det.toolTrace?.length, det.fileDiffs?.length, det.lastAnswer?.length, det.lastError, det.guardrailWarnings?.length, det.worktree?.status, det.filesModified?.length] : null,
       patchPreview ? [patchPreview.ok, patchPreview.conflict, patchPreview.stat, patchPreview.patchPreview?.length, patchPreview.error] : null,
     ])
     let body = null
@@ -4958,30 +4968,35 @@
       contentFrag.push(meta)
 
       const m = det.metrics
-      if (m && typeof m === 'object' && (m.tokPerSec > 0 || m.contextTokens > 0 || m.inputTokens > 0 || m.outputTokens > 0)) {
+      const eff = workerEffortValue(det)
+      const hasMetrics = Boolean(m && typeof m === 'object' && (m.tokPerSec > 0 || m.contextTokens > 0 || m.inputTokens > 0 || m.outputTokens > 0))
+      if (hasMetrics || eff) {
         const mBar = document.createElement('div')
         mBar.className = 'agy-sup-wd-metrics'
         mBar.setAttribute('data-agy-supplier-wd-metrics', 'true')
         const tipBits = []
-        if (m.inputTokens > 0) tipBits.push(`累计输入 ${m.inputTokens}`)
-        if (m.outputTokens > 0) tipBits.push(`累计输出 ${m.outputTokens}`)
-        if (m.cachedTokens > 0) tipBits.push(`命中缓存 ${m.cachedTokens}`)
-        if (m.reasoningTokens > 0) tipBits.push(`思考 Token ${m.reasoningTokens}`)
+        if (eff) tipBits.push(`思考等级 ${effortLabel(eff)} (${eff})`)
+        if (m?.inputTokens > 0) tipBits.push(`累计输入 ${m.inputTokens}`)
+        if (m?.outputTokens > 0) tipBits.push(`累计输出 ${m.outputTokens}`)
+        if (m?.cachedTokens > 0) tipBits.push(`命中缓存 ${m.cachedTokens}`)
+        if (m?.reasoningTokens > 0) tipBits.push(`思考 Token ${m.reasoningTokens}`)
         if (tipBits.length) mBar.title = tipBits.join(' · ')
-        const addChip = (text, tone = '') => {
+        const addChip = (text, tone = '', title = '') => {
           const c = document.createElement('span')
           c.className = 'agy-sup-wd-metric'
           if (tone) c.setAttribute('data-tone', tone)
+          if (title) c.title = title
           c.textContent = text
           mBar.appendChild(c)
         }
-        if (m.tokPerSec > 0) addChip(`速度 ${Number(m.tokPerSec).toFixed(1)} tok/s`)
-        if (m.cacheHitPct !== null && m.cacheHitPct !== undefined) addChip(`缓存 ${Number(m.cacheHitPct).toFixed(1)}%`)
-        if (m.contextTokens > 0 && m.contextWindow > 0) {
+        addChip(`思考 ${effortLabel(eff)}`, '', eff ? `思考等级：${eff}` : '思考等级：默认')
+        if (m?.tokPerSec > 0) addChip(`速度 ${Number(m.tokPerSec).toFixed(1)} tok/s`)
+        if (m && m.cacheHitPct !== null && m.cacheHitPct !== undefined) addChip(`缓存 ${Number(m.cacheHitPct).toFixed(1)}%`)
+        if (m?.contextTokens > 0 && m?.contextWindow > 0) {
           const pct = Number(m.contextPct || 0)
           const tone = pct >= 90 ? 'bad' : (pct >= 75 ? 'warn' : '')
           addChip(`上下文 ${formatWorkerTokCount(m.contextTokens)}/${formatWorkerTokCount(m.contextWindow)} (${pct.toFixed(1)}%)`, tone)
-        } else if (m.inputTokens > 0 || m.outputTokens > 0) {
+        } else if (m && (m.inputTokens > 0 || m.outputTokens > 0)) {
           addChip(`Token ${formatWorkerTokCount(m.inputTokens)}入 / ${formatWorkerTokCount(m.outputTokens)}出`)
         }
         contentFrag.push(mBar)

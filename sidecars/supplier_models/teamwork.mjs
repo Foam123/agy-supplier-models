@@ -426,12 +426,12 @@ export function buildTeamworkSystemPrompt({
     '',
     '## 团队协作工具与工作流',
     '1. `team_list_models`：实时查询模型健康度、冷却状态、思考等级与预设角色映射。',
-    '2. `team_spawn_worker`：异步拉起一个内部工人（可同轮并发多次调用！）。请给每个工人起清晰的 `role`（如 `"Frontend Worker"`、`"API Worker"`、`"Code Reviewer"`），并在 `task` 中明确其负责的文件范围与验收标准，避免多工人同时修改同一批文件。',
-    '3. `team_wait_workers`：批量等待已派发工人完成（`waitAll: true` 或先完成先处理 `waitAll: false`），获取完整回答、`filesModified` 与 `fileDiffs`。',
-    '4. `team_continue_worker`：若某工人产出不达标，在原会话与原 worktree 上让它继续修改完善。',
+    '2. `team_spawn_worker`：异步拉起一个内部工人（可同轮并发多次调用！）。请给每个工人起清晰的 `role`（如 `"Frontend Worker"`、`"API Worker"`、`"Code Reviewer"`），并在 `task` 中明确其负责的文件范围与验收标准，避免多工人同时修改同一批文件。工人默认不挂载外部 MCP（`mcpServers: []`）以保持工具表精简并防并发争抢浏览器；仅当该工人确需使用外部 MCP（如 `["chrome-devtools"]`）时才显式传入 `mcpServers`。显式指定模型时默认禁用静默换模（`autoFallback: false`）。',
+    '3. `team_wait_workers`：批量等待已派发工人完成（`waitAll: true` 或先完成先处理 `waitAll: false`），获取完整回答、`filesModified`、`fileDiffs`，以及运行中工人的实时进度（`live.phaseSummary`、`idleSec`、`recentTools`）。长任务单次等待建议设 `timeoutMs: 180000`–`300000`，切勿以 5–15 秒高频短轮询；只要工人 `idleSec < 120` 且轮次/阶段仍在推进，说明正在正常干活，不要误判卡死而提前取消。',
+    '4. `team_continue_worker`：若某工人产出不达标，在原会话与原 worktree 上让它继续修改完善；需要同时续跑多个工人时传 `async: true` 后统一用 `team_wait_workers` 等待。',
     '5. `team_parallel_review`：对关键方案或高风险补丁，抽选 2–3 个互补模型并发盲评交叉复核。',
     '6. `team_merge_worker`：对开启 `isolateWorktree: true` 的写工人，**必须先 `dryRun: true` 冲突预检**，确认 `canApply`/`ok` 无冲突后再 `dryRun: false, cleanup: true` 合并回主工作区；若冲突则手动裁决并用 `discard: true` 清理。',
-    '7. `team_cancel_worker`：中止跑偏或卡死的工人。',
+    '7. `team_cancel_worker`：仅在确认工人明显跑偏或长时间无进展（如 `idleSec >= 180`）时中止。',
     '',
     '## 权限与节奏约束',
     `- 工作区：${hasWorkspace && cwd ? cwd : '未绑定本地工作区（仅联网/纯文本讨论）'}`,
@@ -545,6 +545,8 @@ export function createTeamworkToolBundle({
           mode: { type: 'string', enum: ['read_only', 'workspace_write'], description: 'read_only for research/review; workspace_write for code edits (requires direct-chat full permission).' },
           allowCommands: { type: 'boolean', description: 'Allow running shell commands/tests inside workspace (requires workspace_write).' },
           isolateWorktree: { type: 'boolean', description: 'Isolate edits in a temporary git worktree (recommended true for parallel workspace_write workers).' },
+          mcpServers: { type: 'array', items: { type: 'string' }, description: 'Optional external MCP server names/aliases to mount for this worker (e.g. ["chrome-devtools"] or ["*"]). Defaults to [] to keep worker tool schemas lean and avoid concurrent browser/MCP contention.' },
+          autoFallback: { type: 'boolean', description: 'Allow automatic fallback to another healthy model when target is cooling/unavailable. Defaults to false when ref is explicitly pinned, true when auto-picked.' },
           reasoning: { type: 'string', description: 'Optional reasoning effort (minimal/low/medium/high/xhigh/max).' },
           maxTurns: { type: 'number', description: 'Optional max tool rounds (-1 for unlimited, or 1-200; omit to inherit the user Console setting).' },
           timeoutMs: { type: 'number', description: 'Timeout in ms (default 1800000 / 30m, up to 3600000).' },
@@ -567,12 +569,13 @@ export function createTeamworkToolBundle({
     },
     {
       name: 'team_continue_worker',
-      description: 'Send follow-up feedback or rework instructions to an existing internal worker session (reusing its context and worktree).',
+      description: 'Send follow-up feedback or rework instructions to an existing internal worker session (reusing its context and worktree). Pass async: true when continuing multiple workers in parallel, then wait with team_wait_workers.',
       parameters: {
         type: 'object',
         properties: {
           sessionId: { type: 'string', description: 'Worker sessionId to continue.' },
           prompt: { type: 'string', description: 'Follow-up instruction or rework brief.' },
+          async: { type: 'boolean', description: 'true to resume asynchronously in background and wait later via team_wait_workers; false (default) waits synchronously.' },
           maxTurns: { type: 'number', description: 'Optional max tool rounds for this continuation (-1 for unlimited, or 1-200; omit to inherit Console setting).' },
         },
         required: ['sessionId', 'prompt'],
@@ -661,8 +664,10 @@ export function createTeamworkToolBundle({
         if (!task) return { ok: false, summary: 'task 不能为空', output: 'Error: task 不能为空' }
 
         const healthData = loadHealthStore(healthStore)
+        const hasExplicitRef = Boolean(args.ref)
+        const hasPromptPin = Boolean(parsed?.workerRefs?.length || parsed?.roleAssignments?.length)
         let targetRef = ''
-        if (args.ref) {
+        if (hasExplicitRef) {
           const resolved = resolveTeamModelRef(args.ref, providers, { healthData })
           if (!resolved.ok) return { ok: false, summary: resolved.error, output: `Error: ${resolved.error}` }
           targetRef = resolved.ref
@@ -677,6 +682,12 @@ export function createTeamworkToolBundle({
         const effectiveIsolate = effectiveMode === 'workspace_write'
           ? (typeof args.isolateWorktree === 'boolean' ? args.isolateWorktree : perms.isolateWorktree !== false)
           : false
+        const effectiveMcpServers = Array.isArray(args.mcpServers)
+          ? args.mcpServers.map(s => String(s || '').trim()).filter(Boolean)
+          : []
+        const effectiveAutoFallback = typeof args.autoFallback === 'boolean'
+          ? args.autoFallback
+          : !(hasExplicitRef || hasPromptPin)
 
         const modelMeta = flattenPublicModels(providers).find(m => m.ref === targetRef)
         const requestedReasoning = String(args.reasoning || parsed?.defaultReasoning || '').trim()
@@ -698,9 +709,9 @@ export function createTeamworkToolBundle({
           allowCommands: effectiveCommands,
           allowWeb: true,
           allowExternalPaths: effectiveIsolate ? false : Boolean(perms.allowExternalPaths),
-          mcpServers: Array.isArray(perms.mcpServers) ? perms.mcpServers : [],
+          mcpServers: effectiveMcpServers,
           isolateWorktree: effectiveIsolate,
-          autoFallback: true,
+          autoFallback: effectiveAutoFallback,
           reasoning: effectiveReasoning,
           maxTurns: effectiveMaxTurns,
           timeoutMs: Math.max(10_000, Math.min(3_600_000, Math.floor(Number(args.timeoutMs) || 1_800_000))),
@@ -738,9 +749,19 @@ export function createTeamworkToolBundle({
         })
         onWorkerChange?.()
         const doneN = (res.results || []).filter(r => r.status === 'completed').length
+        const runningBrief = (res.results || [])
+          .filter(r => r.status === 'running')
+          .slice(0, 3)
+          .map(r => {
+            const label = String(r.role || r.sessionId).slice(0, 16)
+            const phase = r.live?.phaseSummary || (r.lastTool ? `上次 ${r.lastTool}` : '运行中')
+            const idle = typeof r.idleSec === 'number' ? ` · ${r.idleSec}s前活跃` : ''
+            return `${label} T${r.currentTurn || 0} ${phase}${idle}`
+          })
+          .join('；')
         return {
           ok: true,
-          summary: `完成 ${doneN}/${(res.results || []).length}${res.stillRunningIds?.length ? `（运行中 ${res.stillRunningIds.length}）` : ''}`,
+          summary: `完成 ${doneN}/${(res.results || []).length}${res.stillRunningIds?.length ? `（运行中 ${res.stillRunningIds.length}${runningBrief ? `：${runningBrief}` : ''}）` : ''}`,
           output: JSON.stringify(res, null, 2),
         }
       }
@@ -755,22 +776,25 @@ export function createTeamworkToolBundle({
         const contMaxTurns = (rawContTurns === -1 || rawContTurns === '-1')
           ? -1
           : (Number(rawContTurns) >= 1 ? Math.max(1, Math.min(200, Math.floor(Number(rawContTurns)))) : undefined)
+        const runAsync = Boolean(args.async)
         const res = await continueSupplierAgent({
           sessionId,
           prompt,
           maxTurns: contMaxTurns,
           timeoutMs: Math.max(10_000, Math.min(3_600_000, Math.floor(Number(args.timeoutMs) || 1_800_000))),
+          async: runAsync,
           providers,
           onActivity: touchActivity,
-          signal,
+          signal: runAsync ? undefined : signal,
           healthStore,
           sessionsDir,
           auditLog,
         })
+        if (runAsync && !spawnedIds.includes(sessionId)) spawnedIds.push(sessionId)
         onWorkerChange?.()
         return {
           ok: true,
-          summary: `续跑完成 [${sessionId}] · ${res.status}`,
+          summary: runAsync ? `已异步续跑 [${sessionId}]` : `续跑完成 [${sessionId}] · ${res.status}`,
           output: JSON.stringify(res, null, 2),
         }
       }
@@ -835,6 +859,7 @@ export function createTeamworkToolBundle({
             kind: 'parallel',
             role: 'Team Review',
             ref,
+            reasoningEffort: effReasoning,
             status: 'running',
             prompt: prompt.slice(0, 4000),
             parentConversationId: conversationId,

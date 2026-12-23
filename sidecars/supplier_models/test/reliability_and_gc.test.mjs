@@ -393,6 +393,26 @@ describe('v1.8.5 worker timeout, wrap-up, continuation, health clamp, and storag
       }))
       const compacted = compactTurns(hugeTurns)
       assert.ok(JSON.stringify(compacted).length <= 650_000)
+
+      // 7. compactTurns preserves head + tail tool entries (up to 120 + 1 omitted marker) instead of dropping late steps
+      const manyToolsTurn = [{
+        id: 't_many_tools',
+        prompt: 'long task',
+        answer: 'done',
+        tools: Array.from({ length: 150 }, (_, i) => ({
+          id: `tool_${i}`,
+          name: i < 20 ? 'team_spawn_worker' : 'run_command',
+          status: 'ok',
+          summary: `step-${i}`,
+        })),
+      }]
+      const keptTools = compactTurns(manyToolsTurn)[0].tools
+      assert.equal(keptTools.length, 121)
+      assert.equal(keptTools[0].summary, 'step-0')
+      assert.equal(keptTools[19].summary, 'step-19')
+      assert.match(keptTools[20].summary, /已省略中间 30 条/)
+      assert.equal(keptTools[21].summary, 'step-50')
+      assert.equal(keptTools[120].summary, 'step-149')
     } finally {
       fs.rmSync(tmp, { recursive: true, force: true })
     }

@@ -20,10 +20,10 @@ import { applyWorktreeChanges, createIsolatedWorktree, isTransientArtifactPath, 
 export const ESCALATION_PROTOCOL_SUFFIX = [
   '',
   '[Orchestrator 协作与防断流规范]',
-  '1. 大文件分步写入：若需新建超过 250 行的长文件（如完整单页 HTML/SVG 动画或大型源码），严禁在单次 write 工具调用里一次性输出数万字符（会触发网关流超时断连）；必须先用 write 写入基础骨架（控制在 180 行内），再用 edit 工具分 2～3 步依次填入样式、图形与交互脚本。',
+  '1. 大文件合理分段：约 250~500 行以内的常规源码文件可直接一次 `write_file` 完整落盘；仅超长文件（超过 500 行或预计超过 20KB，如大型单页 HTML/SVG 或超长源码）才先用 `write_file` 写主骨架、再用 `edit_file` 分 2～4 次大块补齐，严禁留下大量零散占位符反复小碎步 edit 十几次。',
   '2. 遇难自动退回：若遇到同一编译/测试报错连续尝试 2 次仍未解决、实际代码结构与假设严重冲突、或缺少关键权限，请立即停止盲改，保持代码干净，在最终回复首行输出 `[ESCALATE_TO_MAIN]` 并简述卡点，交回主脑模型接手。',
   '3. 需求歧义反问确认：若并非技术卡死，而是遇到关键需求歧义、破坏性变更或方案二选一需要主脑拍板，切勿盲猜硬改；请保持代码干净，在最终回复首行输出 `[ASK_MAIN]`，简洁列出待确认问题、备选方案与你的推荐项，等待主脑带原会话回复后继续执行。',
-  '4. 闭环优先防内耗：优先推进核心功能实现、构建验证、自动化测试与临时文件清理闭环；文档中的单文件行数上限等属于软性参考，切勿为了凑行数或微调非关键排版反复编辑已成型文件而耗尽执行时长。',
+  '4. 边界自律与闭环优先：只读取自己负责的文件及任务明确指定的共享契约，非必要不要反复读取其他并行工人正在编写的无关文件以免上下文膨胀；核心功能实现并完成 1 次语法/构建自检闭环后立即简洁汇报交卷，切勿为了微调非关键细节反复编辑已成型文件而耗尽时长。',
 ].join('\n')
 
 export const REVIEW_PROTOCOL_RUBRIC = [
@@ -1796,9 +1796,39 @@ export async function waitSupplierAgents({
     }
   }
 
+  const now = Date.now()
   const results = ids.map(id => {
     const s = getAgentSession(id, { sessionsDir })
     if (!s) return { sessionId: id, status: 'not_found' }
+    const isRunning = s.status === 'running'
+    const elapsedSec = s.createdAt ? Math.max(0, Math.round((now - Number(s.createdAt)) / 1000)) : 0
+    const idleSec = s.updatedAt ? Math.max(0, Math.round((now - Number(s.updatedAt)) / 1000)) : 0
+    const liveSummary = isRunning && s.live && typeof s.live === 'object'
+      ? {
+        phase: s.live.phase || '',
+        phaseSummary: summarizeLivePhase(s.live),
+        turn: Number(s.live.turn) || s.currentTurn || 0,
+        ...(s.live.toolName ? { toolName: s.live.toolName } : {}),
+        ...(s.live.toolArgsChars ? { toolArgsChars: Number(s.live.toolArgsChars) || 0 } : {}),
+        ...(Array.isArray(s.live.activeTools) && s.live.activeTools.length ? {
+          activeTools: s.live.activeTools.slice(0, 6).map(a => ({
+            name: a.name || '',
+            status: a.status || '',
+            ...(a.summary ? { summary: String(a.summary).slice(0, 120) } : {}),
+          })),
+        } : {}),
+        ...(s.live.text ? { recentText: String(s.live.text).slice(-300) } : {}),
+      }
+      : null
+    const recentTools = isRunning && Array.isArray(s.toolTrace) && s.toolTrace.length
+      ? s.toolTrace.slice(-6).map(tr => ({
+        turn: tr.turn,
+        tool: tr.tool,
+        ok: tr.ok,
+        ms: tr.ms,
+        summary: String(tr.summary || '').slice(0, 120),
+      }))
+      : null
     return {
       sessionId: s.sessionId,
       ...(s.role ? { role: s.role } : {}),
@@ -1808,6 +1838,11 @@ export async function waitSupplierAgents({
       turnsCompleted: s.turnsCompleted,
       currentTurn: s.currentTurn,
       maxTurns: s.maxTurns,
+      ...(s.lastTool ? { lastTool: s.lastTool } : {}),
+      elapsedSec,
+      ...(isRunning ? { idleSec, updatedAt: s.updatedAt || 0 } : {}),
+      ...(liveSummary ? { live: liveSummary } : {}),
+      ...(recentTools ? { recentTools } : {}),
       filesModified: s.filesModified,
       fileDiffs: s.fileDiffs,
       ...(s.metrics ? { metrics: s.metrics } : {}),
@@ -1819,9 +1854,10 @@ export async function waitSupplierAgents({
   })
 
   const stillRunningIds = results.filter(r => r.status === 'running').map(r => r.sessionId)
+  const settledCount = results.filter(r => r.status !== 'running').length
   return {
     completedAll: stillRunningIds.length === 0,
-    timedOut: stillRunningIds.length > 0 && waitAll,
+    timedOut: waitAll ? stillRunningIds.length > 0 : (stillRunningIds.length > 0 && settledCount === 0),
     stillRunningIds,
     results,
   }
@@ -2175,6 +2211,8 @@ export function getAgentSession(sessionId, { sessionsDir = defaultSessionsDir(),
       allowCommands: mem.allowCommands,
       allowWeb: mem.allowWeb,
       mcpServers: Array.isArray(mem.mcpServers) ? mem.mcpServers : [],
+      reasoning: String(mem.reasoning || ''),
+      reasoningEffort: String(mem.reasoning || ''),
       status: mem.status,
       currentTurn: mem.currentTurn || 0,
       maxTurns: mem.maxTurns || 30,
@@ -2208,6 +2246,8 @@ export function getAgentSession(sessionId, { sessionsDir = defaultSessionsDir(),
     allowCommands: Boolean(raw.allowCommands),
     allowWeb: raw.allowWeb !== false,
     mcpServers: Array.isArray(raw.mcpServers) ? raw.mcpServers : [],
+    reasoning: String(raw.reasoning || ''),
+    reasoningEffort: String(raw.reasoning || ''),
     status: raw.status,
     currentTurn: Number(raw.currentTurn) || 0,
     maxTurns: Number(raw.maxTurns) || 30,
@@ -2292,6 +2332,8 @@ export function listAgentSessions({ limit = 20, sessionsDir = defaultSessionsDir
             parentConversationId: normalizeConversationId(raw.parentConversationId),
             cwd: raw.cwd,
             mode: raw.mode,
+            reasoning: String(raw.reasoning || ''),
+            reasoningEffort: String(raw.reasoning || ''),
             status: raw.status,
             currentTurn: Number(raw.currentTurn) || 0,
             maxTurns: Number(raw.maxTurns) || 30,
@@ -2326,6 +2368,8 @@ export function listAgentSessions({ limit = 20, sessionsDir = defaultSessionsDir
       parentConversationId: normalizeConversationId(s.parentConversationId),
       cwd: s.cwd,
       mode: s.mode,
+      reasoning: String(s.reasoning || ''),
+      reasoningEffort: String(s.reasoning || ''),
       status: s.status,
       currentTurn: s.currentTurn || 0,
       maxTurns: s.maxTurns || 30,
@@ -2402,6 +2446,7 @@ export function getLiveAsk(id, { liveAsksDir = defaultLiveAsksDir() } = {}) {
       fallbackFrom: String(raw.fallbackFrom || ''),
       cwd: '',
       mode: 'read_only',
+      reasoningEffort: String(raw.reasoningEffort || ''),
       status: raw.status || 'completed',
       currentTurn: 1,
       maxTurns: 1,
@@ -2442,6 +2487,7 @@ export function listLiveAsks({ limit = 12, liveAsksDir = defaultLiveAsksDir() } 
         parentConversationId: normalizeConversationId(raw.parentConversationId),
         cwd: '',
         mode: 'read_only',
+        reasoningEffort: String(raw.reasoningEffort || ''),
         status: raw.status || 'completed',
         currentTurn: 1,
         maxTurns: 1,

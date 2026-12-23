@@ -464,6 +464,17 @@ function scoreMnemonDocAffinity(doc, cwd) {
   return score
 }
 
+function readWorkerRuntimeText(mnemonDataDir, target, fallbackFilename) {
+  const memJson = readJsonSafeLocal(join(mnemonDataDir, 'runtime', 'memories.json'))
+  if (Array.isArray(memJson?.entries) && memJson.entries.length > 0) {
+    return memJson.entries
+      .filter(e => e && e.target === target && e.audience !== 'main' && typeof e.content === 'string' && e.content.trim())
+      .map(e => e.content.trim())
+      .join('\n§\n')
+  }
+  return readTextSafeLocal(join(mnemonDataDir, 'runtime', fallbackFilename)).trim()
+}
+
 export function buildMnemonDirectContext({
   mnemonDataDir = defaultMnemonDataDir(),
   cwd = '',
@@ -482,7 +493,7 @@ export function buildMnemonDirectContext({
   const useGraph = sources.memorySpaces !== false
   const isLight = enhancements.lightContext === true
   const isScoped = enhancements.scoped === true
-  const autoCapture = enhancements.autoCapture !== false
+  const autoCapture = enhancements.autoCapture === true
   const requireConfirm = settings.writeConfirmation?.requireConfirm === true
 
   const userCap = isLight ? Math.max(400, Number(lightOpts.userMaxChars) || 1200) : 4000
@@ -504,8 +515,8 @@ export function buildMnemonDirectContext({
   let hasContent = false
 
   if (useRuntime) {
-    const userMd = readTextSafeLocal(join(mnemonDataDir, 'runtime', 'USER.md')).trim()
-    const memoryMd = readTextSafeLocal(join(mnemonDataDir, 'runtime', 'MEMORY.md')).trim()
+    const userMd = readWorkerRuntimeText(mnemonDataDir, 'user', 'USER.md')
+    const memoryMd = readWorkerRuntimeText(mnemonDataDir, 'memory', 'MEMORY.md')
     if (userMd) {
       hasContent = true
       sections.push(`## Layer 1A: 用户画像 (runtime/USER.md)\n${truncateMnemonText(userMd, userCap)}`)
@@ -553,13 +564,13 @@ export function buildMnemonDirectContext({
     ]
     const writeTools = []
     if (canWriteGraph) {
-      writeTools.push(`\`mnemon_remember({ content, category: "decision"|"insight"|"fact"|"preference"|"context", importance: 1..5, tags: [...], entities: [...] })\` 与 \`mnemon_link({ from, to, type: "supersedes"|"causes"|"relates" })\`（沉淀原子根因/决策/约束）`)
+      writeTools.push(`\`mnemon_remember({ content, category: "decision"|"insight"|"fact"|"preference"|"context", importance: 1..5, tags: [...], entities: [...] })\` 与 \`mnemon_link({ source_id, target_id, type: "causal"|"entity"|"semantic"|"supersedes"|"temporal" })\`（沉淀原子根因/决策/约束）`)
     }
     if (canWriteDocs) {
       writeTools.push(`\`mnemon_doc_save({ id?, title, description?, content, sourcePaths? })\`（保存或迭代超过 500 字的多段架构方案/审计报告/交接文档）`)
     }
     if (canWriteRuntime) {
-      writeTools.push(`\`mnemon_runtime_save({ target: "user"|"memory", content, importance?: "critical"|"high"|"normal"|"low", index? })\`（仅在先 \`mnemon_runtime_list\` 确认后，用于长期用户偏好或硬环境约束）`)
+      writeTools.push(`\`mnemon_runtime_save({ target: "user"|"memory", content, importance?: "critical"|"high"|"normal"|"low", audience?: "all"|"main", index? })\`（仅在先 \`mnemon_runtime_list\` 确认后，用于长期用户偏好或硬环境约束）`)
     }
     const layer3Lines = [
       `已通过外部 MCP 挂载 Mnemon（server="${serverId}"），调用任意 Mnemon 工具时必须经由 \`mcp_call_tool\` 传入 \`server: "${serverId}"\`、\`tool\` 与 \`arguments\`。`,
@@ -1389,6 +1400,10 @@ export function createSupplierInjector({
 
     let effectiveRef = ref
     let teamBundle = null
+    let prefixNotices = ''
+    let trailingNotices = ''
+    const progressNotes = []
+    let finalTurnText = ''
     try {
       const providers = getCatalog()
       const mixCfg = loadMixConfig(mixStore)
@@ -1410,9 +1425,13 @@ export function createSupplierInjector({
             mixCfg,
             toolsMode,
           })
-          pushDelta(`> ${banner}\n\n`)
+          const bannerMd = `> ${banner}\n\n`
+          prefixNotices += bannerMd
+          pushDelta(bannerMd)
           if (teamworkCtx.parsed?.warnings?.length) {
-            pushDelta(`> ⚠️ ${teamworkCtx.parsed.warnings.join('；')}\n\n`)
+            const warnMd = `> ⚠️ ${teamworkCtx.parsed.warnings.join('；')}\n\n`
+            prefixNotices += warnMd
+            pushDelta(warnMd)
           }
         }
       }
@@ -1509,7 +1528,9 @@ export function createSupplierInjector({
         }
 
         if (toolsMode === 'full' && !executor.hasWorkspace && !executor.allowExternalPaths) {
-          pushDelta(`> ${noticeText('未检测到已打开的工作目录，本次仅启用联网工具；请先打开项目文件夹或在右侧控制台设置工作目录。')}\n\n`)
+          const wsWarn = `> ${noticeText('未检测到已打开的工作目录，本次仅启用联网工具；请先打开项目文件夹或在右侧控制台设置工作目录。')}\n\n`
+          prefixNotices += wsWarn
+          pushDelta(wsWarn)
         }
 
         const provider = resolveModelRef(effectiveRef, providers)
@@ -1569,10 +1590,15 @@ export function createSupplierInjector({
           if (turn > 1) compactProtocolToolOutputs(provider.protocol, protocolMessages, chatCompactBudget)
           let sepAdded = false
           let turnEmitted = false
+          let turnText = ''
+          const wasContinuing = continuing
           const separateFromPreviousTurn = answer.length > 0 && !continuing
           continuing = false
           const onTurnDelta = d => {
-            if (d) turnEmitted = true
+            if (d) {
+              turnEmitted = true
+              turnText += d
+            }
             if (separateFromPreviousTurn && !sepAdded && d) {
               sepAdded = true
               pushDelta('\n\n')
@@ -1621,7 +1647,9 @@ export function createSupplierInjector({
             if (turn === 1 && !answer && hasImages && !imagesStripped && isImagesUnsupportedError(err?.message || err)) {
               imagesStripped = true
               protocolMessages = formatProtocolMessages(textOnlyMessages(), provider.protocol)
-              pushDelta(`> ${noticeText('当前模型不支持图片输入，已自动回退为纯文本回答。')}\n\n`)
+              const imgNote = `> ${noticeText('当前模型不支持图片输入，已自动回退为纯文本回答。')}\n\n`
+              prefixNotices += imgNote
+              pushDelta(imgNote)
               turn -= 1
               continue
             }
@@ -1661,6 +1689,7 @@ export function createSupplierInjector({
               lengthRetries++
               continuing = true
               retryEmpty = false
+              finalTurnText = wasContinuing ? `${finalTurnText}${turnText}` : turnText
               appendContinuation(provider.protocol, protocolMessages, res.text)
               continue
             }
@@ -1673,14 +1702,21 @@ export function createSupplierInjector({
               continue
             }
             if (answer.trim() && !res.toolCalls?.length) {
-              pushDelta(`\n\n> ${noticeText('响应已达到长度限制，可回复「继续」接着输出。')}`)
+              if (turnText.trim()) finalTurnText = wasContinuing ? `${finalTurnText}${turnText}` : turnText
+              const lenNote = `\n\n> ${noticeText('响应已达到长度限制，可回复「继续」接着输出。')}`
+              trailingNotices += lenNote
+              pushDelta(lenNote)
               needsAnswer = false
               break
             }
             throw new Error('响应已达到长度限制，请继续提问或缩小请求范围。')
           }
           if (!res.toolCalls?.length) {
-            if (res.text?.trim()) { needsAnswer = false; break }
+            if (res.text?.trim()) {
+              finalTurnText = wasContinuing ? `${finalTurnText}${turnText}` : turnText
+              needsAnswer = false
+              break
+            }
             if (canRetryEmpty && canContinueTurn) {
               retryEmpty = true
               continuing = !separateFromPreviousTurn && answer.length > 0
@@ -1690,10 +1726,16 @@ export function createSupplierInjector({
             if (!answer.trim()) {
               throw new Error('供应商结束了响应流，但未返回回答或工具调用。')
             }
-            pushDelta(`\n\n> ${noticeText('供应商在后续轮次未返回回答，请重试或更换模型。')}`)
+            const emptyNote = `\n\n> ${noticeText('供应商在后续轮次未返回回答，请重试或更换模型。')}`
+            trailingNotices += emptyNote
+            pushDelta(emptyNote)
             needsAnswer = false
             break
           }
+          if (turnText.trim()) {
+            progressNotes.push({ turn, text: turnText.trim() })
+          }
+          finalTurnText = ''
           retryEmpty = false
           needsAnswer = true
 
@@ -1739,6 +1781,7 @@ export function createSupplierInjector({
           controller.signal.throwIfAborted()
           compactProtocolToolOutputs(provider.protocol, protocolMessages, chatCompactBudget)
           let wrapSepAdded = false
+          let wrapText = ''
           const needWrapSep = answer.length > 0
           try {
             beginModelCall()
@@ -1751,6 +1794,7 @@ export function createSupplierInjector({
               signal: controller.signal,
               providers,
               onDelta: d => {
+                if (d) wrapText += d
                 if (needWrapSep && !wrapSepAdded && d) {
                   wrapSepAdded = true
                   pushDelta('\n\n')
@@ -1767,35 +1811,62 @@ export function createSupplierInjector({
             endModelCall()
             if (controller.signal.aborted) throw wrapErr
           }
+          if (wrapText.trim()) finalTurnText = wrapText
           const notice = loopStoppedNotice || `已达到本轮工具调用上限（${maxChatToolTurns} 轮），可回复「继续」接着执行。`
           if (!answer.trim()) throw new Error(notice)
-          pushDelta(`\n\n> ${noticeText(notice)}`)
+          const limitNote = `\n\n> ${noticeText(notice)}`
+          trailingNotices += limitNote
+          pushDelta(limitNote)
         }
       }
 
       controller.signal.throwIfAborted()
+      if (teamBundle?.cancelRunningWorkers) {
+        const leftover = await teamBundle.cancelRunningWorkers().catch(() => [])
+        if (leftover.length) {
+          const orphanNote = `\n\n> ⚠️ ${noticeText(`检测到 ${leftover.length} 个未收束的后台子代理仍在运行，已自动中止以防后台继续改动工作区。`)}`
+          trailingNotices += orphanNote
+          pushDelta(orphanNote)
+        }
+      }
       if (!answer.trim()) throw new Error('供应商未返回回答。')
       finished = true
       if (flushTimer) { clearTimeout(flushTimer); flushTimer = null }
       pendingDelta = ''
       pendingReasoning = ''
       await flushChain.catch(() => {})
+      let finalAnswer = answer
+      let finalReasoning = reasoningFull
+      if (
+        progressNotes.length >= 4
+        && finalTurnText.trim().length >= 100
+        && progressNotes.every(n => n.text.length <= 800)
+      ) {
+        const notesBlock = [
+          `[执行过程记录（共 ${progressNotes.length} 步中间进度，已自动归档以保持最终回复整洁）]`,
+          ...progressNotes.map(n => `· [第 ${n.turn} 轮] ${n.text.replace(/\s+/g, ' ')}`),
+        ].join('\n')
+        finalReasoning = finalReasoning
+          ? `${finalReasoning}\n\n${notesBlock}`
+          : notesBlock
+        finalAnswer = `${prefixNotices}${finalTurnText.trim()}${trailingNotices}`
+      }
       recordSuccess(effectiveRef, lastModelCallMs || Math.min(120_000, Date.now() - reqState.startedAt), healthStore)
       const metrics = buildMetrics()
-      await evaluate(entry, `globalThis.__agySupplierHost?.complete(${JSON.stringify(id)}, ${JSON.stringify(answer)}, ${JSON.stringify(convId)}, ${JSON.stringify(reasoningFull)}, ${JSON.stringify(metrics)}) ? 1 : 0`).catch(() => {})
-      lastRequest = { ...reqState, ref: effectiveRef, ms: Date.now() - reqState.startedAt, status: 'ok', chars: answer.length, ...(metrics ? { metrics } : {}) }
+      await evaluate(entry, `globalThis.__agySupplierHost?.complete(${JSON.stringify(id)}, ${JSON.stringify(finalAnswer)}, ${JSON.stringify(convId)}, ${JSON.stringify(finalReasoning)}, ${JSON.stringify(metrics)}) ? 1 : 0`).catch(() => {})
+      lastRequest = { ...reqState, ref: effectiveRef, ms: Date.now() - reqState.startedAt, status: 'ok', chars: finalAnswer.length, ...(metrics ? { metrics } : {}) }
     } catch (error) {
       finished = true
       if (flushTimer) { clearTimeout(flushTimer); flushTimer = null }
       pendingDelta = ''
       pendingReasoning = ''
       await flushChain.catch(() => {})
+      if (teamBundle?.cancelRunningWorkers) {
+        await teamBundle.cancelRunningWorkers().catch(() => {})
+      }
       const reasonMsg = controller.signal.reason?.message || ''
       const userStopped = controller.signal.aborted && reasonMsg === '用户停止生成'
       if (userStopped) {
-        if (teamBundle?.cancelRunningWorkers) {
-          await teamBundle.cancelRunningWorkers().catch(() => {})
-        }
         const metrics = buildMetrics()
         await evaluate(entry, `globalThis.__agySupplierHost?.stopped(${JSON.stringify(id)}, ${JSON.stringify(convId)}, ${JSON.stringify(metrics)}) ? 1 : 0`).catch(() => {})
         lastRequest = { ...reqState, ref: effectiveRef, ms: Date.now() - reqState.startedAt, status: 'stopped', chars: answer.length }

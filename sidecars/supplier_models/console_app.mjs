@@ -306,13 +306,15 @@ async function patchMix(patch) {
   await bridge.callTool('supplier_app_mix', patch)
 }
 
-function formatMetricsLine(m) {
-  if (!m || typeof m !== 'object') return ''
+function formatMetricsLine(m, reasoningEffort = '') {
+  const eff = String(reasoningEffort || '').trim()
+  const hasM = Boolean(m && typeof m === 'object' && (m.tokPerSec > 0 || m.contextTokens > 0 || (m.cacheHitPct !== null && m.cacheHitPct !== undefined)))
+  if (!eff && !hasM) return ''
   const fmtK = n => (n >= 1000 ? (n >= 100000 ? Math.round(n / 1000) + 'k' : (n / 1000).toFixed(1) + 'k') : String(n || 0))
-  const parts = []
-  if (m.tokPerSec > 0) parts.push('速度 ' + Number(m.tokPerSec).toFixed(1) + ' tok/s')
-  if (m.cacheHitPct !== null && m.cacheHitPct !== undefined) parts.push('缓存 ' + Number(m.cacheHitPct).toFixed(1) + '%')
-  if (m.contextTokens > 0 && m.contextWindow > 0) {
+  const parts = ['思考 ' + (eff || '默认')]
+  if (m?.tokPerSec > 0) parts.push('速度 ' + Number(m.tokPerSec).toFixed(1) + ' tok/s')
+  if (m && m.cacheHitPct !== null && m.cacheHitPct !== undefined) parts.push('缓存 ' + Number(m.cacheHitPct).toFixed(1) + '%')
+  if (m?.contextTokens > 0 && m?.contextWindow > 0) {
     parts.push('上下文 ' + fmtK(m.contextTokens) + '/' + fmtK(m.contextWindow) + ' (' + Number(m.contextPct || 0).toFixed(1) + '%)')
   }
   return parts.join(' · ')
@@ -704,6 +706,7 @@ function renderAll(d) {
     let desc = s.status === 'running'
       ? ('运行中 · 第 ' + (s.currentTurn || 1) + '/' + (s.maxTurns === -1 ? '∞' : (s.maxTurns || 30)) + ' 轮' + (s.livePhase ? ' · ' + s.livePhase : (s.lastTool ? ' · ' + s.lastTool : '')))
       : (s.status + ' · ' + (s.toolCalls || 0) + '步 · 改' + ((s.filesModified || []).length) + '文件')
+    if (s.reasoningEffort) desc += ' · 思考 ' + s.reasoningEffort
     if (s.isolated) desc += ' · ' + (s.worktreeStatus || 'worktree')
     const label = (s.role ? s.role + ' · ' : '') + (s.ref || s.sessionId)
     const row = makeRow(label, desc, dotCls, s.sessionId)
@@ -770,7 +773,7 @@ function renderAll(d) {
     if (expandedSessions.has(s.sessionId)) {
       const det = sessionDetails.get(s.sessionId)
       const lines = []
-      const metricsLine = formatMetricsLine(det?.metrics || s.metrics)
+      const metricsLine = formatMetricsLine(det?.metrics || s.metrics, det?.reasoningEffort || s.reasoningEffort || '')
       if (metricsLine) lines.push('遥测: ' + metricsLine)
       if (det?.mcpServers?.length) lines.push('MCP: ' + det.mcpServers.join(', '))
       if (det?.lastError) lines.push('Error: ' + det.lastError)

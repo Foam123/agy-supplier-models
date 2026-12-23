@@ -2177,4 +2177,81 @@ describe('runtime.js DOM, routing, streaming, context, and UX fixes', () => {
       env.cleanup()
     }
   })
+
+  it('displays worker reasoning effort alongside speed and context in overview rows and worker drawer metrics bar', () => {
+    const env = createHarness({ preferredLocale: 'zh-CN' })
+    try {
+      const ovPanel = env.doc.body.appendChild(env.doc.createElement('div'))
+      ovPanel.setAttribute('data-testid', 'overview-panel')
+      const now = Date.now()
+      env.sandbox.__agySupplierHost.workerSessions([
+        {
+          sessionId: 'sa_eff_hi',
+          kind: 'agent',
+          ref: 'prov_a::auto/kimi-k3.2-flash',
+          role: '便利店工人',
+          reasoningEffort: 'high',
+          parentConversationId: 'convA',
+          status: 'completed',
+          currentTurn: 12,
+          maxTurns: 90,
+          metrics: { tokPerSec: 120.4, contextTokens: 150000, contextWindow: 1000000, contextPct: 15.0 },
+          toolCalls: 20,
+          filesModified: ['src/store.js'],
+          createdAt: now - 8000,
+          updatedAt: now - 1000,
+        },
+        {
+          sessionId: 'sa_eff_med',
+          kind: 'agent',
+          ref: 'prov_a::auto/kimi-k3.2-flash',
+          role: '设施工人',
+          reasoningEffort: 'medium',
+          parentConversationId: 'convA',
+          status: 'running',
+          currentTurn: 5,
+          maxTurns: 80,
+          livePhase: '思考中 (500字)',
+          metrics: { tokPerSec: 98.0, contextTokens: 80000, contextWindow: 1000000, contextPct: 8.0 },
+          toolCalls: 8,
+          filesModified: [],
+          createdAt: now - 4000,
+          updatedAt: now,
+        },
+      ])
+
+      const ovBox = env.doc.querySelector('[data-agy-supplier-worker-overview]')
+      const rowHi = ovBox.querySelector('[data-agy-supplier-worker-open="sa_eff_hi"]')
+      const rowMed = ovBox.querySelector('[data-agy-supplier-worker-open="sa_eff_med"]')
+      assert.match(rowHi.querySelector('.agy-sup-wo-sub').textContent, /思考 高/)
+      assert.match(rowHi.querySelector('.agy-sup-wo-sub').textContent, /120 tok\/s/)
+      assert.match(rowMed.querySelector('.agy-sup-wo-sub').textContent, /思考 中/)
+
+      env.clickEl(rowHi)
+      env.sandbox.__agySupplierHost.workerDetail({
+        sessionId: 'sa_eff_hi',
+        ref: 'prov_a::auto/kimi-k3.2-flash',
+        role: '便利店工人',
+        reasoningEffort: 'high',
+        parentConversationId: 'convA',
+        mode: 'workspace_write',
+        status: 'completed',
+        currentTurn: 12,
+        maxTurns: 90,
+        metrics: { tokPerSec: 120.4, contextTokens: 150000, contextWindow: 1000000, contextPct: 15.0 },
+        conversation: [{ role: 'user', text: '写 store.js' }],
+        createdAt: now - 8000,
+        updatedAt: now - 1000,
+      }, 'sa_eff_hi')
+
+      const metricsBar = env.doc.querySelector('[data-agy-supplier-wd-metrics]')
+      assert.ok(metricsBar, 'drawer metrics bar should render')
+      const chips = [...metricsBar.querySelectorAll('.agy-sup-wd-metric')].map(el => el.textContent)
+      assert.equal(chips[0], '思考 高')
+      assert.ok(chips.some(c => c.includes('120.4 tok/s')))
+      assert.ok(chips.some(c => c.includes('15.0%')))
+    } finally {
+      env.cleanup()
+    }
+  })
 })

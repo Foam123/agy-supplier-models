@@ -1128,6 +1128,7 @@ describe('injector.mjs CDP orchestration and main.mjs Web UI safety', () => {
       assert.ok(fullCtx.indexOf('[bbbb2222]') < fullCtx.indexOf('[aaaa1111]'), 'workspace-matched doc should rank first')
       assert.ok(fullCtx.includes('server: "agy-mnemon_mnemon"'))
       assert.ok(fullCtx.includes('mnemon_remember'))
+      assert.ok(fullCtx.includes('mnemon_link({ source_id, target_id, type: "causal"|"entity"|"semantic"|"supersedes"|"temporal" })'))
       assert.ok(fullCtx.includes('主动记录已开启'))
       assert.ok(fullCtx.includes('🧠 Memory:'))
 
@@ -1169,7 +1170,30 @@ describe('injector.mjs CDP orchestration and main.mjs Web UI safety', () => {
       assert.ok(noAutoCtx.includes('mnemon_remember'))
       assert.equal(noAutoCtx.includes('主动记录已开启'), false)
 
-      // 5. Missing dir returns empty string cleanly
+      // 5. audience="main" entries in memories.json are filtered out for workers; omitted autoCapture defaults to false
+      fs.writeFileSync(path.join(tmp, 'runtime', 'memories.json'), JSON.stringify({
+        version: 1,
+        entries: [
+          { target: 'user', importance: 'normal', content: '通用用户画像：不要弹黑窗。' },
+          { target: 'user', importance: 'high', audience: 'main', content: '仅主代理路由规则：派发内部工人1/2/3先调 jev_decide。' },
+          { target: 'memory', importance: 'critical', content: '全局项目约束：GBK 无 BOM。' },
+        ],
+      }), 'utf8')
+      fs.writeFileSync(path.join(tmp, 'agy-settings.json'), JSON.stringify({
+        sources: { runtime: true, documents: true, memorySpaces: true },
+        enhancements: { lightContext: false, scoped: false },
+      }), 'utf8')
+      const filteredCtx = buildMnemonDirectContext({
+        mnemonDataDir: tmp,
+        mcpServers: [{ id: 'agy-mnemon_mnemon', alias: 'mnemon' }],
+        mode: 'workspace_write',
+      })
+      assert.ok(filteredCtx.includes('通用用户画像：不要弹黑窗。'))
+      assert.equal(filteredCtx.includes('仅主代理路由规则'), false, 'audience=main entry must not leak into worker prompt')
+      assert.ok(filteredCtx.includes('全局项目约束：GBK 无 BOM。'))
+      assert.equal(filteredCtx.includes('主动记录已开启'), false, 'omitted autoCapture should default to false like agy-mnemon')
+
+      // 6. Missing dir returns empty string cleanly
       assert.equal(buildMnemonDirectContext({ mnemonDataDir: path.join(tmp, 'does-not-exist') }), '')
     } finally {
       fs.rmSync(tmp, { recursive: true, force: true })
@@ -1360,12 +1384,211 @@ describe('injector.mjs CDP orchestration and main.mjs Web UI safety', () => {
       assert.match(completeExpr, /TEAM_DONE_AFTER_ACTIVE_WORKER/)
       assert.equal(events.some(e => e.includes('__agySupplierHost?.error("req_active_worker"')), false)
 
-      // Case B: hung worker produces zero activity -> MUST still hit idle timeout!
+      // Case B: hung worker produces zero activity -> MUST still hit idle timeout and cancel orphan worker!
       sendReq('req_hung_worker', 'hung-worker-case')
       const errExpr = await waitForEvent(e => e.includes('__agySupplierHost?.error("req_hung_worker"'))
       assert.match(errExpr, /供应商调用空闲超时（20 分钟无进展）/)
+      // Verify the hung background worker session was cancelled on error path (not left running as orphan)
+      assert.ok(lastSpawnedSid, 'expected hung worker sessionId')
+      const hungSession = JSON.parse(fs.readFileSync(path.join(sessionsDir, `${lastSpawnedSid}.json`), 'utf8'))
+      assert.equal(hungSession.status, 'cancelled', 'orphan worker must be cancelled on lead error/timeout')
     } finally {
       try { hungWorkerRes?.end() } catch {}
+      localInj.stop()
+      localCdp.close()
+      mockProv.close()
+      fs.rmSync(tmp, { recursive: true, force: true })
+    }
+  })
+
+  it('auto-cancels orphan workers on early lead completion and archives verbose intermediate progress notes into reasoning', async () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-inj-archive-'))
+    const workspace = path.join(tmp, 'ws')
+    const sessionsDir = path.join(tmp, 'sessions')
+    const portFile = path.join(tmp, 'DevToolsActivePort')
+    const mixStore = path.join(tmp, 'mix.json')
+    const healthStore = path.join(tmp, 'health.json')
+    fs.mkdirSync(workspace, { recursive: true })
+    fs.writeFileSync(path.join(workspace, 'f.txt'), 'content', 'utf8')
+
+    let orphanRes = null
+    let leadTurn = 0
+    const mockProv = http.createServer((req, res) => {
+      let body = ''
+      req.on('data', c => { body += c })
+      req.on('end', () => {
+        const payload = JSON.parse(body || '{}')
+        const msgs = payload.messages || []
+        const userText = msgs.filter(m => m.role === 'user').map(m => String(m.content || '')).join('\n')
+        const isLead = msgs.some(m => m.role === 'system' && String(m.content || '').includes('Team Lead'))
+        res.writeHead(200, { 'content-type': 'text/event-stream' })
+
+        if (!isLead && userText.includes('ORPHAN_FOREVER')) {
+          orphanRes = res
+          res.flushHeaders?.()
+          return
+        }
+
+        leadTurn++
+        if (leadTurn === 1) {
+          // Turn 1: spawn an orphan worker (never waited) + emit short progress monologue
+          res.write(`data: ${JSON.stringify({
+            choices: [{
+              delta: {
+                content: '进度第1步：启动后台工人检查环境。',
+                tool_calls: [{
+                  index: 0,
+                  id: 'call_spawn_orphan',
+                  type: 'function',
+                  function: { name: 'team_spawn_worker', arguments: JSON.stringify({ role: 'Orphan Worker', task: 'ORPHAN_FOREVER' }) },
+                }],
+              },
+              finish_reason: null,
+            }],
+          })}\n\n`)
+          res.write(`data: ${JSON.stringify({ choices: [{ delta: {}, finish_reason: 'tool_calls' }] })}\n\n`)
+          res.end('data: [DONE]\n\n')
+          return
+        }
+        if (leadTurn <= 4) {
+          res.write(`data: ${JSON.stringify({
+            choices: [{
+              delta: {
+                content: `进度第${leadTurn}步：继续核对文件状态。`,
+                tool_calls: [{
+                  index: 0,
+                  id: `call_read_${leadTurn}`,
+                  type: 'function',
+                  function: { name: 'read_file', arguments: JSON.stringify({ path: 'f.txt' }) },
+                }],
+              },
+              finish_reason: null,
+            }],
+          })}\n\n`)
+          res.write(`data: ${JSON.stringify({ choices: [{ delta: {}, finish_reason: 'tool_calls' }] })}\n\n`)
+          res.end('data: [DONE]\n\n')
+          return
+        }
+        const finalSummary = '## 最终交付汇总\n\n本次任务已全部完成并通过多维度核查：工作区文件结构完整、核心模块逻辑清晰、边界条件覆盖完备，所有自动化验收指标均达到预期标准，未发现阻断性异常或遗留风险。详细结论与交付产物路径已经核对确认，可直接投入后续开发或上线使用。'
+        res.write(`data: ${JSON.stringify({ choices: [{ delta: { reasoning_content: '最终收尾思考', content: finalSummary }, finish_reason: null }] })}\n\n`)
+        res.write(`data: ${JSON.stringify({ choices: [{ delta: {}, finish_reason: 'stop' }] })}\n\n`)
+        res.end('data: [DONE]\n\n')
+      })
+    })
+    await new Promise(resolve => mockProv.listen(0, '127.0.0.1', resolve))
+    const mockProvPort = mockProv.address().port
+
+    let localWs = null
+    const events = []
+    const localCdp = http.createServer((req, res) => {
+      if (req.url === '/json/list') {
+        res.writeHead(200, { 'content-type': 'application/json' })
+        res.end(JSON.stringify([{
+          id: 'archive-page-1',
+          type: 'page',
+          title: 'Antigravity',
+          url: 'http://127.0.0.1:4100/c/conv_archive',
+          webSocketDebuggerUrl: `ws://127.0.0.1:${localCdp.address().port}/devtools/page/archive-page-1`,
+        }]))
+        return
+      }
+      res.writeHead(404).end()
+    })
+    localCdp.on('upgrade', (req, socket) => {
+      const accept = crypto.createHash('sha1').update(`${req.headers['sec-websocket-key']}258EAFA5-E914-47DA-95CA-C5AB0DC85B11`).digest('base64')
+      socket.write(`HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n`)
+      localWs = attachWs(socket, raw => {
+        const msg = JSON.parse(raw)
+        if (msg.method === 'Runtime.evaluate') {
+          const expr = msg.params?.expression || ''
+          events.push(expr)
+          if (expr.includes('__agySupplier?.version')) {
+            localWs.send({ id: msg.id, result: { result: { value: PKG_VERSION } } })
+            return
+          }
+          localWs.send({ id: msg.id, result: { result: { value: 1 } } })
+          return
+        }
+        localWs.send({ id: msg.id, result: {} })
+      })
+    })
+    await new Promise(resolve => localCdp.listen(0, '127.0.0.1', resolve))
+    fs.writeFileSync(portFile, `${localCdp.address().port}\n/devtools/browser/test\n`, 'utf8')
+
+    const localInj = createSupplierInjector({
+      getCatalog: () => [{
+        id: 'mock',
+        name: 'Mock',
+        protocol: 'openai',
+        baseUrl: `http://127.0.0.1:${mockProvPort}/v1`,
+        apiKey: 'sk-arch',
+        models: ['lead-model'],
+      }],
+      portFile,
+      mixStore,
+      healthStore,
+      sessionsDir,
+      historyDir: path.join(tmp, 'history'),
+      uiStatePath: path.join(tmp, 'ui.json'),
+      activeWorkspaceStore: path.join(tmp, 'ws.json'),
+      activeConversationStore: path.join(tmp, 'conv.json'),
+      mnemonDataDir: path.join(tmp, 'mnemon-empty'),
+      flushIntervalMs: 10,
+      pollIntervalMs: 80,
+      idleTimeoutMs: 5000,
+      hardTimeoutMs: 15_000,
+      log: () => {},
+    })
+
+    try {
+      const waitEnd = Date.now() + 3000
+      while (!localWs && Date.now() < waitEnd) await new Promise(r => setTimeout(r, 20))
+      assert.ok(localWs)
+      await new Promise(r => setTimeout(r, 60))
+
+      localWs.send({
+        method: 'Runtime.bindingCalled',
+        params: {
+          name: '__agySupplierBridge',
+          payload: JSON.stringify({
+            type: 'complete',
+            requestId: 'req_archive_orphan',
+            conversationId: 'conv_archive',
+            ref: 'mock::lead-model',
+            cwd: workspace,
+            toolsMode: 'web_readonly',
+            messages: [{ role: 'user', content: '/teamwork [skip-interview] 测试归档与孤儿清理' }],
+          }),
+        },
+      })
+
+      const deadline = Date.now() + 6000
+      let completeExpr = ''
+      while (Date.now() < deadline) {
+        completeExpr = events.find(e => e.includes('__agySupplierHost?.complete("req_archive_orphan"')) || ''
+        if (completeExpr) break
+        await new Promise(r => setTimeout(r, 25))
+      }
+      assert.ok(completeExpr, 'expected complete event')
+      // Parse complete(id, answer, convId, reasoning, metrics) arguments
+      const m = completeExpr.match(/complete\(([\s\S]+)\) \? 1 : 0$/)
+      assert.ok(m)
+      const [reqId, finalAns, _cid, finalReason] = JSON.parse(`[${m[1]}]`)
+      assert.equal(reqId, 'req_archive_orphan')
+      assert.match(finalAns, /团队模式/)
+      assert.match(finalAns, /最终交付汇总/)
+      assert.match(finalAns, /未收束的后台子代理仍在运行，已自动中止/)
+      assert.equal(finalAns.includes('进度第2步'), false, 'intermediate progress monologue should be archived out of final answer')
+      assert.match(finalReason, /执行过程记录/)
+      assert.match(finalReason, /进度第2步/)
+
+      // Verify orphan worker session was cancelled
+      const sessionFiles = fs.readdirSync(sessionsDir).filter(f => f.endsWith('.json')).map(f => JSON.parse(fs.readFileSync(path.join(sessionsDir, f), 'utf8')))
+      const orphan = sessionFiles.find(s => s.role === 'Orphan Worker')
+      assert.ok(orphan)
+      assert.equal(orphan.status, 'cancelled')
+    } finally {
+      try { orphanRes?.end() } catch {}
       localInj.stop()
       localCdp.close()
       mockProv.close()

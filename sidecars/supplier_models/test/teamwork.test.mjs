@@ -515,4 +515,184 @@ describe('teamwork.mjs parser, free assignment resolver, and orchestration tools
       fs.rmSync(tmp, { recursive: true, force: true })
     }
   })
+
+  it('exposes running worker live status & timedOut=true on waitAll=false timeout, supports async team_continue_worker, trims default mcpServers, and protects pinned model from autoFallback', async () => {
+    clearMemorySessionsForTest()
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-tw-opt-'))
+    const workspace = path.join(tmp, 'ws')
+    const sessionsDir = path.join(tmp, 'sessions')
+    const healthStore = path.join(tmp, 'health.json')
+    fs.mkdirSync(workspace, { recursive: true })
+    fs.writeFileSync(path.join(workspace, 'demo.txt'), 'hello-opt\n', 'utf8')
+
+    let workerStage = 0
+    const seenToolNamesByTask = new Map()
+    const seenModels = []
+    const server = http.createServer((req, res) => {
+      let body = ''
+      req.on('data', chunk => { body += chunk })
+      req.on('end', () => {
+        const payload = JSON.parse(body || '{}')
+        const model = payload.model
+        seenModels.push(model)
+        const userText = (payload.messages || []).filter(m => m.role === 'user').map(m => String(m.content || '')).join('\n')
+        const toolNames = (payload.tools || []).map(t => t.function?.name).filter(Boolean)
+        if (userText.includes('PINNED_404_MODEL') && model === 'kimi-k3.2-flash') {
+          res.writeHead(404, { 'content-type': 'application/json' })
+          res.end(JSON.stringify({ error: { message: 'model_not_found' } }))
+          return
+        }
+        if (userText.includes('CHECK_DEFAULT_MCP')) {
+          seenToolNamesByTask.set('default_mcp', toolNames)
+        }
+        if (userText.includes('ASYNC_CONT_FOLLOWUP')) {
+          workerStage++
+          res.writeHead(200, { 'content-type': 'text/event-stream' })
+          setTimeout(() => {
+            res.write(`data: ${JSON.stringify({ choices: [{ delta: { content: `ASYNC_CONT_OK_${workerStage}` }, finish_reason: null }] })}\n\n`)
+            res.write(`data: ${JSON.stringify({ choices: [{ delta: {}, finish_reason: 'stop' }] })}\n\n`)
+            res.end('data: [DONE]\n\n')
+          }, 120)
+          return
+        }
+        if (userText.includes('SLOW_LIVE_WORKER')) {
+          const hasToolResult = (payload.messages || []).some(m => m.role === 'tool')
+          res.writeHead(200, { 'content-type': 'text/event-stream' })
+          if (!hasToolResult) {
+            res.write(`data: ${JSON.stringify({
+              choices: [{
+                delta: {
+                  tool_calls: [{
+                    index: 0,
+                    id: 'call_read_demo',
+                    type: 'function',
+                    function: { name: 'read_file', arguments: JSON.stringify({ path: 'demo.txt' }) },
+                  }],
+                },
+                finish_reason: null,
+              }],
+            })}\n\n`)
+            res.write(`data: ${JSON.stringify({ choices: [{ delta: {}, finish_reason: 'tool_calls' }] })}\n\n`)
+            res.end('data: [DONE]\n\n')
+            return
+          }
+          // Second turn streams slowly so team_wait_workers(waitAll=false, timeoutMs=1000) hits timeout while actively running
+          const chunks = ['正在整理最终结果…', '第一部分完成…', 'SLOW_LIVE_DONE']
+          let i = 0
+          const send = () => {
+            if (res.writableEnded || res.destroyed) return
+            if (i < chunks.length) {
+              res.write(`data: ${JSON.stringify({ choices: [{ delta: { content: chunks[i++] }, finish_reason: null }] })}\n\n`)
+              setTimeout(send, i === 1 ? 150 : 650)
+              return
+            }
+            res.write(`data: ${JSON.stringify({ choices: [{ delta: {}, finish_reason: 'stop' }] })}\n\n`)
+            res.end('data: [DONE]\n\n')
+          }
+          setTimeout(send, 80)
+          return
+        }
+        res.writeHead(200, { 'content-type': 'text/event-stream' })
+        res.write(`data: ${JSON.stringify({ choices: [{ delta: { content: `OK:${model}` }, finish_reason: null }] })}\n\n`)
+        res.write(`data: ${JSON.stringify({ choices: [{ delta: {}, finish_reason: 'stop' }] })}\n\n`)
+        res.end('data: [DONE]\n\n')
+      })
+    })
+    await new Promise(resolve => server.listen(0, '127.0.0.1', resolve))
+    const { port } = server.address()
+
+    const providers = [{
+      id: 'mock',
+      name: 'Mock',
+      protocol: 'openai',
+      baseUrl: `http://127.0.0.1:${port}/v1`,
+      apiKey: 'sk-opt',
+      models: ['kimi-k3.2-flash', 'deepseek-v4-flash'],
+    }]
+
+    try {
+      const bundle = createTeamworkToolBundle({
+        cwd: workspace,
+        toolsMode: 'full',
+        perms: {
+          isolateWorktree: false,
+          allowExternalPaths: false,
+          mcpServers: ['labview-mcp_labview', 'chrome-devtools'],
+        },
+        providers,
+        healthStore,
+        sessionsDir,
+        conversationId: 'conv-tw-opt',
+      })
+
+      // 1. Default team_spawn_worker does NOT inject parent mcpServers unless explicitly requested
+      const mcpCheckSpawn = await bundle.execute('team_spawn_worker', {
+        role: '纯代码工人',
+        task: 'CHECK_DEFAULT_MCP',
+        ref: 'mock::deepseek-v4-flash',
+      })
+      assert.equal(mcpCheckSpawn.ok, true)
+      const mcpSid = JSON.parse(mcpCheckSpawn.output).sessionId
+      await bundle.execute('team_wait_workers', { sessionIds: [mcpSid], waitAll: true, timeoutMs: 5000 })
+      const workerTools = seenToolNamesByTask.get('default_mcp') || []
+      assert.equal(workerTools.includes('mcp_call_tool'), false, 'default worker should not mount parent MCP tools')
+
+      // 2. Explicit ref protects against silent autoFallback when model fails with 404
+      const pinnedSpawn = await bundle.execute('team_spawn_worker', {
+        role: '指定模型工人',
+        task: 'PINNED_404_MODEL',
+        ref: 'mock::kimi-k3.2-flash',
+      })
+      assert.equal(pinnedSpawn.ok, true)
+      const pinnedSid = JSON.parse(pinnedSpawn.output).sessionId
+      const pinnedWait = await bundle.execute('team_wait_workers', { sessionIds: [pinnedSid], waitAll: true, timeoutMs: 5000 })
+      const pinnedResult = JSON.parse(pinnedWait.output).results[0]
+      assert.equal(pinnedResult.status, 'error', 'explicitly pinned ref must not silently fallback to another model')
+      assert.equal(pinnedResult.ref, 'mock::kimi-k3.2-flash')
+
+      // 3. Running worker waitAll=false timeout sets timedOut=true and returns live progress + recentTools + idleSec
+      const slowSpawn = await bundle.execute('team_spawn_worker', {
+        role: '慢工出细活',
+        task: 'SLOW_LIVE_WORKER',
+        ref: 'mock::deepseek-v4-flash',
+      })
+      assert.equal(slowSpawn.ok, true)
+      const slowSid = JSON.parse(slowSpawn.output).sessionId
+      const partialWait = await bundle.execute('team_wait_workers', {
+        sessionIds: [slowSid],
+        waitAll: false,
+        timeoutMs: 1000,
+      })
+      assert.equal(partialWait.ok, true)
+      const partialData = JSON.parse(partialWait.output)
+      assert.equal(partialData.timedOut, true, 'waitAll=false must report timedOut=true when zero workers settled')
+      assert.equal(partialData.results[0].status, 'running')
+      assert.ok(partialData.results[0].live, 'running worker result must include live snapshot')
+      assert.equal(typeof partialData.results[0].idleSec, 'number')
+      assert.ok(Array.isArray(partialData.results[0].recentTools) && partialData.results[0].recentTools.length >= 1)
+      assert.match(partialWait.summary, /慢工出细活/)
+
+      // Wait for completion, then test async team_continue_worker
+      const doneWait = await bundle.execute('team_wait_workers', { sessionIds: [slowSid], waitAll: true, timeoutMs: 5000 })
+      assert.equal(JSON.parse(doneWait.output).completedAll, true)
+
+      const asyncCont = await bundle.execute('team_continue_worker', {
+        sessionId: slowSid,
+        prompt: 'ASYNC_CONT_FOLLOWUP',
+        async: true,
+      })
+      assert.equal(asyncCont.ok, true)
+      assert.match(asyncCont.summary, /已异步续跑/)
+      assert.equal(JSON.parse(asyncCont.output).status, 'running')
+
+      const contWait = await bundle.execute('team_wait_workers', { sessionIds: [slowSid], waitAll: true, timeoutMs: 5000 })
+      const contData = JSON.parse(contWait.output)
+      assert.equal(contData.completedAll, true)
+      assert.match(contData.results[0].answer, /ASYNC_CONT_OK_1/)
+    } finally {
+      server.close()
+      clearMemorySessionsForTest()
+      fs.rmSync(tmp, { recursive: true, force: true })
+    }
+  })
 })

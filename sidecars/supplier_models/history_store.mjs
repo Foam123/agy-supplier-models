@@ -4,6 +4,8 @@ import { dirname, join } from 'node:path'
 
 const MAX_PERSISTED_CONVS = 200
 const MAX_TURNS_PER_CONV = 80
+const MAX_TURN_TOOLS = 120
+const HEAD_KEEP_TOOLS = 20
 const MAX_TURN_PROMPT_CHARS = 32_000
 const MAX_TURN_TRACE_CHARS = 24_000
 const MAX_TURN_ANSWER_CHARS = 80_000
@@ -81,7 +83,24 @@ export function compactTurns(turns) {
     if (typeof turn.durationMs === 'number') out.durationMs = turn.durationMs
     if (typeof turn.thinkMs === 'number') out.thinkMs = turn.thinkMs
     if (turn.metrics && typeof turn.metrics === 'object' && !Array.isArray(turn.metrics)) out.metrics = turn.metrics
-    if (Array.isArray(turn.tools) && turn.tools.length) out.tools = turn.tools.slice(0, 60).map(compactToolEntry)
+    if (Array.isArray(turn.tools) && turn.tools.length) {
+      if (turn.tools.length <= MAX_TURN_TOOLS) {
+        out.tools = turn.tools.map(compactToolEntry)
+      } else {
+        const tailKeep = MAX_TURN_TOOLS - HEAD_KEEP_TOOLS
+        const omitted = turn.tools.length - MAX_TURN_TOOLS
+        out.tools = [
+          ...turn.tools.slice(0, HEAD_KEEP_TOOLS).map(compactToolEntry),
+          {
+            id: `omitted_${omitted}`,
+            name: '…',
+            status: 'ok',
+            summary: `已省略中间 ${omitted} 条工具调用记录（共 ${turn.tools.length} 条）`,
+          },
+          ...turn.tools.slice(-tailKeep).map(compactToolEntry),
+        ]
+      }
+    }
     if (Array.isArray(turn.images) && turn.images.length) out.imageCount = turn.images.length
     else if (typeof turn.imageCount === 'number' && turn.imageCount > 0) out.imageCount = turn.imageCount
     return out
