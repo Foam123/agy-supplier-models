@@ -5,7 +5,9 @@ import os from 'node:os'
 import path from 'node:path'
 import { after, before, describe, it } from 'node:test'
 import {
+  appendUserMessageToProtocol,
   AUTO_CONTINUE_PROMPT,
+  cancelSupplierAgent,
   captureWorkspaceSnapshot,
   clearFinishedAgentSessions,
   clearMemorySessionsForTest,
@@ -19,8 +21,10 @@ import {
   isRecoverableStreamDrop,
   listAgentSessions,
   listAllWorkerSessions,
+  mergeSupplierAgentWorktree,
   runSupplierAgent,
   saveLiveAskRecord,
+  waitSupplierAgents,
 } from '../agent.mjs'
 import { runGit } from '../worktree.mjs'
 import { buildSafeEnv, checkCommandPolicy, createToolExecutor, isSensitivePath, normalizeToolArgs, resolveSafePath } from '../agent_tools.mjs'
@@ -1131,6 +1135,140 @@ describe('provider.mjs resolveModelRef and agent.mjs 4-protocol tool loops', () 
       assert.deepEqual(
         combined.map(s => s.sessionId),
         ['sa_run_1', 'ask_run_mid', 'sa_run_2a', 'sa_run_2b', 'sa_done_new', 'sa_done_old'],
+      )
+    } finally {
+      clearMemorySessionsForTest()
+      fs.rmSync(tmp, { recursive: true, force: true })
+    }
+  })
+
+  it('handles cross-process cancel/wait/stale-cache refresh, merges consecutive user turns safely, and windows huge drawer conversations', async () => {
+    clearMemorySessionsForTest()
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-xproc-'))
+    const sessionsDir = path.join(tmp, 'sessions')
+    fs.mkdirSync(sessionsDir, { recursive: true })
+    try {
+      // 1. Consecutive user message merging across protocols without touching tool_result / functionResponse
+      const oai = [{ role: 'user', content: 'first task' }]
+      appendUserMessageToProtocol('openai', oai, 'follow up')
+      assert.equal(oai.length, 1)
+      assert.match(oai[0].content, /first task[\s\S]*follow up/)
+
+      const anthTool = [{ role: 'user', content: [{ type: 'tool_result', tool_use_id: 't1', content: 'ok' }] }]
+      appendUserMessageToProtocol('anthropic', anthTool, 'next')
+      assert.equal(anthTool.length, 2, 'must not merge text into Anthropic tool_result array')
+
+      const gemUser = [{ role: 'user', parts: [{ text: 'gem1' }] }]
+      appendUserMessageToProtocol('gemini', gemUser, 'gem2')
+      assert.equal(gemUser.length, 1)
+      assert.equal(gemUser[0].parts.length, 2)
+
+      const gemTool = [{ role: 'user', parts: [{ functionResponse: { name: 'read_file', response: { ok: true } } }] }]
+      appendUserMessageToProtocol('gemini', gemTool, 'gem-next')
+      assert.equal(gemTool.length, 2, 'must not merge text into Gemini functionResponse')
+
+      // 2. extractConversation maxItems windowing keeps initial prompt + folded banner + tail
+      const longMsgs = []
+      for (let i = 0; i < 20; i++) {
+        longMsgs.push({ role: 'user', content: `u${i}` })
+        longMsgs.push({ role: 'assistant', content: `a${i}` })
+      }
+      const windowed = extractConversation('openai', longMsgs, { maxItems: 8 })
+      assert.equal(windowed.length, 8)
+      assert.equal(windowed[0].text, 'u0')
+      assert.match(windowed[1].text, /已折叠早期 33 条中间记录/)
+      assert.equal(windowed[windowed.length - 1].text, 'a19')
+
+      // 3. Cross-process cancelSupplierAgent waits until owning process consumes .cancel and writes cancelled
+      const now = Date.now()
+      const cancelFile = path.join(sessionsDir, 'sa_xproc_cancel.json')
+      const flagFile = path.join(sessionsDir, 'sa_xproc_cancel.cancel')
+      fs.writeFileSync(cancelFile, JSON.stringify({
+        id: 'sa_xproc_cancel', ref: 'p1::m1', protocol: 'openai', role: 'XCancel',
+        status: 'running', ownerPid: process.pid, currentTurn: 3, maxTurns: -1,
+        protocolMessages: [{ role: 'user', content: 'work' }], toolTrace: [],
+        createdAt: now - 5000, updatedAt: now,
+      }))
+      const simOwner = setInterval(() => {
+        if (fs.existsSync(flagFile)) {
+          clearInterval(simOwner)
+          try { fs.unlinkSync(flagFile) } catch {}
+          const cur = JSON.parse(fs.readFileSync(cancelFile, 'utf8'))
+          cur.status = 'cancelled'
+          cur.updatedAt = Date.now() + 20
+          fs.writeFileSync(cancelFile, JSON.stringify(cur))
+        }
+      }, 60)
+      const cancelRes = await cancelSupplierAgent('sa_xproc_cancel', { sessionsDir, waitForCrossProcessMs: 1500 })
+      clearInterval(simOwner)
+      assert.equal(cancelRes.status, 'cancelled')
+
+      // 4. Cross-process waitSupplierAgents polls disk instead of returning immediately in 0ms
+      const waitFile = path.join(sessionsDir, 'sa_xproc_wait.json')
+      fs.writeFileSync(waitFile, JSON.stringify({
+        id: 'sa_xproc_wait', ref: 'p1::m1', protocol: 'openai', role: 'XWait',
+        status: 'running', ownerPid: process.pid, currentTurn: 2, maxTurns: -1,
+        protocolMessages: [{ role: 'user', content: 'wait work' }], toolTrace: [],
+        lastAnswer: '', createdAt: now - 3000, updatedAt: now,
+      }))
+      setTimeout(() => {
+        const cur = JSON.parse(fs.readFileSync(waitFile, 'utf8'))
+        cur.status = 'completed'
+        cur.lastAnswer = 'Cross-process finished cleanly'
+        cur.updatedAt = Date.now() + 50
+        fs.writeFileSync(waitFile, JSON.stringify(cur))
+      }, 160)
+      const t0 = Date.now()
+      const waitRes = await waitSupplierAgents({
+        sessionIds: ['sa_xproc_wait'],
+        waitAll: true,
+        timeoutMs: 2000,
+        sessionsDir,
+        crossProcessPollMs: 60,
+      })
+      assert.ok(Date.now() - t0 >= 120, 'waitSupplierAgents must wait for cross-process running session instead of 0ms spin')
+      assert.equal(waitRes.completedAll, true)
+      assert.equal(waitRes.results[0].status, 'completed')
+      assert.equal(waitRes.results[0].answer, 'Cross-process finished cleanly')
+
+      // 5. Stale in-memory session cache refreshes automatically when another process updates disk file
+      const providers = [{ id: 'p1', name: 'Mock', protocol: 'openai', baseUrl, apiKey: 'k', models: ['m1'] }]
+      const sess = await createAgentSession({
+        ref: 'p1::m1', task: 'initial', cwd: '', sessionId: 'sa_stale_mem',
+        providers, sessionsDir,
+      })
+      sess.status = 'completed'
+      sess.lastAnswer = 'old answer'
+      sess.updatedAt = now - 10_000
+      const staleFile = path.join(sessionsDir, 'sa_stale_mem.json')
+      const newerTs = Date.now() + 2000
+      fs.writeFileSync(staleFile, JSON.stringify({
+        id: 'sa_stale_mem', ref: 'p1::m1', protocol: 'openai', role: '',
+        status: 'completed', currentTurn: 7, maxTurns: -1,
+        protocolMessages: [{ role: 'user', content: 'initial' }, { role: 'assistant', content: 'newer disk answer' }],
+        toolTrace: [], lastAnswer: 'newer disk answer', createdAt: now - 20_000, updatedAt: newerTs,
+      }))
+      fs.utimesSync(staleFile, newerTs / 1000, newerTs / 1000)
+      const refreshed = getAgentSession('sa_stale_mem', { sessionsDir })
+      assert.equal(refreshed.lastAnswer, 'newer disk answer')
+      assert.equal(refreshed.currentTurn, 7)
+
+      // 6. Cross-process running session blocks concurrent continue & merge
+      const xRunFile = path.join(sessionsDir, 'sa_xproc_guard.json')
+      fs.writeFileSync(xRunFile, JSON.stringify({
+        id: 'sa_xproc_guard', ref: 'p1::m1', protocol: 'openai', role: 'XGuard',
+        status: 'running', ownerPid: process.pid, currentTurn: 4, maxTurns: -1,
+        protocolMessages: [{ role: 'user', content: 'busy' }], toolTrace: [],
+        worktree: { repoRoot: tmp, worktreePath: tmp, status: 'active' },
+        createdAt: now - 2000, updatedAt: Date.now(),
+      }))
+      await assert.rejects(
+        () => continueSupplierAgent({ sessionId: 'sa_xproc_guard', prompt: 'dup', providers, sessionsDir }),
+        /仍在运行中/,
+      )
+      await assert.rejects(
+        () => mergeSupplierAgentWorktree('sa_xproc_guard', { dryRun: true, sessionsDir }),
+        /仍在运行中/,
       )
     } finally {
       clearMemorySessionsForTest()

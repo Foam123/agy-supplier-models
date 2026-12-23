@@ -5,9 +5,11 @@ import {
   defaultSessionsDir,
   getAgentSession,
   isAgentFallbackEligible,
+  listAgentSessions,
   mergeSupplierAgentWorktree,
   saveLiveAskRecord,
   startSupplierAgent,
+  summarizeWorkerDiagnostics,
   waitSupplierAgents,
 } from './agent.mjs'
 import { normalizeToolArgs } from './agent_tools.mjs'
@@ -356,6 +358,79 @@ export function buildTeamworkBanner({
   return `团队模式${skipTag}｜总管: ${shortModelName(leadRef) || '当前模型'}｜指认: ${roleText}｜权限: ${permText}`
 }
 
+export const DEFAULT_PAUSE_SUMMARY_PROMPT = '主控要求你先暂停工具调用并做阶段性总结。请仅基于目前已经获取的全部工具输出与排查证据，直接输出结构化总结：1) 已确认的核心发现与证据（含文件路径/行号）；2) 尚未核实或待继续确认的事项；3) 建议下一步方向。不要再调用任何工具。'
+
+function fmtCompactTokens(n) {
+  const v = Number(n) || 0
+  if (v >= 1_000_000) return `${(v / 1_000_000).toFixed(1)}M`
+  if (v >= 100_000) return `${Math.round(v / 1000)}k`
+  if (v >= 1000) return `${(v / 1000).toFixed(1)}k`
+  return String(v)
+}
+
+export function listConversationWorkers({
+  conversationId = '',
+  sessionsDir = defaultSessionsDir(),
+  includeAll = false,
+  sessionId = '',
+  limit = 16,
+  detailed = false,
+} = {}) {
+  const cid = String(conversationId || '').trim()
+  const targetSid = String(sessionId || '').trim()
+  const maxItems = Math.max(1, Math.min(50, Math.floor(Number(limit) || 16)))
+  const now = Date.now()
+  let rows = []
+  if (targetSid) {
+    const single = getAgentSession(targetSid, { sessionsDir })
+    if (single) rows = [single]
+  } else {
+    const all = listAgentSessions({ limit: 50, sessionsDir })
+    const filtered = (!includeAll && cid)
+      ? all.filter(w => w.parentConversationId === cid)
+      : all
+    rows = filtered.slice(0, maxItems)
+  }
+  return rows.map(w => {
+    const full = detailed || targetSid ? (w.toolTrace ? w : getAgentSession(w.sessionId, { sessionsDir })) : null
+    const src = full || w
+    const elapsedSec = src.createdAt ? Math.max(0, Math.round((now - Number(src.createdAt)) / 1000)) : 0
+    const idleSec = src.updatedAt ? Math.max(0, Math.round((now - Number(src.updatedAt)) / 1000)) : 0
+    const diag = full ? summarizeWorkerDiagnostics(full, { recentLimit: targetSid ? 10 : 5 }) : null
+    const thinkingStr = full?.status === 'running' && typeof full?.live?.thinking === 'string' ? full.live.thinking : ''
+    const liveTextStr = full?.status === 'running' && typeof full?.live?.text === 'string' ? full.live.text : ''
+    const answerStr = typeof full?.lastAnswer === 'string' ? full.lastAnswer.trim() : ''
+    const ctxPct = Number(src.metrics?.contextPct) || 0
+    return {
+      sessionId: src.sessionId,
+      role: src.role || '',
+      ref: src.ref || '',
+      model: shortModelName(src.ref),
+      status: src.status || 'unknown',
+      mode: src.mode || 'read_only',
+      currentTurn: Number(src.currentTurn) || 0,
+      maxTurns: src.maxTurns === -1 ? -1 : (Number(src.maxTurns) || 30),
+      toolCalls: diag ? diag.toolCalls : (Number(src.toolCalls) || 0),
+      ...(src.lastTool ? { lastTool: src.lastTool } : {}),
+      ...(w.livePhase ? { livePhase: w.livePhase } : {}),
+      elapsedSec,
+      idleSec,
+      ...(ctxPct ? { contextPct: ctxPct } : {}),
+      ...(src.parentConversationId ? { parentConversationId: src.parentConversationId } : {}),
+      ...(src.isolated || src.worktree ? { isolated: true, worktreeStatus: src.worktreeStatus || src.worktree?.status || '' } : {}),
+      filesModifiedCount: Array.isArray(src.filesModified) ? src.filesModified.length : 0,
+      ...(diag?.metricsSummary ? { metricsSummary: diag.metricsSummary } : {}),
+      ...(diag?.toolBreakdown ? { toolBreakdown: diag.toolBreakdown } : {}),
+      ...(diag?.recentTools?.length ? { recentTools: diag.recentTools } : {}),
+      ...(diag?.signals?.length ? { signals: diag.signals } : {}),
+      ...(thinkingStr ? { thinkingChars: thinkingStr.length, recentThinking: thinkingStr.slice(-(targetSid ? 800 : 350)) } : {}),
+      ...(liveTextStr ? { recentText: liveTextStr.slice(-(targetSid ? 600 : 250)) } : {}),
+      ...(answerStr ? { lastAnswerPreview: answerStr.slice(0, targetSid ? 800 : 240) } : {}),
+      ...(full?.lastError ? { lastError: full.lastError } : {}),
+    }
+  })
+}
+
 export function buildTeamworkSystemPrompt({
   parsed,
   isTriggerTurn = true,
@@ -366,6 +441,9 @@ export function buildTeamworkSystemPrompt({
   toolsMode = 'web_readonly',
   hasWorkspace = false,
   cwd = '',
+  conversationId = '',
+  sessionsDir = defaultSessionsDir(),
+  existingWorkers = null,
 } = {}) {
   const now = Date.now()
   const models = flattenPublicModels(providers)
@@ -412,6 +490,21 @@ export function buildTeamworkSystemPrompt({
       ? '访谈与启动节奏：若用户需求为空，先礼貌询问目标；若需求宽泛或存在关键架构/范围/模型分工歧义，先用 1 轮极简访谈（2–4 个关键问题 + 拟定的角色与模型分工表）请用户确认或微调指认；若需求已经非常具体清晰，可直接给出分工简表并并发派单。'
       : '当前处于 `/teamwork` 多轮跟进中：根据用户最新回复（回答访谈、调整模型指认、确认开工或要求返工）直接采取下一步团队行动，不要重复做无意义的开场访谈。')
 
+  const convWorkers = Array.isArray(existingWorkers)
+    ? existingWorkers
+    : (conversationId ? listConversationWorkers({ conversationId, sessionsDir, includeAll: false, limit: 12, detailed: true }) : [])
+  const workerStateLines = convWorkers.map(w => {
+    const turnStr = `T${w.currentTurn}/${w.maxTurns === -1 ? '∞' : w.maxTurns}`
+    const phasePart = w.livePhase ? ` · ${w.livePhase}` : (w.lastTool ? ` · 上次 ${w.lastTool}` : '')
+    const toolPart = w.toolCalls ? ` · tools:${w.toolCalls}` : ''
+    const ctxPart = w.contextPct ? ` · ctx:${w.contextPct}%` : ''
+    const tokIn = Number(w.metricsSummary?.inputTokens) || 0
+    const tokOut = Number(w.metricsSummary?.outputTokens) || 0
+    const tokPart = (tokIn > 0 || tokOut > 0) ? ` · tok:${fmtCompactTokens(tokIn)}入/${fmtCompactTokens(tokOut)}出` : ''
+    const wtPart = w.isolated ? ` · worktree:${w.worktreeStatus || 'active'}` : ''
+    return `- \`${w.sessionId}\` | 角色: ${w.role || '未命名'} | 模型: ${w.model || w.ref} | 状态: ${w.status} (${turnStr}${phasePart}${toolPart}${ctxPart}${tokPart}, 运行 ${w.elapsedSec}s / 空闲 ${w.idleSec}s${wtPart})`
+  })
+
   return [
     '# 内部工人团队编排模式（/teamwork Team Lead）',
     '你正在作为 **Team Lead（团队总管）** 协调多个第三方内部工人并发协作完成任务。',
@@ -420,20 +513,24 @@ export function buildTeamworkSystemPrompt({
     modelLines,
     '',
     ...(assignedLines.length ? ['## 当前指认与默认配置', ...assignedLines, ''] : []),
+    ...(workerStateLines.length ? ['## 当前会话已有内部工人（可直接复用下列真实 sessionId）', ...workerStateLines, ''] : []),
     '## 自由指认最高优先原则',
     '- **无论用户在 `[lead=...]` / `[workers=...]` / `[team=角色:模型]` 还是自然语言正文中指认了任何模型或角色映射（例如“让 MiniMax M4 写后端，DeepSeek 写单测，M3.1 做审查”或“全部用内部工人1”），你都必须严格按用户指认传对应的 `ref` 给 `team_spawn_worker` / `team_parallel_review`，优先于控制台预设。**',
     '- 若用户要求更换某角色的模型，直接在新一轮派单中切换即可。',
     '',
     '## 团队协作工具与工作流',
     '1. `team_list_models`：实时查询模型健康度、冷却状态、思考等级与预设角色映射。',
-    '2. `team_spawn_worker`：异步拉起一个内部工人（可同轮并发多次调用！）。请给每个工人起清晰的 `role`（如 `"Frontend Worker"`、`"API Worker"`、`"Code Reviewer"`），并在 `task` 中明确其负责的文件范围与验收标准，避免多工人同时修改同一批文件。工人默认不挂载外部 MCP（`mcpServers: []`）以保持工具表精简并防并发争抢浏览器；仅当该工人确需使用外部 MCP（如 `["chrome-devtools"]`）时才显式传入 `mcpServers`。显式指定模型时默认禁用静默换模（`autoFallback: false`）。',
-    '3. `team_wait_workers`：批量等待已派发工人完成（`waitAll: true` 或先完成先处理 `waitAll: false`），获取完整回答、`filesModified`、`fileDiffs`，以及运行中工人的实时进度（`live.phaseSummary`、`idleSec`、`recentTools`）。长任务单次等待建议设 `timeoutMs: 180000`–`300000`，切勿以 5–15 秒高频短轮询；只要工人 `idleSec < 120` 且轮次/阶段仍在推进，说明正在正常干活，不要误判卡死而提前取消。',
-    '4. `team_continue_worker`：若某工人产出不达标，在原会话与原 worktree 上让它继续修改完善；需要同时续跑多个工人时传 `async: true` 后统一用 `team_wait_workers` 等待。',
-    '5. `team_parallel_review`：对关键方案或高风险补丁，抽选 2–3 个互补模型并发盲评交叉复核。',
-    '6. `team_merge_worker`：对开启 `isolateWorktree: true` 的写工人，**必须先 `dryRun: true` 冲突预检**，确认 `canApply`/`ok` 无冲突后再 `dryRun: false, cleanup: true` 合并回主工作区；若冲突则手动裁决并用 `discard: true` 清理。',
-    '7. `team_cancel_worker`：仅在确认工人明显跑偏或长时间无进展（如 `idleSec >= 180`）时中止。',
+    '2. `team_list_workers`：实时查看当前会话（或指定 `sessionId`）内部工人的详细体检状态：真实 `sa_*` `sessionId`、轮次、工具分布（`toolBreakdown`）、最近工具（`recentTools`）、上下文占比（`metricsSummary`）、正在思考的内容尾段（`recentThinking`）以及客观异常信号（`signals`）。**跨轮跟进、评估子代理进展、决定继续等或让它总结停下前，先调 `team_list_workers` 看清现状；严禁把角色名称当作 `sessionId` 传入其他工具。**',
+    '3. `team_spawn_worker`：异步拉起一个内部工人（可同轮并发多次调用！）。请给每个工人起清晰的 `role`（如 `"Frontend Worker"`、`"API Worker"`、`"Code Reviewer"`），并在 `task` 中明确其负责的文件范围与验收标准，避免多工人同时修改同一批文件。**默认省略 `maxTurns` 以尊重用户在供应商模型控制台设置的轮次策略（复杂审查/开发跑很多轮属正常现象，不要擅自设过紧硬上限）**。工人默认不挂载外部 MCP（`mcpServers: []`）以保持工具表精简并防并发争抢浏览器；仅当该工人确需使用外部 MCP（如 `["chrome-devtools"]`）时才显式传入 `mcpServers`。显式指定模型时默认禁用静默换模（`autoFallback: false`）。',
+    '4. `team_wait_workers`：批量等待已派发工人完成（`waitAll: true` 或先完成先处理 `waitAll: false`），获取完整回答、`filesModified`、`fileDiffs`，以及运行中工人的实时进度（`live.phaseSummary`、`live.recentThinking`、`idleSec`、`recentTools`、`toolBreakdown`、`signals`）。长任务单次等待建议设 `timeoutMs: 180000`–`300000`，切勿以 5–15 秒高频短轮询；每次返回后由你作为总管根据实时进展自主判断是否继续等待、要求阶段总结还是中止。',
+    '5. `team_continue_worker`：若某工人产出不达标，或在阶段性总结后仍需继续深挖，在原会话与原 worktree 上让它继续执行；需要同时续跑多个工人时传 `async: true` 后统一用 `team_wait_workers` 等待。',
+    '6. `team_parallel_review`：对关键方案或高风险补丁，抽选 2–3 个互补模型并发盲评交叉复核。',
+    '7. `team_merge_worker`：对开启 `isolateWorktree: true` 的写工人，**必须先 `dryRun: true` 冲突预检**，确认 `canApply`/`ok` 无冲突后再 `dryRun: false, cleanup: true` 合并回主工作区；若冲突则手动裁决并用 `discard: true` 清理。',
+    '8. `team_cancel_worker`：由你自主决断对运行中工人的控停方式——若想让它**先停下当前工具循环、基于已有上下文直接交出阶段性总结**（保留上下文供后续决定是否续跑），传 **`requestSummary: true`**（可选 `summaryPrompt`）；若确认方向跑偏、重复空转或彻底不再需要，直接传 `sessionId` 纯中止。',
     '',
-    '## 权限与节奏约束',
+    '## 总管职责与决策原则',
+    '- **清楚掌握子代理进展并自主决断**：不要盲目硬砍轮次，也不要对子代理放任不管。通过 `team_list_workers` / `team_wait_workers` 观察其 `recentTools`、`recentThinking`、`metricsSummary` 与 `signals`：若仍在沿新线索推进则继续等待（或者先向用户汇报阶段进度，只读子代理不会因你回复用户而被强杀，下一轮随时可接回）；若已拿到关键证据但在细枝末节发散或用户问要不要先收尾，则用 `team_cancel_worker({ sessionId, requestSummary: true })` 让它先交出阶段总结再决定是否继续。',
+    '- **分工边界**：当用户明确要求由工人查看代码、修改代码、你负责审核时，请优先拆解范围并派单给工人，自己重点做交接点核对、关键证据抽检、测试验证与最终裁决，**不要抢在工人之前把所有底层文件扫描和几十上百步重复命令全部包办**。',
     `- 工作区：${hasWorkspace && cwd ? cwd : '未绑定本地工作区（仅联网/纯文本讨论）'}`,
     `- ${permNote}`,
     `- ${interviewRule}`,
@@ -534,6 +631,19 @@ export function createTeamworkToolBundle({
       parameters: { type: 'object', properties: {}, required: [] },
     },
     {
+      name: 'team_list_workers',
+      description: 'Inspect spawned internal worker sessions for this conversation (or a specific sessionId / all conversations) with real sa_* sessionId, status, turn progress, toolBreakdown, recentTools, context usage, recentThinking excerpt, and objective signals so you can judge whether to keep waiting, pause for summary, or cancel.',
+      parameters: {
+        type: 'object',
+        properties: {
+          sessionId: { type: 'string', description: 'Optional specific worker sa_* sessionId for deeper live thinking/tool inspection.' },
+          includeAll: { type: 'boolean', description: 'Set true to include worker sessions from other conversations (default false: current conversation only).' },
+          limit: { type: 'number', description: 'Max number of worker sessions to return (default 16, max 50).' },
+        },
+        required: [],
+      },
+    },
+    {
       name: 'team_spawn_worker',
       description: 'Spawn an asynchronous internal worker sub-agent in the background (call multiple times in one turn for parallelism). Supports exact ref or short model name/alias; omit ref to auto-pick from role assignments or healthy worker pool.',
       parameters: {
@@ -597,12 +707,14 @@ export function createTeamworkToolBundle({
     },
     {
       name: 'team_cancel_worker',
-      description: 'Cancel a running internal worker and optionally clean up its worktree.',
+      description: 'Stop a running internal worker. Set requestSummary=true to gracefully pause its tool loop and immediately synthesize a tool-free checkpoint summary from its preserved context (so you can review and optionally continue later); omit requestSummary for a hard cancel.',
       parameters: {
         type: 'object',
         properties: {
-          sessionId: { type: 'string', description: 'Worker sessionId to cancel.' },
-          cleanupWorktree: { type: 'boolean', description: 'Also delete its temporary worktree.' },
+          sessionId: { type: 'string', description: 'Worker sessionId to stop/cancel.' },
+          requestSummary: { type: 'boolean', description: 'When true, stop active tool loop and immediately collect a tool-free checkpoint summary from the worker without losing its context.' },
+          summaryPrompt: { type: 'string', description: 'Optional custom summary instruction when requestSummary=true.' },
+          cleanupWorktree: { type: 'boolean', description: 'Also delete its temporary worktree (ignored when requestSummary=true).' },
         },
         required: ['sessionId'],
       },
@@ -622,6 +734,19 @@ export function createTeamworkToolBundle({
       },
     },
   ]
+
+  const buildAvailableWorkersHint = () => {
+    const own = listConversationWorkers({ conversationId, sessionsDir, includeAll: false, limit: 10 })
+    const list = own.length ? own : listConversationWorkers({ conversationId: '', sessionsDir, includeAll: true, limit: 10 })
+    return list.map(w => ({
+      sessionId: w.sessionId,
+      role: w.role,
+      model: w.model,
+      status: w.status,
+      currentTurn: w.currentTurn,
+      maxTurns: w.maxTurns,
+    }))
+  }
 
   const execute = async (name, rawArgs = {}) => {
     const args = normalizeToolArgs(rawArgs)
@@ -656,6 +781,52 @@ export function createTeamworkToolBundle({
           },
         }
         return { ok: true, summary: `${models.length} 个内部模型可用`, output: JSON.stringify(out, null, 2) }
+      }
+
+      if (name === 'team_list_workers') {
+        const targetSid = String(args.sessionId || '').trim()
+        const includeAll = Boolean(args.includeAll)
+        const limit = Math.max(1, Math.min(50, Math.floor(Number(args.limit) || 16)))
+        const workers = listConversationWorkers({
+          conversationId,
+          sessionsDir,
+          includeAll,
+          sessionId: targetSid,
+          limit,
+          detailed: true,
+        })
+        if (targetSid && workers.length === 0) {
+          const out = {
+            ok: false,
+            sessionId: targetSid,
+            availableWorkers: buildAvailableWorkersHint(),
+            hint: `未找到会话 ${targetSid}，请改用 availableWorkers 中的真实 sa_* sessionId。`,
+          }
+          return { ok: false, summary: `未找到会话 ${targetSid}`, output: JSON.stringify(out, null, 2) }
+        }
+        const runningN = workers.filter(w => w.status === 'running').length
+        const doneN = workers.filter(w => w.status === 'completed').length
+        const allCount = (!targetSid && !includeAll && conversationId && workers.length === 0)
+          ? listConversationWorkers({ conversationId: '', sessionsDir, includeAll: true, limit: 20 }).length
+          : workers.length
+        const out = {
+          conversationId,
+          includeAll,
+          ...(targetSid ? { sessionId: targetSid } : {}),
+          total: workers.length,
+          runningCount: runningN,
+          completedCount: doneN,
+          workers,
+          ...(!targetSid && !includeAll && workers.length === 0 && allCount > 0
+            ? { hint: `当前会话暂无工人记录，但检测到其他会话有 ${allCount} 条工人记录；如需查看请传 includeAll: true。` }
+            : {}),
+        }
+        const summary = targetSid
+          ? `${workers[0].role || targetSid} · ${workers[0].status} (T${workers[0].currentTurn}/${workers[0].maxTurns === -1 ? '∞' : workers[0].maxTurns})`
+          : (workers.length
+            ? `${includeAll ? '全部' : '当前会话'} ${workers.length} 个工人（运行中 ${runningN} · 已完成 ${doneN}）`
+            : `${includeAll ? '暂无' : '当前会话暂无'}内部工人记录`)
+        return { ok: true, summary, output: JSON.stringify(out, null, 2) }
       }
 
       if (name === 'team_spawn_worker') {
@@ -748,8 +919,10 @@ export function createTeamworkToolBundle({
           onActivity: touchActivity,
         })
         onWorkerChange?.()
-        const doneN = (res.results || []).filter(r => r.status === 'completed').length
-        const runningBrief = (res.results || [])
+        const results = res.results || []
+        const notFoundIds = results.filter(r => r.status === 'not_found').map(r => r.sessionId)
+        const doneN = results.filter(r => r.status === 'completed').length
+        const runningBrief = results
           .filter(r => r.status === 'running')
           .slice(0, 3)
           .map(r => {
@@ -759,10 +932,34 @@ export function createTeamworkToolBundle({
             return `${label} T${r.currentTurn || 0} ${phase}${idle}`
           })
           .join('；')
+        if (notFoundIds.length > 0 && notFoundIds.length === results.length) {
+          const availableWorkers = buildAvailableWorkersHint()
+          const out = {
+            ...res,
+            ok: false,
+            notFoundIds,
+            availableWorkers,
+            hint: '传入的 sessionIds 均不存在（切勿把角色名当作 sessionId）；请改用 availableWorkers 中的真实 sa_* sessionId 或先调用 team_list_workers。',
+          }
+          return {
+            ok: false,
+            summary: `未找到指定 sessionId（共 ${notFoundIds.length} 个，请先调 team_list_workers）`,
+            output: JSON.stringify(out, null, 2),
+          }
+        }
+        const out = notFoundIds.length > 0
+          ? {
+            ...res,
+            notFoundIds,
+            availableWorkers: buildAvailableWorkersHint(),
+            hint: `部分 sessionId 不存在（${notFoundIds.join(', ')}），请核对 availableWorkers 中的真实 sa_* sessionId。`,
+          }
+          : res
+        const notFoundNote = notFoundIds.length > 0 ? ` · 无效 ID ${notFoundIds.length}` : ''
         return {
           ok: true,
-          summary: `完成 ${doneN}/${(res.results || []).length}${res.stillRunningIds?.length ? `（运行中 ${res.stillRunningIds.length}${runningBrief ? `：${runningBrief}` : ''}）` : ''}`,
-          output: JSON.stringify(res, null, 2),
+          summary: `完成 ${doneN}/${results.length}${res.stillRunningIds?.length ? `（运行中 ${res.stillRunningIds.length}${runningBrief ? `：${runningBrief}` : ''}）` : ''}${notFoundNote}`,
+          output: JSON.stringify(out, null, 2),
         }
       }
 
@@ -822,11 +1019,48 @@ export function createTeamworkToolBundle({
       if (name === 'team_cancel_worker') {
         const sessionId = String(args.sessionId || '').trim()
         if (!sessionId) return { ok: false, summary: 'sessionId 不能为空', output: 'Error: sessionId 不能为空' }
+        const requestSummary = Boolean(args.requestSummary)
         const res = await cancelSupplierAgent(sessionId, {
-          cleanupWorktree: Boolean(args.cleanupWorktree),
+          cleanupWorktree: requestSummary ? false : Boolean(args.cleanupWorktree),
           sessionsDir,
         })
         onWorkerChange?.()
+        if (res.status === 'not_found') {
+          const out = {
+            ...res,
+            ok: false,
+            availableWorkers: buildAvailableWorkersHint(),
+            hint: '未找到该 sessionId（切勿传入角色名）；请使用 availableWorkers 中的真实 sa_* sessionId 或先调用 team_list_workers。',
+          }
+          return { ok: false, summary: `未找到会话 ${sessionId}`, output: JSON.stringify(out, null, 2) }
+        }
+        if (requestSummary) {
+          const summaryPrompt = String(args.summaryPrompt || '').trim() || DEFAULT_PAUSE_SUMMARY_PROMPT
+          const sumRes = await continueSupplierAgent({
+            sessionId,
+            prompt: summaryPrompt,
+            disableTools: true,
+            timeoutMs: 180_000,
+            providers,
+            onActivity: touchActivity,
+            signal,
+            healthStore,
+            sessionsDir,
+            auditLog,
+          })
+          onWorkerChange?.()
+          const out = {
+            sessionId,
+            ok: true,
+            stoppedAndSummarized: true,
+            status: sumRes.status,
+            answer: sumRes.answer,
+            filesModified: sumRes.filesModified,
+            fileDiffs: sumRes.fileDiffs,
+            ...(sumRes.metrics ? { metrics: sumRes.metrics } : {}),
+          }
+          return { ok: true, summary: `已暂停并获取阶段总结 [${sessionId}]`, output: JSON.stringify(out, null, 2) }
+        }
         return { ok: true, summary: `已中止 ${sessionId}`, output: JSON.stringify(res, null, 2) }
       }
 
@@ -976,20 +1210,31 @@ export function createTeamworkToolBundle({
 
       return { ok: false, summary: `未知团队工具 ${name}`, output: `Error: unknown teamwork tool ${name}` }
     } catch (error) {
+      const msg = redactText(error?.message || error, providers)
+      if (/subagent session not found/i.test(msg)) {
+        const out = {
+          ok: false,
+          error: msg,
+          availableWorkers: buildAvailableWorkersHint(),
+          hint: '未找到该 sessionId；请使用 availableWorkers 中的真实 sa_* sessionId 或先调用 team_list_workers。',
+        }
+        return { ok: false, summary: msg.slice(0, 120), output: JSON.stringify(out, null, 2) }
+      }
       return {
         ok: false,
-        summary: redactText(error?.message || error, providers).slice(0, 120),
-        output: `Error: ${redactText(error?.message || error, providers)}`,
+        summary: msg.slice(0, 120),
+        output: `Error: ${msg}`,
       }
     }
   }
 
-  const cancelRunningWorkers = async () => {
+  const cancelRunningWorkers = async ({ onlyWritable = false } = {}) => {
     const cancelled = []
     for (const sid of spawnedIds) {
       try {
         const s = getAgentSession(sid, { sessionsDir })
         if (s && s.status === 'running') {
+          if (onlyWritable && s.mode !== 'workspace_write') continue
           await cancelSupplierAgent(sid, { cleanupWorktree: false, sessionsDir })
           cancelled.push(sid)
         }
@@ -999,11 +1244,31 @@ export function createTeamworkToolBundle({
     return cancelled
   }
 
+  const reconcileRunningWorkersOnTurnEnd = async () => {
+    const cancelledWritable = []
+    const keptReadOnly = []
+    for (const sid of spawnedIds) {
+      try {
+        const s = getAgentSession(sid, { sessionsDir })
+        if (!s || s.status !== 'running') continue
+        if (s.mode === 'workspace_write') {
+          await cancelSupplierAgent(sid, { cleanupWorktree: false, sessionsDir })
+          cancelledWritable.push(sid)
+        } else {
+          keptReadOnly.push({ sessionId: sid, role: s.role || '', ref: s.ref || '' })
+        }
+      } catch {}
+    }
+    if (cancelledWritable.length) onWorkerChange?.()
+    return { cancelledWritable, keptReadOnly }
+  }
+
   return {
     definitions,
     execute,
     spawnedIds,
     cancelRunningWorkers,
+    reconcileRunningWorkersOnTurnEnd,
     getWorkerStatus: sid => getAgentSession(sid, { sessionsDir }),
   }
 }

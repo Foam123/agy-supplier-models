@@ -1577,16 +1577,22 @@ describe('injector.mjs CDP orchestration and main.mjs Web UI safety', () => {
       assert.equal(reqId, 'req_archive_orphan')
       assert.match(finalAns, /团队模式/)
       assert.match(finalAns, /最终交付汇总/)
-      assert.match(finalAns, /未收束的后台子代理仍在运行，已自动中止/)
+      assert.match(finalAns, /后台仍有 1 个只读子代理继续运行/)
       assert.equal(finalAns.includes('进度第2步'), false, 'intermediate progress monologue should be archived out of final answer')
       assert.match(finalReason, /执行过程记录/)
       assert.match(finalReason, /进度第2步/)
 
-      // Verify orphan worker session was cancelled
+      // Verify read_only background worker stays alive (not forcibly killed when Lead replies)
       const sessionFiles = fs.readdirSync(sessionsDir).filter(f => f.endsWith('.json')).map(f => JSON.parse(fs.readFileSync(path.join(sessionsDir, f), 'utf8')))
       const orphan = sessionFiles.find(s => s.role === 'Orphan Worker')
       assert.ok(orphan)
-      assert.equal(orphan.status, 'cancelled')
+      assert.equal(orphan.status, 'running')
+      // Clean up running background worker via bridge cancelWorker
+      localWs.send({
+        method: 'Runtime.bindingCalled',
+        params: { name: '__agySupplierBridge', payload: JSON.stringify({ type: 'cancelWorker', sessionId: orphan.id }) },
+      })
+      await new Promise(r => setTimeout(r, 80))
     } finally {
       try { orphanRes?.end() } catch {}
       localInj.stop()

@@ -502,4 +502,93 @@ describe('mcp.mjs stdio MCP server end-to-end (v1.5.0)', () => {
     assert.equal(reply.result.serverInfo.name, 'agy-supplier-models')
     await new Promise(resolve => { child.once('exit', resolve); child.stdin.end() })
   })
+
+  it('exposes live thinking/diagnostics in supplier_agent_status and supports supplier_agent_cancel(requestSummary=true)', async () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-mcp-pause-sum-'))
+    const ws = path.join(tmp, 'ws')
+    const sessionsDir = path.join(tmp, 'sessions')
+    const cfgPath = path.join(tmp, 'local.json')
+    const healthPath = path.join(tmp, 'health.json')
+    fs.mkdirSync(ws, { recursive: true })
+
+    let pendingSlowRes = null
+    let summarySawNoTools = false
+    const server = http.createServer((req, res) => {
+      let body = ''
+      req.on('data', c => { body += c })
+      req.on('end', () => {
+        const payload = JSON.parse(body || '{}')
+        const users = (payload.messages || []).filter(m => m.role === 'user').map(m => String(m.content || ''))
+        const lastUser = users[users.length - 1] || ''
+        res.writeHead(200, { 'Content-Type': 'text/event-stream' })
+        if (lastUser.includes('阶段性总结')) {
+          summarySawNoTools = !payload.tools || payload.tools.length === 0
+          res.write(`data: ${JSON.stringify({ choices: [{ delta: { content: 'MCP阶段总结：已定位核心问题。' }, finish_reason: null }] })}\n\n`)
+          res.write(`data: ${JSON.stringify({ choices: [{ delta: {}, finish_reason: 'stop' }] })}\n\n`)
+          res.end('data: [DONE]\n\n')
+          return
+        }
+        pendingSlowRes = res
+        res.write(`data: ${JSON.stringify({ choices: [{ delta: { reasoning_content: 'MCP worker thinking: found interlock issue in VI...' }, finish_reason: null }] })}\n\n`)
+        res.flushHeaders?.()
+      })
+    })
+    await new Promise(resolve => server.listen(0, '127.0.0.1', resolve))
+    const { port } = server.address()
+
+    fs.writeFileSync(cfgPath, JSON.stringify({
+      providers: [{
+        id: 'mock',
+        name: 'Mock',
+        protocol: 'openai',
+        baseUrl: `http://127.0.0.1:${port}/v1`,
+        apiKey: 'sk-mcp-test',
+        models: ['kimi-k3.2-flash'],
+      }],
+    }))
+
+    const client = createMcpClient({
+      AGY_SUPPLIER_LOCAL_STORE: cfgPath,
+      AGY_SUPPLIER_SHARED_STORE: path.join(tmp, 'missing-shared.json'),
+      AGY_SUPPLIER_HEALTH_STORE: healthPath,
+      AGY_SUPPLIER_SESSIONS_DIR: sessionsDir,
+      AGY_SUPPLIER_MIX_STORE: path.join(tmp, 'mix.json'),
+    })
+
+    try {
+      await client.request('initialize', { protocolVersion: '2024-11-05' })
+      const startResp = await client.request('tools/call', {
+        name: 'supplier_agent_start',
+        arguments: { ref: 'mock::kimi-k3.2-flash', task: '检查联锁逻辑', cwd: ws, mode: 'read_only' },
+      })
+      const started = JSON.parse(startResp.result.content[0].text)
+      const sid = started.sessionId
+
+      // Wait briefly until reasoning chunk lands
+      await new Promise(r => setTimeout(r, 250))
+
+      const stResp = await client.request('tools/call', {
+        name: 'supplier_agent_status',
+        arguments: { sessionId: sid },
+      })
+      const st = JSON.parse(stResp.result.content[0].text)
+      assert.equal(st.status, 'running')
+      assert.match(st.recentThinking || '', /found interlock issue/)
+      assert.ok(st.diagnostics && typeof st.diagnostics.toolCalls === 'number')
+
+      const cancelSumResp = await client.request('tools/call', {
+        name: 'supplier_agent_cancel',
+        arguments: { sessionId: sid, requestSummary: true },
+      })
+      const cancelSum = JSON.parse(cancelSumResp.result.content[0].text)
+      assert.equal(cancelSum.stoppedAndSummarized, true)
+      assert.equal(summarySawNoTools, true)
+      assert.match(cancelSum.answer, /MCP阶段总结/)
+    } finally {
+      try { pendingSlowRes?.end() } catch {}
+      await client.close()
+      server.close()
+      fs.rmSync(tmp, { recursive: true, force: true })
+    }
+  })
 })

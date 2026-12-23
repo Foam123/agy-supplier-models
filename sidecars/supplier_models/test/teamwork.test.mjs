@@ -695,4 +695,356 @@ describe('teamwork.mjs parser, free assignment resolver, and orchestration tools
       fs.rmSync(tmp, { recursive: true, force: true })
     }
   })
+
+  it('injects existing conversation workers into system prompt, provides team_list_workers, and surfaces errors + availableWorkers on invalid sessionIds', async () => {
+    clearMemorySessionsForTest()
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-tw-list-'))
+    const workspace = path.join(tmp, 'ws')
+    const sessionsDir = path.join(tmp, 'sessions')
+    const healthStore = path.join(tmp, 'health.json')
+    fs.mkdirSync(workspace, { recursive: true })
+
+    const server = http.createServer((req, res) => {
+      let body = ''
+      req.on('data', c => { body += c })
+      req.on('end', () => {
+        res.writeHead(200, { 'Content-Type': 'text/event-stream' })
+        res.write(`data: ${JSON.stringify({ choices: [{ delta: { content: 'DONE_OK' }, finish_reason: null }] })}\n\n`)
+        res.write(`data: ${JSON.stringify({ choices: [{ delta: {}, finish_reason: 'stop' }] })}\n\n`)
+        res.end('data: [DONE]\n\n')
+      })
+    })
+    await new Promise(resolve => server.listen(0, '127.0.0.1', resolve))
+    const { port } = server.address()
+
+    const providers = [{
+      id: 'mock',
+      name: 'Mock',
+      protocol: 'openai',
+      baseUrl: `http://127.0.0.1:${port}/v1`,
+      apiKey: 'sk-list',
+      models: ['deepseek-v4-flash'],
+    }]
+
+    try {
+      const bundleTurn0 = createTeamworkToolBundle({
+        cwd: workspace,
+        toolsMode: 'web_readonly',
+        providers,
+        healthStore,
+        sessionsDir,
+        conversationId: 'conv-multi-turn-1',
+      })
+      const spawned = await bundleTurn0.execute('team_spawn_worker', {
+        role: '高级工人2号 · 命令与联锁',
+        task: '只读核查',
+        ref: 'mock::deepseek-v4-flash',
+      })
+      assert.equal(spawned.ok, true)
+      const sid = JSON.parse(spawned.output).sessionId
+      await bundleTurn0.execute('team_wait_workers', { sessionIds: [sid], waitAll: true, timeoutMs: 5000 })
+
+      // Next turn: system prompt automatically includes real sa_* sessionId for this conversation
+      const sysTurn1 = buildTeamworkSystemPrompt({
+        parsed: parseTeamworkPrompt('/teamwork 复查', providers),
+        isTriggerTurn: false,
+        leadRef: 'mock::deepseek-v4-flash',
+        providers,
+        healthData: {},
+        mixCfg: {},
+        toolsMode: 'full',
+        hasWorkspace: true,
+        cwd: workspace,
+        conversationId: 'conv-multi-turn-1',
+        sessionsDir,
+      })
+      assert.match(sysTurn1, new RegExp(sid))
+      assert.match(sysTurn1, /高级工人2号 · 命令与联锁/)
+      assert.match(sysTurn1, /team_list_workers/)
+
+      // New bundle on Turn 1 can discover prior workers via team_list_workers
+      const bundleTurn1 = createTeamworkToolBundle({
+        cwd: workspace,
+        toolsMode: 'full',
+        providers,
+        healthStore,
+        sessionsDir,
+        conversationId: 'conv-multi-turn-1',
+      })
+      const listed = await bundleTurn1.execute('team_list_workers', {})
+      assert.equal(listed.ok, true)
+      const listedData = JSON.parse(listed.output)
+      assert.equal(listedData.total, 1)
+      assert.equal(listedData.workers[0].sessionId, sid)
+
+      // Passing role names instead of real sessionIds to team_wait_workers fails explicitly with availableWorkers
+      const badWait = await bundleTurn1.execute('team_wait_workers', {
+        sessionIds: ['高级工人2号 · 命令与联锁'],
+        waitAll: false,
+      })
+      assert.equal(badWait.ok, false)
+      assert.match(badWait.summary, /未找到指定 sessionId/)
+      const badWaitData = JSON.parse(badWait.output)
+      assert.deepEqual(badWaitData.notFoundIds, ['高级工人2号 · 命令与联锁'])
+      assert.equal(badWaitData.availableWorkers[0].sessionId, sid)
+
+      // Partial not_found surfaces in summary & output
+      const mixedWait = await bundleTurn1.execute('team_wait_workers', {
+        sessionIds: [sid, 'sa_missing_999'],
+        waitAll: true,
+      })
+      assert.equal(mixedWait.ok, true)
+      assert.match(mixedWait.summary, /无效 ID 1/)
+      assert.deepEqual(JSON.parse(mixedWait.output).notFoundIds, ['sa_missing_999'])
+
+      // team_cancel_worker & team_continue_worker return ok=false + availableWorkers on missing sessionId
+      const badCancel = await bundleTurn1.execute('team_cancel_worker', { sessionId: '高级工人2号 · 命令与联锁' })
+      assert.equal(badCancel.ok, false)
+      assert.equal(JSON.parse(badCancel.output).availableWorkers[0].sessionId, sid)
+
+      const badCont = await bundleTurn1.execute('team_continue_worker', { sessionId: 'sa_missing_999', prompt: '继续' })
+      assert.equal(badCont.ok, false)
+      assert.equal(JSON.parse(badCont.output).availableWorkers[0].sessionId, sid)
+    } finally {
+      server.close()
+      clearMemorySessionsForTest()
+      fs.rmSync(tmp, { recursive: true, force: true })
+    }
+  })
+
+  it('exposes live thinking/tool diagnostics to Lead without imposing hard turn caps, and lets Lead pause-and-summarize a running worker via team_cancel_worker(requestSummary=true)', async () => {
+    clearMemorySessionsForTest()
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-tw-lead-ctrl-'))
+    const workspace = path.join(tmp, 'ws')
+    const sessionsDir = path.join(tmp, 'sessions')
+    const healthStore = path.join(tmp, 'health.json')
+    fs.mkdirSync(workspace, { recursive: true })
+    fs.writeFileSync(path.join(workspace, 'f1.txt'), 'alpha\nbeta\n', 'utf8')
+
+    let callNum = 0
+    let pendingSlowRes = null
+    let summarySawEmptyTools = false
+    let resumeSawTools = false
+    const seenToolResults = []
+    const seenSystems = []
+    const server = http.createServer((req, res) => {
+      let body = ''
+      req.on('data', c => { body += c })
+      req.on('end', () => {
+        callNum++
+        const payload = JSON.parse(body || '{}')
+        const sysMsg = (payload.messages || []).find(m => m.role === 'system')?.content || ''
+        seenSystems.push(sysMsg)
+        for (const m of (payload.messages || [])) {
+          if (m.role === 'tool') seenToolResults.push(String(m.content || ''))
+        }
+        const userMsgs = (payload.messages || []).filter(m => m.role === 'user').map(m => String(m.content || ''))
+        const latestUser = userMsgs[userMsgs.length - 1] || ''
+        res.writeHead(200, { 'Content-Type': 'text/event-stream' })
+        if (latestUser.includes('阶段性总结')) {
+          summarySawEmptyTools = !payload.tools || payload.tools.length === 0
+          res.write(`data: ${JSON.stringify({ choices: [{ delta: { content: '【阶段总结】已确认 f1.txt 为 alpha/beta，待验证项：边界路径。' }, finish_reason: null }] })}\n\n`)
+          res.write(`data: ${JSON.stringify({ choices: [{ delta: {}, finish_reason: 'stop' }] })}\n\n`)
+          res.end('data: [DONE]\n\n')
+          return
+        }
+        if (latestUser.includes('继续深挖')) {
+          resumeSawTools = Array.isArray(payload.tools) && payload.tools.length > 0
+          res.write(`data: ${JSON.stringify({ choices: [{ delta: { content: '【续跑完成】边界路径核查完毕。' }, finish_reason: null }] })}\n\n`)
+          res.write(`data: ${JSON.stringify({ choices: [{ delta: {}, finish_reason: 'stop' }] })}\n\n`)
+          res.end('data: [DONE]\n\n')
+          return
+        }
+        if (callNum <= 2) {
+          // Hallucinate unknown tool Task twice to verify Available tools hint + diagnostic signal
+          res.write(`data: ${JSON.stringify({
+            choices: [{
+              delta: {
+                tool_calls: [{
+                  index: 0,
+                  id: `bad_call_${callNum}`,
+                  type: 'function',
+                  function: { name: 'Task', arguments: JSON.stringify({ query: `sub-${callNum}` }) },
+                }],
+              },
+              finish_reason: null,
+            }],
+          })}\n\n`)
+          res.write(`data: ${JSON.stringify({ choices: [{ delta: {}, finish_reason: 'tool_calls' }] })}\n\n`)
+          res.end('data: [DONE]\n\n')
+          return
+        }
+        if (callNum === 3) {
+          res.write(`data: ${JSON.stringify({
+            choices: [{
+              delta: {
+                tool_calls: [{
+                  index: 0,
+                  id: 'read_f1',
+                  type: 'function',
+                  function: { name: 'read_file', arguments: JSON.stringify({ path: 'f1.txt' }) },
+                }],
+              },
+              finish_reason: null,
+            }],
+          })}\n\n`)
+          res.write(`data: ${JSON.stringify({ choices: [{ delta: {}, finish_reason: 'tool_calls' }] })}\n\n`)
+          res.end('data: [DONE]\n\n')
+          return
+        }
+        // Turn 4: stream reasoning and stay open so Lead can inspect live thinking + diagnostics and decide to pause & summarize
+        pendingSlowRes = res
+        res.write(`data: ${JSON.stringify({
+          choices: [{
+            delta: { reasoning_content: 'We already confirmed P0 finding in f1.txt (alpha/beta), now checking extra details...' },
+            finish_reason: null,
+          }],
+        })}\n\n`)
+        res.flushHeaders?.()
+      })
+    })
+    await new Promise(resolve => server.listen(0, '127.0.0.1', resolve))
+    const { port } = server.address()
+
+    const providers = [{
+      id: 'mock',
+      name: 'Mock',
+      protocol: 'openai',
+      baseUrl: `http://127.0.0.1:${port}/v1`,
+      apiKey: 'sk-ctrl',
+      models: ['kimi-k3.2-flash'],
+    }]
+
+    try {
+      const bundle = createTeamworkToolBundle({
+        cwd: workspace,
+        toolsMode: 'web_readonly',
+        providers,
+        healthStore,
+        sessionsDir,
+        conversationId: 'conv-lead-ctrl',
+        mixCfg: { maxChatToolTurns: -1 },
+      })
+
+      const spawnRes = await bundle.execute('team_spawn_worker', {
+        role: '高级工人2号 · 深度审查',
+        task: '深度检查 f1.txt',
+        ref: 'mock::kimi-k3.2-flash',
+      })
+      assert.equal(spawnRes.ok, true)
+      const sid = JSON.parse(spawnRes.output).sessionId
+
+      // Wait briefly until worker reaches turn 4 thinking phase
+      const waitSnap = await bundle.execute('team_wait_workers', {
+        sessionIds: [sid],
+        waitAll: false,
+        timeoutMs: 1000,
+      })
+      assert.equal(waitSnap.ok, true)
+      const waitItem = JSON.parse(waitSnap.output).results[0]
+      assert.equal(waitItem.status, 'running')
+      assert.equal(waitItem.maxTurns, -1, 'must respect user console unlimited setting (-1) with no hidden hard cap')
+      assert.match(waitItem.live?.recentThinking || '', /confirmed P0 finding/)
+      assert.ok(waitItem.toolBreakdown?.Task === 2)
+      assert.ok((waitItem.signals || []).some(s => s.includes('调用未声明工具 2 次')))
+
+      // Lead inspects worker via team_list_workers(sessionId) and sees live thinking & diagnostics
+      const detailRes = await bundle.execute('team_list_workers', { sessionId: sid })
+      assert.equal(detailRes.ok, true)
+      const detail = JSON.parse(detailRes.output).workers[0]
+      assert.match(detail.recentThinking || '', /confirmed P0 finding/)
+      assert.equal(detail.toolBreakdown?.read_file, 1)
+      assert.ok(seenToolResults.some(t => t.includes('Available tools:') && t.includes('read_file')))
+      assert.ok(seenSystems.some(s => s.includes('工具纠偏')))
+
+      // Lead autonomously decides to pause & request a tool-free checkpoint summary
+      const pauseSum = await bundle.execute('team_cancel_worker', {
+        sessionId: sid,
+        requestSummary: true,
+      })
+      assert.equal(pauseSum.ok, true)
+      assert.match(pauseSum.summary, /已暂停并获取阶段总结/)
+      const sumData = JSON.parse(pauseSum.output)
+      assert.equal(sumData.stoppedAndSummarized, true)
+      assert.equal(summarySawEmptyTools, true)
+      assert.match(sumData.answer, /【阶段总结】/)
+
+      // Context and unlimited maxTurns are preserved so Lead can still continue the worker afterwards
+      const contRes = await bundle.execute('team_continue_worker', {
+        sessionId: sid,
+        prompt: '继续深挖边界路径',
+      })
+      assert.equal(contRes.ok, true)
+      assert.equal(resumeSawTools, true)
+      assert.match(JSON.parse(contRes.output).answer, /【续跑完成】/)
+    } finally {
+      try { pendingSlowRes?.end() } catch {}
+      server.close()
+      clearMemorySessionsForTest()
+      fs.rmSync(tmp, { recursive: true, force: true })
+    }
+  })
+
+  it('keeps read_only workers alive on turn end while cancelling unclosed workspace_write workers via reconcileRunningWorkersOnTurnEnd', async () => {
+    clearMemorySessionsForTest()
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-tw-keep-ro-'))
+    const workspace = path.join(tmp, 'ws')
+    const sessionsDir = path.join(tmp, 'sessions')
+    const healthStore = path.join(tmp, 'health.json')
+    fs.mkdirSync(workspace, { recursive: true })
+
+    const openRes = []
+    const server = http.createServer((req, res) => {
+      let body = ''
+      req.on('data', c => { body += c })
+      req.on('end', () => {
+        res.writeHead(200, { 'Content-Type': 'text/event-stream' })
+        res.write(`data: ${JSON.stringify({ choices: [{ delta: { reasoning_content: 'working...' }, finish_reason: null }] })}\n\n`)
+        res.flushHeaders?.()
+        openRes.push(res)
+      })
+    })
+    await new Promise(resolve => server.listen(0, '127.0.0.1', resolve))
+    const { port } = server.address()
+
+    const providers = [{
+      id: 'mock',
+      name: 'Mock',
+      protocol: 'openai',
+      baseUrl: `http://127.0.0.1:${port}/v1`,
+      apiKey: 'sk-ro',
+      models: ['deepseek-v4-flash'],
+    }]
+
+    try {
+      const bundle = createTeamworkToolBundle({
+        cwd: workspace,
+        toolsMode: 'full',
+        perms: { isolateWorktree: false },
+        providers,
+        healthStore,
+        sessionsDir,
+        conversationId: 'conv-keep-ro',
+      })
+      const roSpawn = await bundle.execute('team_spawn_worker', { role: '只读研究员', task: '深查日志', mode: 'read_only' })
+      const rwSpawn = await bundle.execute('team_spawn_worker', { role: '代码写手', task: '改文件', mode: 'workspace_write', isolateWorktree: false })
+      const roSid = JSON.parse(roSpawn.output).sessionId
+      const rwSid = JSON.parse(rwSpawn.output).sessionId
+
+      const rec = await bundle.reconcileRunningWorkersOnTurnEnd()
+      assert.deepEqual(rec.cancelledWritable, [rwSid])
+      assert.equal(rec.keptReadOnly.length, 1)
+      assert.equal(rec.keptReadOnly[0].sessionId, roSid)
+      assert.equal(bundle.getWorkerStatus(roSid)?.status, 'running')
+      assert.equal(bundle.getWorkerStatus(rwSid)?.status, 'cancelled')
+
+      // Cleanup kept worker
+      await bundle.cancelRunningWorkers()
+    } finally {
+      for (const r of openRes) { try { r.end() } catch {} }
+      server.close()
+      clearMemorySessionsForTest()
+      fs.rmSync(tmp, { recursive: true, force: true })
+    }
+  })
 })

@@ -248,6 +248,7 @@ const SESSION_GC_INTERVAL_MS = 60_000
 const sessions = new Map()
 const runningTasks = new Map()
 const sessionSummaryCache = new Map()
+const sessionDetailCache = new Map()
 const sessionActivityListeners = new Map()
 const lastSessionGcAt = new Map()
 
@@ -340,6 +341,7 @@ export function clearMemorySessionsForTest() {
   sessions.clear()
   runningTasks.clear()
   sessionSummaryCache.clear()
+  sessionDetailCache.clear()
   sessionActivityListeners.clear()
   lastSessionGcAt.clear()
 }
@@ -506,7 +508,30 @@ function loadRawPersistedSession(sessionId, sessionsDir = defaultSessionsDir()) 
 
 function hydrateSession(sessionId, { sessionsDir = defaultSessionsDir(), providers = loadCatalog(), auditLog } = {}) {
   const id = String(sessionId || '').trim()
-  if (sessions.has(id)) return sessions.get(id)
+  if (sessions.has(id)) {
+    const mem = sessions.get(id)
+    if (runningTasks.has(id)) return mem
+    const file = sessionFilePath(sessionsDir, id)
+    if (file && existsSync(file)) {
+      try {
+        const st = statSync(file)
+        if (st.mtimeMs > (Number(mem.updatedAt) || 0) + 5) {
+          const fresh = loadRawPersistedSession(id, sessionsDir)
+          if (fresh && (Number(fresh.updatedAt) || 0) > (Number(mem.updatedAt) || 0)) {
+            sessions.delete(id)
+          } else {
+            return mem
+          }
+        } else {
+          return mem
+        }
+      } catch {
+        return mem
+      }
+    } else {
+      return mem
+    }
+  }
   const raw = loadRawPersistedSession(id, sessionsDir)
   if (!raw) return null
   const provider = resolveModelRef(raw.ref, providers)
@@ -611,11 +636,23 @@ function buildDefaultSystem({ cwd, hasWorkspace, mode, allowCommands, allowWeb, 
 }
 
 export function appendUserMessageToProtocol(protocol, protocolMessages, text) {
+  const clean = String(text ?? '')
+  const last = Array.isArray(protocolMessages) && protocolMessages.length
+    ? protocolMessages[protocolMessages.length - 1]
+    : null
   if (protocol === 'gemini') {
-    protocolMessages.push({ role: 'user', parts: [{ text }] })
-  } else {
-    protocolMessages.push({ role: 'user', content: text })
+    if (last && last.role === 'user' && Array.isArray(last.parts) && last.parts.length > 0 && last.parts.every(p => typeof p?.text === 'string' && !p.functionResponse)) {
+      last.parts = [...last.parts, { text: `\n\n[追加指令]\n${clean}` }]
+      return
+    }
+    protocolMessages.push({ role: 'user', parts: [{ text: clean }] })
+    return
   }
+  if (last && last.role === 'user' && typeof last.content === 'string') {
+    last.content = `${last.content}\n\n[追加指令]\n${clean}`
+    return
+  }
+  protocolMessages.push({ role: 'user', content: clean })
 }
 
 function appendAssistantFinal(session, res) {
@@ -719,6 +756,7 @@ export function resolveWorkerTurnLimit(rawMaxTurns, mixCfg = null) {
 
 async function executeLoop(session, {
   maxTurns,
+  disableTools = false,
   timeoutMs = DEFAULT_AGENT_TIMEOUT_MS,
   idleTimeoutMs = DEFAULT_AGENT_IDLE_TIMEOUT_MS,
   softWrapReserveMs,
@@ -788,6 +826,8 @@ async function executeLoop(session, {
   let stitchedAnswer = ''
   let lastToolSig = ''
   let repeatToolCount = 0
+  let smallReadCount = 0
+  let unknownToolCount = 0
   let loopStopReason = ''
   let stoppedBySoftTimeout = false
   let autoContinueCount = 0
@@ -914,7 +954,7 @@ async function executeLoop(session, {
   }
 
   session.status = 'running'
-  session.maxTurns = turnLimit
+  if (!disableTools) session.maxTurns = turnLimit
   session.currentTurn = 0
   session.live = {
     turn: 1,
@@ -945,6 +985,8 @@ async function executeLoop(session, {
   const scheduleLivePersist = () => {
     emitActivity()
     if (livePersistTimer) return
+    const msgCount = Array.isArray(session.protocolMessages) ? session.protocolMessages.length : 0
+    const persistDelayMs = msgCount >= 300 ? 2500 : (msgCount >= 80 ? 1500 : 600)
     livePersistTimer = setTimeout(() => {
       livePersistTimer = null
       if (session.status !== 'running') return
@@ -952,7 +994,7 @@ async function executeLoop(session, {
       if (session.live) session.live.updatedAt = session.updatedAt
       persistSession(session, sessionsDir)
       emitActivity()
-    }, 600)
+    }, persistDelayMs)
     livePersistTimer.unref?.()
   }
 
@@ -1008,7 +1050,8 @@ async function executeLoop(session, {
   }
 
   try {
-    for (let turn = 1; isUnlimited() || turn <= turnLimit; turn++) {
+    const loopLimit = disableTools ? 1 : turnLimit
+    for (let turn = 1; (!disableTools && isUnlimited()) || turn <= loopLimit; turn++) {
       if (turn > 1 && softDeadlineAt > 0 && Date.now() >= softDeadlineAt && !controller.signal.aborted) {
         stoppedBySoftTimeout = true
         loopStopReason = `已接近总运行时间上限（${Math.round(deadlineMs / 1000)} 秒），自动转入无工具最终汇总`
@@ -1032,6 +1075,20 @@ async function executeLoop(session, {
         const ctxWin = inferContextWindow(session.provider, session.provider?.model, loadMixConfig().contextWindows)
         compactProtocolToolOutputs(session.protocol, session.protocolMessages, computeCompactionBudget(ctxWin))
       }
+      const dynamicNudges = []
+      if (disableTools) {
+        dynamicNudges.push('[阶段性总结模式：当前已暂停工具调用，请勿尝试调用任何工具，直接基于已有上下文输出结构化总结。]')
+      } else {
+        if (unknownToolCount >= 2) {
+          dynamicNudges.push('[工具纠偏：你多次调用了当前工具集中不存在的工具（如 Task）。你没有派生子代理的能力，请严格只使用已声明的工具。]')
+        }
+        if (smallReadCount >= 20) {
+          dynamicNudges.push(`[效率建议：你已累计发起 ${smallReadCount} 次小行段 read_file 读取。读取关键文件时建议一次读取更大连续区间（如 150–300 行），减少来回碎片读取。]`)
+        }
+      }
+      const turnSystem = dynamicNudges.length
+        ? `${session.system}\n\n${dynamicNudges.join('\n')}`
+        : session.system
       onProgress?.({ progress: turn, total: isUnlimited() ? turn : turnLimit, message: `第 ${turnLabel(turn)} 轮：请求 ${session.ref}` })
       const turnStart = Date.now()
       let res
@@ -1046,9 +1103,9 @@ async function executeLoop(session, {
           res = await streamTurnWithTools({
             ref: session.provider,
             messages: session.protocolMessages,
-            system: session.system,
+            system: turnSystem,
             reasoning: session.reasoning,
-            tools: session.executor.definitions,
+            tools: disableTools ? [] : session.executor.definitions,
             signal: controller.signal,
             idleTimeoutMs: effectiveIdleMs > 0 ? Math.min(effectiveIdleMs, deadlineMs) : Math.min(240_000, deadlineMs),
             providers,
@@ -1237,6 +1294,16 @@ async function executeLoop(session, {
       for (let i = 0; i < res.toolCalls.length; i++) {
         const tc = res.toolCalls[i]
         const { entry, toolResult } = outcomes[i]
+        if (tc.name === 'read_file') {
+          const sLine = Number(tc.arguments?.startLine)
+          const eLine = Number(tc.arguments?.endLine)
+          if (Number.isFinite(sLine) && Number.isFinite(eLine) && (eLine - sLine) <= 45) {
+            smallReadCount++
+          }
+        }
+        if (!toolResult.ok && String(toolResult.output || '').startsWith('Unknown tool:')) {
+          unknownToolCount++
+        }
         session.lastTool = tc.name
         session.toolTrace.push(entry)
         toolResults.push(toolResult)
@@ -1721,6 +1788,70 @@ export async function startSupplierAgent({
   }
 }
 
+export function summarizeWorkerDiagnostics(session, { recentLimit = 6 } = {}) {
+  const trace = Array.isArray(session?.toolTrace) ? session.toolTrace : []
+  const counts = {}
+  let smallReadCount = 0
+  let totalReadCount = 0
+  let unknownToolCount = 0
+  let errorCount = 0
+  for (const tr of trace) {
+    const toolName = String(tr?.tool || 'unknown')
+    counts[toolName] = (counts[toolName] || 0) + 1
+    if (tr?.ok === false) errorCount++
+    if (tr?.summary === '未知工具') unknownToolCount++
+    if (toolName === 'read_file') {
+      totalReadCount++
+      const sLine = Number(tr?.args?.startLine)
+      const eLine = Number(tr?.args?.endLine)
+      if (Number.isFinite(sLine) && Number.isFinite(eLine) && (eLine - sLine) <= 45) {
+        smallReadCount++
+      }
+    }
+  }
+  const toolBreakdown = Object.entries(counts)
+    .sort((a, b) => b[1] - a[1])
+    .slice(0, 6)
+    .reduce((acc, [k, v]) => { acc[k] = v; return acc }, {})
+  const recentTools = trace.slice(-Math.max(1, recentLimit)).map(tr => ({
+    turn: tr.turn,
+    tool: tr.tool,
+    ok: tr.ok,
+    ms: tr.ms,
+    summary: String(tr.summary || '').slice(0, 120),
+  }))
+  const recentErrors = recentTools.filter(r => r.ok === false).length
+  const signals = []
+  if (unknownToolCount > 0) signals.push(`调用未声明工具 ${unknownToolCount} 次`)
+  if (recentErrors >= 3) signals.push(`最近 ${recentTools.length} 次工具调用有 ${recentErrors} 次报错`)
+  if (totalReadCount >= 20 && smallReadCount / totalReadCount >= 0.6) {
+    signals.push(`高频小段 read_file (${smallReadCount}/${totalReadCount} 次 ≤45 行)`)
+  }
+  const ctxPct = Number(session?.metrics?.contextPct) || 0
+  if (ctxPct >= 60) signals.push(`上下文已占 ${ctxPct}%`)
+  const thinkingChars = typeof session?.live?.thinking === 'string' ? session.live.thinking.length : 0
+  if (session?.status === 'running' && thinkingChars >= 8000) {
+    signals.push(`当前单轮思考已达 ${thinkingChars} 字`)
+  }
+  const m = session?.metrics && typeof session.metrics === 'object' ? session.metrics : null
+  const metricsSummary = m ? {
+    contextPct: Number(m.contextPct) || 0,
+    contextTokens: Number(m.contextTokens) || 0,
+    contextWindow: Number(m.contextWindow) || 0,
+    inputTokens: Number(m.inputTokens) || 0,
+    outputTokens: Number(m.outputTokens) || 0,
+    ...(m.reasoningTokens ? { reasoningTokens: Number(m.reasoningTokens) || 0 } : {}),
+  } : null
+  return {
+    toolCalls: trace.length,
+    errorCount,
+    ...(Object.keys(toolBreakdown).length ? { toolBreakdown } : {}),
+    ...(recentTools.length ? { recentTools } : {}),
+    ...(metricsSummary ? { metricsSummary } : {}),
+    ...(signals.length ? { signals } : {}),
+  }
+}
+
 export async function waitSupplierAgents({
   sessionIds,
   waitAll = true,
@@ -1729,6 +1860,7 @@ export async function waitSupplierAgents({
   signal = null,
   onActivity = null,
   activityPollMs = 5_000,
+  crossProcessPollMs = 400,
 } = {}) {
   const ids = Array.isArray(sessionIds)
     ? [...new Set(sessionIds.map(s => String(s || '').trim()).filter(Boolean))].slice(0, 12)
@@ -1740,11 +1872,52 @@ export async function waitSupplierAgents({
   }
 
   const waitMs = Math.max(1000, Math.min(3_600_000, Math.floor(Number(timeoutMs) || 300_000)))
-  const activePromises = ids.map(id => runningTasks.get(id)?.promise).filter(Boolean)
-  const hasFinishedEarly = !waitAll && ids.some(id => !runningTasks.has(id))
+  const notifyActivity = typeof onActivity === 'function' ? () => { try { onActivity() } catch {} } : null
+  const localRunningIds = new Set()
+  const crossRunningIds = new Set()
+  const crossTimers = []
+  const stopCrossWatchers = () => {
+    while (crossTimers.length) {
+      clearInterval(crossTimers.pop())
+    }
+  }
+  const activePromises = []
+  const crossPollInterval = Math.max(50, Math.floor(Number(crossProcessPollMs) || 400))
+
+  for (const id of ids) {
+    const localTask = runningTasks.get(id)
+    if (localTask?.promise) {
+      localRunningIds.add(id)
+      activePromises.push(localTask.promise)
+      continue
+    }
+    const diskSnap = getAgentSession(id, { sessionsDir })
+    if (diskSnap?.status === 'running') {
+      crossRunningIds.add(id)
+      let prevUpdatedAt = Number(diskSnap.updatedAt) || 0
+      const cpPromise = new Promise(resolve => {
+        const iv = setInterval(() => {
+          const cur = getAgentSession(id, { sessionsDir })
+          if (!cur || cur.status !== 'running') {
+            clearInterval(iv)
+            resolve(cur || null)
+            return
+          }
+          const u = Number(cur.updatedAt) || 0
+          if (u > prevUpdatedAt) {
+            prevUpdatedAt = u
+            notifyActivity?.()
+          }
+        }, crossPollInterval)
+        iv.unref?.()
+        crossTimers.push(iv)
+      })
+      activePromises.push(cpPromise)
+    }
+  }
+  const hasFinishedEarly = !waitAll && ids.some(id => !localRunningIds.has(id) && !crossRunningIds.has(id))
 
   if (activePromises.length && !hasFinishedEarly) {
-    const notifyActivity = typeof onActivity === 'function' ? () => { try { onActivity() } catch {} } : null
     const unsubs = notifyActivity ? ids.map(id => subscribeSessionActivity(id, notifyActivity)) : []
     const lastUpdatedAt = new Map()
     if (notifyActivity) {
@@ -1789,11 +1962,14 @@ export async function waitSupplierAgents({
       if (abortPromise) racers.push(abortPromise)
       await Promise.race(racers)
     } finally {
+      stopCrossWatchers()
       if (sleepTimer) clearTimeout(sleepTimer)
       if (pollTimer) clearInterval(pollTimer)
       if (signal && onAbort) signal.removeEventListener('abort', onAbort)
       for (const u of unsubs) { try { u() } catch {} }
     }
+  } else {
+    stopCrossWatchers()
   }
 
   const now = Date.now()
@@ -1803,6 +1979,7 @@ export async function waitSupplierAgents({
     const isRunning = s.status === 'running'
     const elapsedSec = s.createdAt ? Math.max(0, Math.round((now - Number(s.createdAt)) / 1000)) : 0
     const idleSec = s.updatedAt ? Math.max(0, Math.round((now - Number(s.updatedAt)) / 1000)) : 0
+    const thinkingStr = typeof s.live?.thinking === 'string' ? s.live.thinking : ''
     const liveSummary = isRunning && s.live && typeof s.live === 'object'
       ? {
         phase: s.live.phase || '',
@@ -1817,18 +1994,12 @@ export async function waitSupplierAgents({
             ...(a.summary ? { summary: String(a.summary).slice(0, 120) } : {}),
           })),
         } : {}),
+        ...(thinkingStr ? { thinkingChars: thinkingStr.length, recentThinking: thinkingStr.slice(-400) } : {}),
         ...(s.live.text ? { recentText: String(s.live.text).slice(-300) } : {}),
       }
       : null
-    const recentTools = isRunning && Array.isArray(s.toolTrace) && s.toolTrace.length
-      ? s.toolTrace.slice(-6).map(tr => ({
-        turn: tr.turn,
-        tool: tr.tool,
-        ok: tr.ok,
-        ms: tr.ms,
-        summary: String(tr.summary || '').slice(0, 120),
-      }))
-      : null
+    const diag = summarizeWorkerDiagnostics(s, { recentLimit: 6 })
+    const recentTools = isRunning && diag.recentTools?.length ? diag.recentTools : null
     return {
       sessionId: s.sessionId,
       ...(s.role ? { role: s.role } : {}),
@@ -1843,6 +2014,8 @@ export async function waitSupplierAgents({
       ...(isRunning ? { idleSec, updatedAt: s.updatedAt || 0 } : {}),
       ...(liveSummary ? { live: liveSummary } : {}),
       ...(recentTools ? { recentTools } : {}),
+      ...(diag.toolBreakdown ? { toolBreakdown: diag.toolBreakdown } : {}),
+      ...(diag.signals?.length ? { signals: diag.signals } : {}),
       filesModified: s.filesModified,
       fileDiffs: s.fileDiffs,
       ...(s.metrics ? { metrics: s.metrics } : {}),
@@ -1866,6 +2039,7 @@ export async function waitSupplierAgents({
 export async function cancelSupplierAgent(sessionId, {
   cleanupWorktree = false,
   sessionsDir = defaultSessionsDir(),
+  waitForCrossProcessMs = 3000,
 } = {}) {
   const id = String(sessionId || '').trim()
   if (!id) throw new Error('sessionId 不能为空')
@@ -1880,9 +2054,13 @@ export async function cancelSupplierAgent(sessionId, {
     if (timer) clearTimeout(timer)
   }
 
-  const mem = sessions.get(id)
-  const raw = !mem ? loadRawPersistedSession(id, sessionsDir) : null
-  const target = mem || raw
+  let mem = sessions.get(id)
+  let raw = loadRawPersistedSession(id, sessionsDir)
+  if (mem && !task && raw && (Number(raw.updatedAt) || 0) > (Number(mem.updatedAt) || 0)) {
+    sessions.delete(id)
+    mem = null
+  }
+  let target = mem || raw
   if (!target) {
     clearCancelFlag(sessionsDir, id)
     return { sessionId: id, ok: true, status: 'not_found', worktreeCleaned: false }
@@ -1896,6 +2074,25 @@ export async function cancelSupplierAgent(sessionId, {
           mkdirSync(sessionsDir, { recursive: true })
           writeFileSync(flag, String(Date.now()), 'utf8')
         } catch {}
+      }
+      const maxWait = Math.max(0, Math.min(10_000, Math.floor(Number(waitForCrossProcessMs) || 0)))
+      if (maxWait > 0) {
+        const deadline = Date.now() + maxWait
+        while (Date.now() < deadline) {
+          await new Promise(resolve => { const t = setTimeout(resolve, 100); t.unref?.() })
+          const fresh = loadRawPersistedSession(id, sessionsDir)
+          if (!fresh || fresh.status !== 'running') {
+            if (fresh) {
+              raw = fresh
+              target = fresh
+              if (mem) {
+                sessions.delete(id)
+                mem = null
+              }
+            }
+            break
+          }
+        }
       }
     } else {
       clearCancelFlag(sessionsDir, id)
@@ -1942,6 +2139,9 @@ export async function mergeSupplierAgentWorktree(sessionId, {
 
   const mem = sessions.get(id)
   const raw = loadRawPersistedSession(id, sessionsDir)
+  if ((mem && mem.status === 'running') || (raw && raw.status === 'running')) {
+    throw new Error('子 Agent 仍在运行中，请先等待完成或取消后再合并/丢弃')
+  }
   const wt = mem?.worktree || raw?.worktree
   if (!mem && !raw) throw new Error(`subagent session not found: ${id}`)
   if (!wt?.worktreePath || !wt?.repoRoot) {
@@ -1992,6 +2192,7 @@ export async function continueSupplierAgent({
   sessionId,
   prompt,
   maxTurns,
+  disableTools = false,
   timeoutMs = DEFAULT_AGENT_TIMEOUT_MS,
   idleTimeoutMs = DEFAULT_AGENT_IDLE_TIMEOUT_MS,
   softWrapReserveMs,
@@ -2007,7 +2208,7 @@ export async function continueSupplierAgent({
 }) {
   const session = hydrateSession(sessionId, { sessionsDir, providers, auditLog })
   if (!session) throw new Error(`subagent session not found: ${sessionId}`)
-  if (runningTasks.has(session.id)) {
+  if (runningTasks.has(session.id) || session.status === 'running') {
     throw new Error(`子 Agent ${session.id} 仍在运行中，请先等待完成或取消后再续接`)
   }
   const text = String(prompt || '').trim()
@@ -2017,6 +2218,7 @@ export async function continueSupplierAgent({
   const controller = new AbortController()
   const promise = executeLoop(session, {
     maxTurns,
+    disableTools,
     timeoutMs,
     idleTimeoutMs,
     softWrapReserveMs,
@@ -2062,7 +2264,7 @@ export async function continueSupplierAgent({
   }
 }
 
-export function extractConversation(protocol, protocolMessages, { maxItemChars = 4000, turnReasonings = [] } = {}) {
+export function extractConversation(protocol, protocolMessages, { maxItemChars = 4000, turnReasonings = [], maxItems = 0 } = {}) {
   if (!Array.isArray(protocolMessages) || !protocolMessages.length) return []
   const clip = (s, limit = maxItemChars) => {
     const str = String(s ?? '')
@@ -2192,12 +2394,40 @@ export function extractConversation(protocol, protocolMessages, { maxItemChars =
       if (texts.length) out.push({ role: 'user', text: clip(texts.join('\n')) })
     }
   }
+  const limit = Math.floor(Number(maxItems) || 0)
+  if (limit >= 4 && out.length > limit) {
+    const tailCount = limit - 2
+    const omitted = out.length - 1 - tailCount
+    return [
+      out[0],
+      {
+        role: 'assistant',
+        text: `…（已折叠早期 ${omitted} 条中间记录以保持抽屉流畅，磁盘完整上下文不受影响）`,
+      },
+      ...out.slice(-tailCount),
+    ]
+  }
   return out
 }
 
-export function getAgentSession(sessionId, { sessionsDir = defaultSessionsDir(), includeConversation = false } = {}) {
+export function getAgentSession(sessionId, { sessionsDir = defaultSessionsDir(), includeConversation = false, maxConversationItems = 0 } = {}) {
   const id = String(sessionId || '').trim()
-  const mem = sessions.get(id)
+  let mem = sessions.get(id)
+  if (mem && !runningTasks.has(id)) {
+    const file = sessionFilePath(sessionsDir, id)
+    if (file && existsSync(file)) {
+      try {
+        const st = statSync(file)
+        if (st.mtimeMs > (Number(mem.updatedAt) || 0) + 5) {
+          const fresh = loadRawPersistedSession(id, sessionsDir)
+          if (fresh && (Number(fresh.updatedAt) || 0) > (Number(mem.updatedAt) || 0)) {
+            sessions.delete(id)
+            mem = null
+          }
+        }
+      } catch {}
+    }
+  }
   if (mem) {
     return {
       sessionId: mem.id,
@@ -2224,7 +2454,7 @@ export function getAgentSession(sessionId, { sessionsDir = defaultSessionsDir(),
       fileDiffs: mergedFileDiffs(mem),
       ...(mem.guardrailWarnings?.length ? { guardrailWarnings: mem.guardrailWarnings } : {}),
       toolTrace: mem.toolTrace,
-      ...(includeConversation ? { conversation: extractConversation(mem.protocol, mem.protocolMessages, { turnReasonings: mem.turnReasonings }) } : {}),
+      ...(includeConversation ? { conversation: extractConversation(mem.protocol, mem.protocolMessages, { turnReasonings: mem.turnReasonings, maxItems: maxConversationItems }) } : {}),
       worktree: mem.worktree || null,
       lastAnswer: mem.lastAnswer,
       lastError: mem.lastError,
@@ -2232,9 +2462,24 @@ export function getAgentSession(sessionId, { sessionsDir = defaultSessionsDir(),
       updatedAt: mem.updatedAt,
     }
   }
+  const file = sessionFilePath(sessionsDir, id)
+  let fileStat = null
+  if (file && existsSync(file)) {
+    try {
+      fileStat = statSync(file)
+      const cacheKey = `${file}|${includeConversation ? 1 : 0}|${maxConversationItems || 0}`
+      const cached = sessionDetailCache.get(cacheKey)
+      if (cached && cached.mtimeMs === fileStat.mtimeMs && cached.size === fileStat.size && cached.value?.status !== 'running') {
+        return cached.value
+      }
+      if (cached && cached.mtimeMs === fileStat.mtimeMs && cached.size === fileStat.size && cached.value?.status === 'running' && (Date.now() - cached.checkedAt) < 1200) {
+        return cached.value
+      }
+    } catch {}
+  }
   const raw = loadRawPersistedSession(id, sessionsDir)
   if (!raw) return null
-  return {
+  const result = {
     sessionId: raw.id,
     ref: raw.ref,
     role: String(raw.role || ''),
@@ -2259,13 +2504,22 @@ export function getAgentSession(sessionId, { sessionsDir = defaultSessionsDir(),
     fileDiffs: Array.isArray(raw.fileDiffs) ? raw.fileDiffs : [],
     ...(Array.isArray(raw.guardrailWarnings) && raw.guardrailWarnings.length ? { guardrailWarnings: raw.guardrailWarnings } : {}),
     toolTrace: Array.isArray(raw.toolTrace) ? raw.toolTrace : [],
-    ...(includeConversation ? { conversation: extractConversation(raw.protocol, raw.protocolMessages, { turnReasonings: raw.turnReasonings }) } : {}),
+    ...(includeConversation ? { conversation: extractConversation(raw.protocol, raw.protocolMessages, { turnReasonings: raw.turnReasonings, maxItems: maxConversationItems }) } : {}),
     worktree: raw.worktree || null,
     lastAnswer: String(raw.lastAnswer || ''),
     lastError: String(raw.lastError || ''),
     createdAt: raw.createdAt,
     updatedAt: raw.updatedAt,
   }
+  if (file && fileStat) {
+    const cacheKey = `${file}|${includeConversation ? 1 : 0}|${maxConversationItems || 0}`
+    sessionDetailCache.set(cacheKey, { mtimeMs: fileStat.mtimeMs, size: fileStat.size, checkedAt: Date.now(), value: result })
+    if (sessionDetailCache.size > 48) {
+      const oldest = sessionDetailCache.keys().next().value
+      if (oldest) sessionDetailCache.delete(oldest)
+    }
+  }
+  return result
 }
 
 function summarizeLivePhase(live) {
@@ -2516,13 +2770,13 @@ export function listAllWorkerSessions({ limit = 16, sessionsDir = defaultSession
     .slice(0, Math.max(1, limit))
 }
 
-export function getAnyWorkerSession(sessionId, { sessionsDir = defaultSessionsDir(), liveAsksDir = defaultLiveAsksDir(sessionsDir), includeConversation = true } = {}) {
+export function getAnyWorkerSession(sessionId, { sessionsDir = defaultSessionsDir(), liveAsksDir = defaultLiveAsksDir(sessionsDir), includeConversation = true, maxConversationItems = 0 } = {}) {
   const id = String(sessionId || '').trim()
   if (!id) return null
   if (id.startsWith('ask_')) {
     return getLiveAsk(id, { liveAsksDir })
   }
-  return getAgentSession(id, { sessionsDir, includeConversation }) || getLiveAsk(id, { liveAsksDir })
+  return getAgentSession(id, { sessionsDir, includeConversation, maxConversationItems }) || getLiveAsk(id, { liveAsksDir })
 }
 
 export function clearFinishedAgentSessions({ conversationId = '', sessionsDir = defaultSessionsDir(), liveAsksDir = defaultLiveAsksDir(sessionsDir) } = {}) {
@@ -2540,6 +2794,9 @@ export function clearFinishedAgentSessions({ conversationId = '', sessionsDir = 
         unlinkSync(full)
         if (isMemSessions && raw.id) clearCancelFlag(dir, raw.id)
         sessionSummaryCache.delete(full)
+        for (const k of [...sessionDetailCache.keys()]) {
+          if (k.startsWith(`${full}|`)) sessionDetailCache.delete(k)
+        }
         if (isMemSessions && raw.id && !runningTasks.has(raw.id)) sessions.delete(raw.id)
         removed++
       } catch {}

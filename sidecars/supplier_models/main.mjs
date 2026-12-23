@@ -950,7 +950,7 @@ if (isMain) {
     }
   }
 
-  const initialCoreSnapshot = snapshotCoreFiles(here)
+  const initialCoreSnapshot = JSON.stringify(snapshotCoreFiles(here))
   let reloadTimer = null
   let deferTimer = null
   let reloading = false
@@ -983,7 +983,7 @@ if (isMain) {
       clearTimeout(reloadTimer)
       reloadTimer = setTimeout(() => {
         if (reloading) return
-        if (snapshotCoreFiles(here) === initialCoreSnapshot) return
+        if (JSON.stringify(snapshotCoreFiles(here)) === initialCoreSnapshot) return
         triggerReloadWhenIdle()
       }, 300)
     })

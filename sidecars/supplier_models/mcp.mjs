@@ -11,8 +11,10 @@ import {
   runSupplierAgent,
   saveLiveAskRecord,
   startSupplierAgent,
+  summarizeWorkerDiagnostics,
   waitSupplierAgents,
 } from './agent.mjs'
+import { DEFAULT_PAUSE_SUMMARY_PROMPT } from './teamwork.mjs'
 import { CONSOLE_APP_URI, renderConsoleAppHtml } from './console_app.mjs'
 import { pruneOrphanUiState } from './history_store.mjs'
 import { defaultHealthStore, isCoolingDown, loadHealthStore, pickFallbackModel, pruneOrphanHealthEntries, recordFailure, recordSuccess, resetHealth } from './health.mjs'
@@ -127,6 +129,7 @@ const TOOLS = [
         sessionId: { type: 'string', description: 'supplier_agent_run / supplier_agent_start 返回的 sessionId。' },
         prompt: { type: 'string', description: '追加指令或返工要求。' },
         async: { type: 'boolean', description: 'true 时立即在后台异步续跑并返回 running（默认 false 同步等待）；续跑 ≥2 个工人时务必设为 true 并配合 supplier_agent_wait。' },
+        disableTools: { type: 'boolean', description: 'true 时禁止本轮继续调用工具，直接基于已有上下文输出纯总结（默认 false）。' },
         maxTurns: { type: 'integer', description: '本轮最大工具轮次（-1 表示不限，1-200；省略则继承控制台「工具轮次上限」设置）。' },
         timeoutMs: { type: 'integer', description: '本轮超时毫秒数（async=true 默认 1800000 即 30 分钟，上限 3600000；async=false 默认 150000 且上限 155000 以防 MCP 超时）。' },
         includeReasoning: { type: 'boolean', description: '是否返回完整思考流（默认 false）。' },
@@ -136,11 +139,11 @@ const TOOLS = [
   },
   {
     name: 'supplier_agent_status',
-    description: '查询指定第三方子 Agent 会话的状态、工具调用轨迹、fileDiffs 与修改文件列表，或列出最近会话。',
+    description: '查询指定第三方子 Agent 会话的实时状态、思考尾段、工具画像（toolBreakdown/recentTools）、客观异常信号（signals）、累计 Token、fileDiffs 与修改文件列表，或列出最近会话。',
     inputSchema: {
       type: 'object',
       properties: {
-        sessionId: { type: 'string', description: '可选；传入则返回该会话详情，不传则列出所有最近会话。' },
+        sessionId: { type: 'string', description: '可选；传入则返回该会话详情及完整实时体检信息，不传则列出最近会话概览。' },
       },
     },
   },
@@ -200,12 +203,14 @@ const TOOLS = [
   },
   {
     name: 'supplier_agent_cancel',
-    description: '中止正在运行的异步第三方子 Agent，可选是否同时清理其隔离工作树。',
+    description: '中止正在运行的异步第三方子 Agent；支持 requestSummary=true 优雅暂停其工具循环并保留上下文，立即基于已有证据输出无工具阶段性总结（后续仍可用 supplier_agent_continue 续跑）。',
     inputSchema: {
       type: 'object',
       properties: {
-        sessionId: { type: 'string', description: '要中止的子 Agent sessionId。' },
-        cleanupWorktree: { type: 'boolean', description: '中止后是否清理关联的隔离 worktree（默认 false）。' },
+        sessionId: { type: 'string', description: '要中止/暂停的子 Agent sessionId。' },
+        requestSummary: { type: 'boolean', description: 'true 时先暂停工具循环并保留上下文，立刻要求子 Agent 不调工具输出阶段性总结（默认 false 直接硬中止）。' },
+        summaryPrompt: { type: 'string', description: '可选：requestSummary=true 时的自定义总结指令。' },
+        cleanupWorktree: { type: 'boolean', description: '中止后是否清理关联的隔离 worktree（默认 false；requestSummary=true 时自动忽略以保留工作树）。' },
       },
       required: ['sessionId'],
     },
@@ -692,6 +697,7 @@ async function callTool(name, args = {}, { onProgress, conversationId: metaConve
     return continueSupplierAgent({
       ...args,
       async: runAsync,
+      disableTools: Boolean(args.disableTools),
       timeoutMs: effectiveTimeout,
       includeReasoning: Boolean(args.includeReasoning),
       providers,
@@ -700,12 +706,38 @@ async function callTool(name, args = {}, { onProgress, conversationId: metaConve
     })
   }
   if (name === 'supplier_agent_status') {
+    const now = Date.now()
     if (args.sessionId) {
       const session = getAgentSession(args.sessionId)
       if (!session) throw new Error(`session not found: ${args.sessionId}`)
-      return session
+      const diag = summarizeWorkerDiagnostics(session, { recentLimit: 10 })
+      const thinkingStr = session.status === 'running' && typeof session.live?.thinking === 'string' ? session.live.thinking : ''
+      const elapsedSec = session.createdAt ? Math.max(0, Math.round((now - Number(session.createdAt)) / 1000)) : 0
+      const idleSec = session.updatedAt ? Math.max(0, Math.round((now - Number(session.updatedAt)) / 1000)) : 0
+      return {
+        ...session,
+        elapsedSec,
+        idleSec,
+        diagnostics: diag,
+        ...(thinkingStr ? { thinkingChars: thinkingStr.length, recentThinking: thinkingStr.slice(-600) } : {}),
+      }
     }
-    return { sessions: listAgentSessions() }
+    const sessions = listAgentSessions().map(s => {
+      const elapsedSec = s.createdAt ? Math.max(0, Math.round((now - Number(s.createdAt)) / 1000)) : 0
+      const idleSec = s.updatedAt ? Math.max(0, Math.round((now - Number(s.updatedAt)) / 1000)) : 0
+      if (s.status !== 'running') return { ...s, elapsedSec, idleSec }
+      const full = getAgentSession(s.sessionId)
+      const diag = full ? summarizeWorkerDiagnostics(full, { recentLimit: 5 }) : null
+      const thinkingStr = typeof full?.live?.thinking === 'string' ? full.live.thinking : ''
+      return {
+        ...s,
+        elapsedSec,
+        idleSec,
+        ...(diag ? { diagnostics: diag } : {}),
+        ...(thinkingStr ? { thinkingChars: thinkingStr.length, recentThinking: thinkingStr.slice(-350) } : {}),
+      }
+    })
+    return { sessions }
   }
   if (name === 'supplier_agent_start') {
     return startSupplierAgent({
@@ -733,7 +765,7 @@ async function callTool(name, args = {}, { onProgress, conversationId: metaConve
       return {
         ...res,
         waitedMsCap: safeWaitMs,
-        nextAction: '部分子 Agent 仍在后台正常运行（未中止）；请直接再次调用 supplier_agent_wait 继续等待 stillRunningIds，或用 supplier_agent_status 查看实时进度。',
+        nextAction: '部分子 Agent 仍在后台正常运行（未中止）；请根据 live.recentThinking / recentTools / signals 自主判断：继续调用 supplier_agent_wait 等待 stillRunningIds、用 supplier_agent_status 查看完整详情，或调用 supplier_agent_cancel({ sessionId, requestSummary: true }) 暂停并获取阶段性总结。',
       }
     }
     return res
@@ -746,9 +778,33 @@ async function callTool(name, args = {}, { onProgress, conversationId: metaConve
     })
   }
   if (name === 'supplier_agent_cancel') {
-    return cancelSupplierAgent(args.sessionId, {
-      cleanupWorktree: Boolean(args.cleanupWorktree),
+    const requestSummary = Boolean(args.requestSummary)
+    const cancelRes = await cancelSupplierAgent(args.sessionId, {
+      cleanupWorktree: requestSummary ? false : Boolean(args.cleanupWorktree),
     })
+    if (!requestSummary || cancelRes.status === 'not_found') {
+      return cancelRes
+    }
+    const summaryPrompt = String(args.summaryPrompt || '').trim() || DEFAULT_PAUSE_SUMMARY_PROMPT
+    const sumRes = await continueSupplierAgent({
+      sessionId: args.sessionId,
+      prompt: summaryPrompt,
+      disableTools: true,
+      timeoutMs: MAX_MCP_SYNC_AGENT_TIMEOUT_MS,
+      providers,
+      onProgress,
+      healthStore,
+    })
+    return {
+      sessionId: args.sessionId,
+      ok: true,
+      stoppedAndSummarized: true,
+      status: sumRes.status,
+      answer: sumRes.answer,
+      filesModified: sumRes.filesModified,
+      fileDiffs: sumRes.fileDiffs,
+      ...(sumRes.metrics ? { metrics: sumRes.metrics } : {}),
+    }
   }
   throw new Error(`Unknown tool: ${name}`)
 }

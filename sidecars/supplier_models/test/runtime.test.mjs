@@ -2331,4 +2331,70 @@ describe('runtime.js DOM, routing, streaming, context, and UX fixes', () => {
       env.cleanup()
     }
   })
+
+  it('renders pause-and-summarize button and cumulative token chips in worker drawer and overview row', () => {
+    const env = createHarness({ initialPath: '/c/convTok', preferredLocale: 'zh-CN' })
+    try {
+      const ovPanel = env.doc.body.appendChild(env.doc.createElement('div'))
+      ovPanel.setAttribute('data-testid', 'overview-panel')
+      const now = Date.now()
+      env.sandbox.__agySupplierHost.workerSessions([
+        {
+          sessionId: 'sa_tok_run',
+          kind: 'agent',
+          ref: 'prov_a::auto/kimi-k3.2-flash',
+          role: '高级工人2号',
+          reasoningEffort: 'high',
+          parentConversationId: 'convTok',
+          status: 'running',
+          currentTurn: 40,
+          maxTurns: -1,
+          livePhase: '思考中 (12000字)',
+          metrics: { tokPerSec: 130.0, contextTokens: 670000, contextWindow: 1000000, contextPct: 67.0, inputTokens: 115000000, outputTokens: 504000 },
+          toolCalls: 120,
+          filesModified: [],
+          createdAt: now - 60000,
+          updatedAt: now,
+        },
+      ])
+
+      const ovBox = env.doc.querySelector('[data-agy-supplier-worker-overview]')
+      const row = ovBox.querySelector('[data-agy-supplier-worker-open="sa_tok_run"]')
+      assert.match(row.querySelector('.agy-sup-wo-sub').textContent, /累115\.0M/)
+
+      env.clickEl(row)
+      env.sandbox.__agySupplierHost.workerDetail({
+        sessionId: 'sa_tok_run',
+        ref: 'prov_a::auto/kimi-k3.2-flash',
+        role: '高级工人2号',
+        reasoningEffort: 'high',
+        parentConversationId: 'convTok',
+        mode: 'read_only',
+        status: 'running',
+        currentTurn: 40,
+        maxTurns: -1,
+        metrics: { tokPerSec: 130.0, contextTokens: 670000, contextWindow: 1000000, contextPct: 67.0, inputTokens: 115000000, outputTokens: 504000 },
+        conversation: [{ role: 'user', text: '审查联锁' }],
+        createdAt: now - 60000,
+        updatedAt: now,
+      }, 'sa_tok_run')
+
+      const metricsBar = env.doc.querySelector('[data-agy-supplier-wd-metrics]')
+      const chips = [...metricsBar.querySelectorAll('.agy-sup-wd-metric')]
+      const totChip = chips.find(el => el.textContent.includes('累计 115.0M入/504k出'))
+      assert.ok(totChip, 'drawer should display cumulative input/output token chip alongside context')
+      assert.equal(totChip.getAttribute('data-tone'), 'warn')
+
+      const pauseBtn = env.doc.querySelector('[data-agy-supplier-wd-pause-summary="sa_tok_run"]')
+      assert.ok(pauseBtn, 'running worker drawer should expose pause-and-summarize button')
+      assert.equal(pauseBtn.textContent, '暂停并总结')
+
+      env.clickEl(pauseBtn)
+      assert.equal(pauseBtn.disabled, true)
+      assert.equal(pauseBtn.textContent, '总结中…')
+      assert.ok(env.allBridgeCalls.some(m => m.type === 'pauseAndSummarizeWorker' && m.sessionId === 'sa_tok_run'))
+    } finally {
+      env.cleanup()
+    }
+  })
 })

@@ -911,7 +911,12 @@ export function createToolExecutor({
         return { ok: res.code === 0, output: combined, summary: `exit=${res.code}` }
       }
 
-      return { ok: false, output: `Unknown tool: ${name}`, summary: '未知工具' }
+      const availableTools = definitions.map(d => d.name).join(', ')
+      return {
+        ok: false,
+        output: `Unknown tool: ${name}. Do NOT call undeclared tools (you cannot spawn sub-agents). Available tools: ${availableTools}`,
+        summary: '未知工具',
+      }
     } catch (error) {
       return { ok: false, output: redact(`Tool error (${name}): ${error?.message || error}`), summary: '执行失败' }
     }

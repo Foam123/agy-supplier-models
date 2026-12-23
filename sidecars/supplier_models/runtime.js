@@ -4305,20 +4305,23 @@
   function workerRowSubtext(s) {
     const eff = workerEffortValue(s)
     const effPart = eff ? `思考 ${effortLabel(eff)}` : ''
+    const totIn = Number(s.metrics?.inputTokens) || 0
+    const totBit = totIn >= 1_000_000 ? ` · 累${formatWorkerTokCount(totIn)}` : ''
     if (s.status === 'running') {
       const turn = `T${s.currentTurn || 1}/${s.maxTurns === -1 ? '∞' : (s.maxTurns || 30)}`
       const spd = s.metrics?.tokPerSec > 0 ? ` · ${Math.round(s.metrics.tokPerSec)} tok/s` : ''
       const ctx = s.metrics?.contextPct > 0 ? ` · ${Number(s.metrics.contextPct).toFixed(0)}%` : ''
       const effBit = effPart ? ` · ${effPart}` : ''
-      return s.livePhase ? `${turn} · ${s.livePhase}${effBit}${ctx}` : (s.lastTool ? `${turn} · ${s.lastTool}${effBit}${spd}` : `${turn}${effBit}${spd}${ctx}`)
+      return s.livePhase ? `${turn} · ${s.livePhase}${effBit}${ctx}${totBit}` : (s.lastTool ? `${turn} · ${s.lastTool}${effBit}${spd}${totBit}` : `${turn}${effBit}${spd}${ctx}${totBit}`)
     }
     const m = s.metrics
-    if (m && (m.tokPerSec > 0 || m.contextPct > 0)) {
+    if (m && (m.tokPerSec > 0 || m.contextPct > 0 || totIn > 0)) {
       const bits = []
       if (effPart) bits.push(effPart)
       if (m.tokPerSec > 0) bits.push(`${Math.round(m.tokPerSec)} tok/s`)
       if (m.contextPct > 0) bits.push(`${Number(m.contextPct).toFixed(1)}%`)
-      return bits.join(' · ')
+      if (totIn >= 1_000_000) bits.push(`累${formatWorkerTokCount(totIn)}`)
+      if (bits.length) return bits.join(' · ')
     }
     const steps = `${s.toolCalls || 0}步`
     const files = (s.filesModified || []).length ? ` · 改${s.filesModified.length}文件` : ''
@@ -4896,7 +4899,19 @@
         scopeBtn.title = state.workerScope === 'current' ? '点击查看全部对话的历史内部工人' : '点击切回仅看当前对话的内部工人'
         btns.appendChild(scopeBtn)
       }
+      if (det?.status !== 'running' && det?.sessionId) {
+        state.workerPausingIds?.delete(det.sessionId)
+      }
       if (det?.status === 'running' && det.kind !== 'ask' && det.kind !== 'parallel') {
+        const isPausing = Boolean(state.workerPausingIds?.has(det.sessionId))
+        const sumBtn = document.createElement('button')
+        sumBtn.type = 'button'
+        sumBtn.className = 'agy-sup-wd-btn'
+        sumBtn.setAttribute('data-agy-supplier-wd-pause-summary', det.sessionId)
+        sumBtn.title = t("暂停当前工具循环并保留上下文，立即基于已有证据输出阶段性总结")
+        sumBtn.disabled = isPausing
+        sumBtn.textContent = isPausing ? t("总结中…") : t("暂停并总结")
+        btns.appendChild(sumBtn)
         const stopBtn = document.createElement('button')
         stopBtn.type = 'button'
         stopBtn.className = 'agy-sup-wd-btn'
@@ -5084,8 +5099,10 @@
           const pct = Number(m.contextPct || 0)
           const tone = pct >= 90 ? 'bad' : (pct >= 75 ? 'warn' : '')
           addChip(`上下文 ${formatWorkerTokCount(m.contextTokens)}/${formatWorkerTokCount(m.contextWindow)} (${pct.toFixed(1)}%)`, tone)
-        } else if (m && (m.inputTokens > 0 || m.outputTokens > 0)) {
-          addChip(`Token ${formatWorkerTokCount(m.inputTokens)}入 / ${formatWorkerTokCount(m.outputTokens)}出`)
+        }
+        if (m && (m.inputTokens > 0 || m.outputTokens > 0)) {
+          const totTone = (Number(m.inputTokens) || 0) >= 20_000_000 ? 'warn' : ''
+          addChip(`累计 ${formatWorkerTokCount(m.inputTokens)}入/${formatWorkerTokCount(m.outputTokens)}出`, totTone, `累计输入 ${m.inputTokens || 0} · 累计输出 ${m.outputTokens || 0}`)
         }
         contentFrag.push(mBar)
       }
@@ -6111,6 +6128,21 @@
       event.stopImmediatePropagation()
       const txt = formatWorkerTranscriptText(state.workerDetail)
       if (txt) void copyTextWithFallback(txt).then(ok => flashButtonLabel(wdCopy, t("已复制"), t("复制失败"), t("复制"), ok))
+      return
+    }
+    const wdPauseSum = event.target.closest?.('[data-agy-supplier-wd-pause-summary]')
+    if (wdPauseSum) {
+      event.preventDefault()
+      event.stopPropagation?.()
+      event.stopImmediatePropagation()
+      const sid = wdPauseSum.getAttribute('data-agy-supplier-wd-pause-summary') || ''
+      if (sid && !state.workerPausingIds?.has(sid)) {
+        if (!state.workerPausingIds) state.workerPausingIds = new Set()
+        state.workerPausingIds.add(sid)
+        wdPauseSum.disabled = true
+        wdPauseSum.textContent = t("总结中…")
+        bridgeSend({ type: 'pauseAndSummarizeWorker', sessionId: sid })
+      }
       return
     }
     const wdCancel = event.target.closest?.('[data-agy-supplier-wd-cancel]')

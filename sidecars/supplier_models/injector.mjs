@@ -32,7 +32,7 @@ import {
 } from './mix_settings.mjs'
 import { cleanImages, computeCompactionBudget, formatProtocolMessages, inferContextWindow, loadCatalog, publicCatalog, resolveModelRef, streamCompletion, streamTurnWithTools } from './provider.mjs'
 import { parseSshRemoteUri, resolveSshRemoteContext, tryValidateSshHost } from './ssh_sync.mjs'
-import { buildTeamworkBanner, buildTeamworkSystemPrompt, createTeamworkToolBundle, detectTeamworkConversation, resolveTeamModelRef } from './teamwork.mjs'
+import { buildTeamworkBanner, buildTeamworkSystemPrompt, createTeamworkToolBundle, DEFAULT_PAUSE_SUMMARY_PROMPT, detectTeamworkConversation, resolveTeamModelRef } from './teamwork.mjs'
 
 import { createLocale, defaultLocalConfigPath, normalizePreferredLocale, renderSupplierRuntime, runtimeSourceHash } from './i18n.mjs'
 
@@ -826,6 +826,7 @@ export function createSupplierInjector({
   let busy = false
   let workerPollBusy = false
   let lastWorkerIdlePollAt = 0
+  const pausingWorkers = new Set()
   let cdpState = 'unknown'
   let lastError = ''
   let lastRequest = null
@@ -949,7 +950,7 @@ export function createSupplierInjector({
   async function pushWorkerDetail(entry, force = false) {
     const sid = String(entry?.subscribedWorkerId || '').trim()
     if (!sid) return
-    const detail = getAnyWorkerSession(sid, { sessionsDir, includeConversation: true })
+    const detail = getAnyWorkerSession(sid, { sessionsDir, includeConversation: true, maxConversationItems: 120 })
     const signature = detail ? JSON.stringify([detail.status, detail.currentTurn, detail.updatedAt, detail.live, detail.metrics, detail.conversation?.length, detail.toolTrace?.length, detail.fileDiffs?.length, detail.lastAnswer?.length, detail.lastError, detail.worktree?.status]) : `missing:${sid}`
     if (!force && workerDetailSignature.get(entry.id) === signature) return
     await evaluate(entry, `globalThis.__agySupplierHost?.workerDetail?.(${JSON.stringify(detail)}, ${JSON.stringify(sid)}) ?? null`).catch(() => {})
@@ -1164,6 +1165,49 @@ export function createSupplierInjector({
       }
       await pushWorkerSessions(entry, true)
       if (entry.subscribedWorkerId === sid) await pushWorkerDetail(entry, true)
+      return
+    }
+    if (payload.type === 'pauseAndSummarizeWorker') {
+      const sid = String(payload.sessionId || '').trim().slice(0, 80)
+      if (!sid || pausingWorkers.has(sid)) return
+      pausingWorkers.add(sid)
+      const prompt = String(payload.prompt || '').trim().slice(0, 4000) || DEFAULT_PAUSE_SUMMARY_PROMPT
+      void (async () => {
+        try {
+          await evaluate(entry, `globalThis.__agySupplierHost?.notify?.(${JSON.stringify('已暂停工具循环，正在生成阶段性总结…')}, false)`).catch(() => {})
+          const cancelRes = await cancelSupplierAgent(sid, { cleanupWorktree: false, sessionsDir })
+          if (cancelRes.status === 'not_found') {
+            await evaluate(entry, `globalThis.__agySupplierHost?.notify?.(${JSON.stringify('未找到该内部工人会话')}, true)`).catch(() => {})
+            return
+          }
+          for (const targetEntry of sockets.values()) {
+            if (!targetEntry.injected) continue
+            await pushWorkerSessions(targetEntry, true).catch(() => {})
+            if (targetEntry.subscribedWorkerId === sid) await pushWorkerDetail(targetEntry, true).catch(() => {})
+          }
+          await continueSupplierAgent({
+            sessionId: sid,
+            prompt,
+            disableTools: true,
+            timeoutMs: 180_000,
+            providers: getCatalog(),
+            sessionsDir,
+            healthStore,
+            auditLog,
+          })
+          await evaluate(entry, `globalThis.__agySupplierHost?.notify?.(${JSON.stringify('阶段性总结已生成，可查看结果或继续追问')}, false)`).catch(() => {})
+        } catch (err) {
+          const msg = redact(err?.message || err)
+          await evaluate(entry, `globalThis.__agySupplierHost?.notify?.(${JSON.stringify('暂停并总结失败：' + msg)}, true)`).catch(() => {})
+        } finally {
+          pausingWorkers.delete(sid)
+          for (const targetEntry of sockets.values()) {
+            if (!targetEntry.injected) continue
+            void pushWorkerSessions(targetEntry, true).catch(() => {})
+            if (targetEntry.subscribedWorkerId === sid) void pushWorkerDetail(targetEntry, true).catch(() => {})
+          }
+        }
+      })()
       return
     }
     if (payload.type === 'mergeWorkerWorktree' || payload.type === 'discardWorkerWorktree') {
@@ -1768,6 +1812,8 @@ export function createSupplierInjector({
             toolsMode,
             hasWorkspace: executor.hasWorkspace,
             cwd: executor.cwd || cwd,
+            conversationId: convId,
+            sessionsDir,
           })}`
           : baseChatSystem
         let retryEmpty = false
@@ -2022,7 +2068,20 @@ export function createSupplierInjector({
       }
 
       controller.signal.throwIfAborted()
-      if (teamBundle?.cancelRunningWorkers) {
+      if (teamBundle?.reconcileRunningWorkersOnTurnEnd) {
+        const { cancelledWritable = [], keptReadOnly = [] } = await teamBundle.reconcileRunningWorkersOnTurnEnd().catch(() => ({ cancelledWritable: [], keptReadOnly: [] }))
+        if (cancelledWritable.length) {
+          const orphanNote = `\n\n> ⚠️ ${noticeText(`检测到 ${cancelledWritable.length} 个未收束的写权限后台子代理仍在运行，已自动中止以防后台继续改动工作区。`)}`
+          trailingNotices += orphanNote
+          pushDelta(orphanNote)
+        }
+        if (keptReadOnly.length) {
+          const labels = keptReadOnly.map(w => (w.role ? `${w.role} (${w.sessionId})` : w.sessionId)).join('、')
+          const bgNote = `\n\n> ℹ️ ${noticeText(`后台仍有 ${keptReadOnly.length} 个只读子代理继续运行（${labels}），不会改动工作区；可随时追问进展或在抽屉点「暂停并总结」。`)}`
+          trailingNotices += bgNote
+          pushDelta(bgNote)
+        }
+      } else if (teamBundle?.cancelRunningWorkers) {
         const leftover = await teamBundle.cancelRunningWorkers().catch(() => [])
         if (leftover.length) {
           const orphanNote = `\n\n> ⚠️ ${noticeText(`检测到 ${leftover.length} 个未收束的后台子代理仍在运行，已自动中止以防后台继续改动工作区。`)}`
@@ -2062,12 +2121,18 @@ export function createSupplierInjector({
       pendingDelta = ''
       pendingReasoning = ''
       await flushChain.catch(() => {})
+      let cancelledWorkers = []
       if (teamBundle?.cancelRunningWorkers) {
-        await teamBundle.cancelRunningWorkers().catch(() => {})
+        cancelledWorkers = await teamBundle.cancelRunningWorkers().catch(() => [])
       }
       const reasonMsg = controller.signal.reason?.message || ''
       const userStopped = controller.signal.aborted && reasonMsg === '用户停止生成'
       if (userStopped) {
+        if (cancelledWorkers.length) {
+          const stopNote = `\n\n> ⏹ ${noticeText(`已随主对话停止一并中止 ${cancelledWorkers.length} 个运行中的内部工人（${cancelledWorkers.join(', ')}）。`)}`
+          answer += stopNote
+          await evaluate(entry, `globalThis.__agySupplierHost?.delta(${JSON.stringify(id)}, ${JSON.stringify(stopNote)}, ${JSON.stringify(convId)}) ? 1 : 0`).catch(() => {})
+        }
         const metrics = buildMetrics()
         await evaluate(entry, `globalThis.__agySupplierHost?.stopped(${JSON.stringify(id)}, ${JSON.stringify(convId)}, ${JSON.stringify(metrics)}) ? 1 : 0`).catch(() => {})
         lastRequest = { ...reqState, ref: effectiveRef, ms: Date.now() - reqState.startedAt, status: 'stopped', chars: answer.length }
