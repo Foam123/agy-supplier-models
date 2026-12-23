@@ -1234,4 +1234,97 @@ describe('teamwork.mjs parser, free assignment resolver, and orchestration tools
       fs.rmSync(tmp, { recursive: true, force: true })
     }
   })
+
+  it('intercepts hallucinated ask_advisor calls when advisorRef="none" with fallback guidance against retrying or escalating', async () => {
+    clearMemorySessionsForTest()
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-tw-adv-disabled-'))
+    const workspace = path.join(tmp, 'ws')
+    const sessionsDir = path.join(tmp, 'sessions')
+    const healthStore = path.join(tmp, 'health.json')
+    fs.mkdirSync(workspace, { recursive: true })
+
+    let step = 0
+    let observedToolError = ''
+    let sawAskAdvisorInSchema = null
+    const server = http.createServer((req, res) => {
+      let body = ''
+      req.on('data', c => { body += c })
+      req.on('end', () => {
+        const payload = JSON.parse(body || '{}')
+        const toolNames = (payload.tools || []).map(t => t.function?.name).filter(Boolean)
+        res.writeHead(200, { 'Content-Type': 'text/event-stream' })
+        step++
+        if (step === 1) {
+          sawAskAdvisorInSchema = toolNames.includes('ask_advisor')
+          const sysMsg = (payload.messages || []).find(m => m.role === 'system')?.content || ''
+          assert.match(String(sysMsg), /Do NOT call `ask_main_agent` merely because an optional\/disabled tool/)
+          res.write(`data: ${JSON.stringify({
+            choices: [{
+              delta: {
+                tool_calls: [{
+                  index: 0,
+                  id: 'hallucinated_adv_1',
+                  type: 'function',
+                  function: { name: 'ask_advisor', arguments: JSON.stringify({ question: '测试强行调用禁用顾问' }) },
+                }],
+              },
+              finish_reason: null,
+            }],
+          })}\n\n`)
+          res.write(`data: ${JSON.stringify({ choices: [{ delta: {}, finish_reason: 'tool_calls' }] })}\n\n`)
+          res.end('data: [DONE]\n\n')
+          return
+        }
+        const lastToolMsg = (payload.messages || []).filter(m => m.role === 'tool').pop()
+        observedToolError = String(lastToolMsg?.content || '')
+        res.write(`data: ${JSON.stringify({ choices: [{ delta: { content: '顾问已禁用，已按降级指引自行完成任务。' }, finish_reason: null }] })}\n\n`)
+        res.write(`data: ${JSON.stringify({ choices: [{ delta: {}, finish_reason: 'stop' }] })}\n\n`)
+        res.end('data: [DONE]\n\n')
+      })
+    })
+    await new Promise(resolve => server.listen(0, '127.0.0.1', resolve))
+    const { port } = server.address()
+
+    const providers = [{
+      id: 'mock',
+      name: 'Mock',
+      protocol: 'openai',
+      baseUrl: `http://127.0.0.1:${port}/v1`,
+      apiKey: 'sk-adv',
+      models: ['minimax-m3.1-flash', 'gpt-6.2-sol'],
+    }]
+
+    try {
+      const bundle = createTeamworkToolBundle({
+        cwd: workspace,
+        toolsMode: 'web_readonly',
+        providers,
+        healthStore,
+        sessionsDir,
+        conversationId: 'conv-advisor-disabled',
+        mixCfg: { teamworkRoles: { 顾问: 'mock::gpt-6.2-sol' } },
+      })
+
+      const spawnRes = await bundle.execute('team_spawn_worker', {
+        role: 'C组禁用验证',
+        task: '请尝试调用 ask_advisor 并完成任务',
+        ref: 'mock::minimax-m3.1-flash',
+        advisorRef: 'none',
+      })
+      assert.equal(spawnRes.ok, true)
+      const sid = JSON.parse(spawnRes.output).sessionId
+      const waitRes = await bundle.execute('team_wait_workers', { sessionIds: [sid], waitAll: true, timeoutMs: 5000 })
+      const waitData = JSON.parse(waitRes.output)
+      assert.equal(sawAskAdvisorInSchema, false)
+      assert.match(observedToolError, /已禁用第三方顾问模型/)
+      assert.match(observedToolError, /请勿再次调用 ask_advisor/)
+      assert.match(observedToolError, /不要仅因顾问不可用而调用 ask_main_agent/)
+      assert.equal(waitData.results[0].status, 'completed')
+      assert.equal((waitData.waitingAdvisorIds || []).length, 0)
+    } finally {
+      server.close()
+      clearMemorySessionsForTest()
+      fs.rmSync(tmp, { recursive: true, force: true })
+    }
+  })
 })

@@ -679,7 +679,7 @@ function buildAdvisorToolDefinitions(session) {
   if (session?.enableAskMain !== false) {
     defs.push({
       name: 'ask_main_agent',
-      description: 'Pause your execution loop (status: waiting_advisor) and escalate directly to the main orchestrator agent when you hit a hard blocker, requirement ambiguity, destructive/irreversible choice, or an issue the advisor could not resolve. Your full context is preserved; the main agent will reply and resume you.',
+      description: 'Pause your execution loop (status: waiting_advisor) and escalate directly to the main orchestrator agent ONLY when you hit a genuine hard blocker, requirement ambiguity, destructive/irreversible choice, or an issue the advisor could not resolve. Never call this just because a disabled/unavailable tool failed, and once the main agent replies with instructions (including to proceed on your own or stop), follow them directly without re-escalating the same issue. Your full context is preserved; the main agent will reply and resume you.',
       parameters: {
         type: 'object',
         properties: {
@@ -749,7 +749,7 @@ function buildDefaultSystem({ cwd, hasWorkspace, mode, allowCommands, allowWeb, 
     lines.push(`You have an \`ask_advisor\` tool backed by a dedicated advisor model (${shortAdv}, max ${advisorMaxUses} uses). By default, consult it only at high-leverage moments: before hard-to-reverse architectural changes, when stuck on the same error/logic after 2 attempts, or for a final review before completing complex work—never waste advisor calls on trivial lookups. However, if the user or orchestrator explicitly instructs you to consult the advisor, always follow that instruction.`)
   }
   if (enableAskMain !== false) {
-    lines.push('If you hit requirement ambiguity, a destructive/irreversible choice, or a hard blocker that you (and the advisor, if available) cannot resolve, call `ask_main_agent` to pause cleanly with your full context preserved and let the main agent answer and resume you.')
+    lines.push('If you hit requirement ambiguity, a destructive/irreversible choice, or a hard blocker that you (and the advisor, if available) cannot resolve, call `ask_main_agent` to pause cleanly with your full context preserved and let the main agent answer and resume you. Do NOT call `ask_main_agent` merely because an optional/disabled tool (such as `ask_advisor`) is unavailable, and do NOT re-escalate once the main agent has already instructed you to proceed or finish.')
   }
   if (hasWorkspace && mode === 'workspace_write') {
     lines.push(ESCALATION_PROTOCOL_SUFFIX)
@@ -1157,7 +1157,11 @@ async function executeLoop(session, {
       const maxUses = Number.isFinite(Number(session.advisorMaxUses)) ? session.advisorMaxUses : DEFAULT_ADVISOR_MAX_USES
       const used = Number(session.advisorUses) || 0
       if (!session.advisorRef || maxUses <= 0) {
-        result = { ok: false, summary: '未配置顾问模型', output: 'Error: 当前子代理未启用第三方顾问模型。' }
+        result = {
+          ok: false,
+          summary: '未配置顾问模型',
+          output: 'Error: 当前子代理已禁用第三方顾问模型（ask_advisor 不可用）。请勿再次调用 ask_advisor，也不要仅因顾问不可用而调用 ask_main_agent；请直接基于自身能力完成当前任务并输出结果。',
+        }
       } else if (!question) {
         result = { ok: false, summary: '缺少问题', output: 'Error: ask_advisor 需要提供具体的 question。' }
       } else if (used >= maxUses) {
