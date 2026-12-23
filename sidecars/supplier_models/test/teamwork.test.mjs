@@ -1097,6 +1097,11 @@ describe('teamwork.mjs parser, free assignment resolver, and orchestration tools
         if (workerStep === 1) {
           assert.ok(toolNames.includes('ask_advisor'), 'worker should receive ask_advisor tool')
           assert.ok(toolNames.includes('ask_main_agent'), 'worker should receive ask_main_agent tool')
+          const advToolDef = (payload.tools || []).find(t => t.function?.name === 'ask_advisor')
+          const sysMsg = (payload.messages || []).find(m => m.role === 'system')?.content || ''
+          assert.match(String(advToolDef?.function?.description || ''), /dedicated advisor model/)
+          assert.match(String(advToolDef?.function?.description || ''), /explicitly instructs you to consult the advisor/)
+          assert.match(String(sysMsg), /explicitly instructs you to consult the advisor/)
           res.write(`data: ${JSON.stringify({
             choices: [{
               delta: {

@@ -664,7 +664,7 @@ function buildAdvisorToolDefinitions(session) {
     const shortAdv = String(session.advisorRef).split('::').pop()
     defs.push({
       name: 'ask_advisor',
-      description: `Consult the stronger advisor model (${shortAdv}) for strategic guidance without modifying files. Use sparingly (max ${session.advisorMaxUses} uses per task) ONLY for: (1) hard-to-reverse architectural/design decisions, (2) breaking out of a debugging/logic loop after 2 failed attempts, or (3) a focused pre-completion review. Pass concise question and relevant code/error context.`,
+      description: `Consult the dedicated advisor model (${shortAdv}) for strategic guidance without modifying files. Use sparingly (max ${session.advisorMaxUses} uses per task) for: (1) hard-to-reverse architectural/design decisions, (2) breaking out of a debugging/logic loop after 2 failed attempts, (3) a focused pre-completion review, or (4) whenever the user or orchestrator explicitly instructs you to consult the advisor. Pass concise question and relevant code/error context.`,
       parameters: {
         type: 'object',
         properties: {
@@ -746,7 +746,7 @@ function buildDefaultSystem({ cwd, hasWorkspace, mode, allowCommands, allowWeb, 
   lines.push('When finished, respond concisely with concrete findings, changes made, and verification evidence.')
   if (advisorRef && advisorMaxUses > 0) {
     const shortAdv = String(advisorRef).split('::').pop()
-    lines.push(`You have an \`ask_advisor\` tool backed by a stronger advisor model (${shortAdv}, max ${advisorMaxUses} uses). Consult it ONLY at high-leverage moments: before hard-to-reverse architectural changes, when stuck on the same error/logic after 2 attempts, or for a final review before completing complex work. Never waste advisor calls on trivial lookups.`)
+    lines.push(`You have an \`ask_advisor\` tool backed by a dedicated advisor model (${shortAdv}, max ${advisorMaxUses} uses). By default, consult it only at high-leverage moments: before hard-to-reverse architectural changes, when stuck on the same error/logic after 2 attempts, or for a final review before completing complex work—never waste advisor calls on trivial lookups. However, if the user or orchestrator explicitly instructs you to consult the advisor, always follow that instruction.`)
   }
   if (enableAskMain !== false) {
     lines.push('If you hit requirement ambiguity, a destructive/irreversible choice, or a hard blocker that you (and the advisor, if available) cannot resolve, call `ask_main_agent` to pause cleanly with your full context preserved and let the main agent answer and resume you.')
