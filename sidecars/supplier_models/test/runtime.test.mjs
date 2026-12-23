@@ -2254,4 +2254,46 @@ describe('runtime.js DOM, routing, streaming, context, and UX fixes', () => {
       env.cleanup()
     }
   })
+
+  it('exposes getRunningConversations, broadcasts agy-supplier:running-change across local/remote/workers, and stops via stopConversation', async () => {
+    const env = createHarness({ initialPath: '/c/conv_local', preferredLocale: 'zh-CN' })
+    try {
+      const dispatched = []
+      env.sandbox.CustomEvent = class FakeCustomEvent {
+        constructor(type, init) { this.type = type; this.detail = init?.detail }
+      }
+      env.sandbox.dispatchEvent = ev => { dispatched.push(ev); return true }
+
+      assert.deepEqual(JSON.parse(JSON.stringify(env.sandbox.__agySupplier.getRunningConversations())), [])
+
+      // 1. Cross-window remote runningDirect + running background workers on another conv
+      const now = Date.now()
+      env.sandbox.__agySupplierHost.runningDirect([{ id: 'conv_remote', startedAt: now - 2000, label: 'p1::glm-5.3', count: 1 }])
+      env.sandbox.__agySupplierHost.workerSessions([
+        { sessionId: 'sa_w1', role: 'Worker 1', parentConversationId: 'conv_worker', status: 'running', createdAt: now - 1000 },
+        { sessionId: 'sa_w2', role: 'Worker 2', parentConversationId: 'conv_worker', status: 'running', createdAt: now - 500 },
+        { sessionId: 'sa_w3', role: 'Done', parentConversationId: 'conv_done', status: 'completed', createdAt: now - 3000 },
+      ])
+
+      const running = env.sandbox.__agySupplier.getRunningConversations()
+      const byId = new Map(running.map(x => [x.id, x]))
+      assert.equal(byId.has('conv_remote'), true)
+      assert.equal(byId.get('conv_worker')?.activeSubagents, 2)
+      assert.equal(byId.has('conv_done'), false)
+      assert.ok(dispatched.some(e => e.type === 'agy-supplier:running-change'))
+
+      // 2. stopConversation on a remote running conversation sends abortConversation over bridge
+      const stoppedRemote = env.sandbox.__agySupplier.stopConversation('conv_remote')
+      assert.equal(stoppedRemote, true)
+      assert.ok(env.allBridgeCalls.some(m => m.type === 'abortConversation' && m.conversationId === 'conv_remote'))
+
+      // 3. Clearing remote & workers empties getRunningConversations and notifies again
+      env.sandbox.__agySupplierHost.runningDirect([])
+      env.sandbox.__agySupplierHost.workerSessions([])
+      assert.deepEqual(JSON.parse(JSON.stringify(env.sandbox.__agySupplier.getRunningConversations())), [])
+      assert.equal(env.sandbox.__agySupplier.stopConversation('conv_unknown'), false)
+    } finally {
+      env.cleanup()
+    }
+  })
 })

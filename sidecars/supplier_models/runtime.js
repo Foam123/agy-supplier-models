@@ -35,6 +35,8 @@
     pending: new Set(),
     requestConversations: new Map(),
     liveTurns: new Map(),
+    remoteRunningDirect: [],
+    lastRunningBroadcastSig: '',
     stopTimers: new Map(),
     watchdogs: new Map(),
     observers: [],
@@ -3233,7 +3235,92 @@
     }
   }
 
+  function isValidRunningConvId(cid) {
+    const s = String(cid || '').trim()
+    return Boolean(s && s !== '/' && s !== 'landing')
+  }
+
+  function getRunningConversations() {
+    const byId = new Map()
+    const upsert = (cid, { startedAt = 0, label = '', activeSubagents = 0 } = {}) => {
+      if (!isValidRunningConvId(cid)) return
+      const key = String(cid).trim()
+      const prev = byId.get(key)
+      if (!prev) {
+        byId.set(key, {
+          id: key,
+          startedAt: Number(startedAt) || 0,
+          ...(label ? { label: String(label) } : {}),
+          activeSubagents: Math.max(0, Number(activeSubagents) || 0),
+        })
+      } else {
+        if (startedAt && (!prev.startedAt || startedAt < prev.startedAt)) prev.startedAt = Number(startedAt)
+        if (label && !prev.label) prev.label = String(label)
+        prev.activeSubagents = Math.max(prev.activeSubagents, Math.max(0, Number(activeSubagents) || 0))
+      }
+    }
+    for (const id of state.pending) {
+      const cid = state.requestConversations.get(id)
+      const live = state.liveTurns.get(id)
+      upsert(cid, { startedAt: live?.startedAt || live?.turn?.at || 0, label: live?.turn?.label || '' })
+    }
+    if (Array.isArray(state.remoteRunningDirect)) {
+      for (const item of state.remoteRunningDirect) {
+        if (!item) continue
+        upsert(item.id, { startedAt: item.startedAt || 0, label: item.label || '' })
+      }
+    }
+    if (Array.isArray(state.workerSessions)) {
+      const subCounts = new Map()
+      const subStarted = new Map()
+      for (const s of state.workerSessions) {
+        if (!s || s.status !== 'running') continue
+        const pid = String(s.parentConversationId || '').trim()
+        if (!isValidRunningConvId(pid)) continue
+        subCounts.set(pid, (subCounts.get(pid) || 0) + 1)
+        const ts = Number(s.createdAt || s.updatedAt || 0)
+        if (ts && (!subStarted.has(pid) || ts < subStarted.get(pid))) subStarted.set(pid, ts)
+      }
+      for (const [pid, count] of subCounts.entries()) {
+        upsert(pid, { startedAt: subStarted.get(pid) || 0, activeSubagents: count })
+      }
+    }
+    return [...byId.values()].sort((a, b) => (b.startedAt - a.startedAt) || a.id.localeCompare(b.id))
+  }
+
+  function notifyRunningChange(force = false) {
+    const running = getRunningConversations()
+    const sig = JSON.stringify(running.map(x => [x.id, x.activeSubagents]))
+    if (!force && sig === state.lastRunningBroadcastSig) return
+    state.lastRunningBroadcastSig = sig
+    try {
+      if (typeof globalThis.dispatchEvent === 'function' && typeof CustomEvent === 'function') {
+        globalThis.dispatchEvent(new CustomEvent('agy-supplier:running-change', { detail: { running } }))
+      }
+    } catch {}
+  }
+
+  function stopConversationRequests(convId) {
+    const target = String(convId || '').trim()
+    if (!isValidRunningConvId(target)) return false
+    let matched = false
+    for (const id of [...state.pending]) {
+      if (state.requestConversations.get(id) === target) {
+        matched = true
+        stopRequest(id)
+      }
+    }
+    const hasRemote = Array.isArray(state.remoteRunningDirect) && state.remoteRunningDirect.some(x => x && x.id === target)
+    if (hasRemote) {
+      matched = true
+      try { globalThis.__agySupplierBridge?.(JSON.stringify({ type: 'abortConversation', conversationId: target })) } catch {}
+    }
+    if (matched) notifyRunningChange(true)
+    return matched
+  }
+
   function syncComposerGenerating() {
+    notifyRunningChange()
     const activeId = activePendingForConversation()
     const composers = [...document.querySelectorAll('[data-testid="agent-input-box"], .surface-composer-card')]
       .filter((el, idx, arr) => !arr.some((other, j) => j !== idx && other.contains?.(el)))
@@ -5668,6 +5755,7 @@
     },
     workerSessions(list) {
       state.workerSessions = Array.isArray(list) ? list : []
+      notifyRunningChange()
       const scoped = scopedWorkerSessions()
       const runningInScope = scoped.filter(s => s.status === 'running')
       const newlyStarted = state.workerSessionsBootstrapped
@@ -5708,7 +5796,24 @@
       openWorkerDrawer(sessionId)
       return true
     },
+    runningDirect(list) {
+      state.remoteRunningDirect = Array.isArray(list) ? list : []
+      notifyRunningChange()
+      return true
+    },
+    getRunningConversations() {
+      return getRunningConversations()
+    },
+    stopConversation(convId) {
+      return stopConversationRequests(convId)
+    },
     dispose() {
+      state.pending.clear()
+      state.requestConversations.clear()
+      state.liveTurns.clear()
+      state.remoteRunningDirect = []
+      state.workerSessions = []
+      notifyRunningChange(true)
       clearInterval(state.timer)
       if (state.observerTimer) { clearTimeout(state.observerTimer); state.observerTimer = null }
       if (state.landingTimer) { clearTimeout(state.landingTimer); state.landingTimer = null }
@@ -6454,6 +6559,7 @@
     error: (id, message, convId, metrics) => hostApi.error(id, message, convId, metrics),
     hydrateHistory: (convId, turns, selectedRef) => hostApi.hydrateHistory(convId, turns, selectedRef),
     workerSessions: list => hostApi.workerSessions(list),
+    runningDirect: list => hostApi.runningDirect(list),
     workerDetail: (detail, sessionId) => hostApi.workerDetail(detail, sessionId),
     workerPatchPreview: (sessionId, preview) => hostApi.workerPatchPreview(sessionId, preview),
     openWorkerDrawer: sessionId => hostApi.openWorkerDrawer(sessionId),

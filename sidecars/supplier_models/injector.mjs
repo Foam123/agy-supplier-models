@@ -821,6 +821,7 @@ export function createSupplierInjector({
   const mixSignature = new Map()
   const workerSessionsSignature = new Map()
   const workerDetailSignature = new Map()
+  const runningDirectSignature = new Map()
   let stopped = false
   let busy = false
   let workerPollBusy = false
@@ -988,6 +989,38 @@ export function createSupplierInjector({
   const expectedHash = JSON.stringify(runtimeSourceHash())
   const runtimeMarker = `globalThis.__agySupplier?.localeSetting === ${expectedSetting} && globalThis.__agySupplier?.runtimeHash === ${expectedHash} ? globalThis.__agySupplier.version : null`
 
+  function listLiveDirectRequests() {
+    const byConv = new Map()
+    for (const sock of sockets.values()) {
+      if (!sock?.requestMeta) continue
+      for (const meta of sock.requestMeta.values()) {
+        const cid = normalizeConversationId(meta?.convId)
+        if (!cid) continue
+        const startedAt = Number(meta?.startedAt) || 0
+        const prev = byConv.get(cid)
+        if (!prev) {
+          byConv.set(cid, { id: cid, startedAt, label: String(meta?.label || ''), count: 1 })
+        } else {
+          prev.count++
+          if (startedAt && (!prev.startedAt || startedAt < prev.startedAt)) prev.startedAt = startedAt
+        }
+      }
+    }
+    return [...byConv.values()]
+  }
+
+  async function broadcastRunningDirect(force = false, targetEntry = null) {
+    const list = listLiveDirectRequests()
+    const sig = JSON.stringify(list)
+    const targets = targetEntry ? [targetEntry] : [...sockets.values()].filter(e => e.injected)
+    for (const target of targets) {
+      if (stopped) continue
+      if (!force && runningDirectSignature.get(target.id) === sig) continue
+      runningDirectSignature.set(target.id, sig)
+      await evaluate(target, `globalThis.__agySupplierHost?.runningDirect?.(${sig}) ?? null`).catch(() => {})
+    }
+  }
+
   async function install(entry) {
     await entry.cdp.send('Runtime.enable', {}).catch(() => {})
     await entry.cdp.send('Runtime.addBinding', { name: '__agySupplierBridge' }).catch(() => {})
@@ -999,6 +1032,7 @@ export function createSupplierInjector({
     await pushMixConfig(entry, true)
     await pushUiState(entry)
     await pushWorkerSessions(entry, true)
+    await broadcastRunningDirect(true, entry)
     entry.injected = true
     installedPages = [...sockets.values()].filter(x => x.injected).length
   }
@@ -1006,6 +1040,7 @@ export function createSupplierInjector({
   function cleanupEntry(id) {
     const entry = sockets.get(id)
     if (!entry) return
+    const hadRequests = Boolean(entry.requestMeta?.size)
     entry.injected = false
     for (const controller of entry.aborts.values()) controller.abort(new Error('页面已关闭'))
     entry.aborts.clear()
@@ -1016,7 +1051,9 @@ export function createSupplierInjector({
     mixSignature.delete(id)
     workerSessionsSignature.delete(id)
     workerDetailSignature.delete(id)
+    runningDirectSignature.delete(id)
     installedPages = [...sockets.values()].filter(x => x.injected).length
+    if (hadRequests) void broadcastRunningDirect()
   }
 
   async function handleRequest(entry, payload) {
@@ -1262,6 +1299,20 @@ export function createSupplierInjector({
       }
       return
     }
+    if (payload.type === 'abortConversation') {
+      const targetCid = normalizeConversationId(payload.conversationId)
+      if (!targetCid) return
+      for (const sock of sockets.values()) {
+        if (!sock?.requestMeta) continue
+        for (const [reqId, meta] of sock.requestMeta.entries()) {
+          if (normalizeConversationId(meta?.convId) === targetCid) {
+            const ctrl = sock.aborts?.get(reqId)
+            if (ctrl) ctrl.abort(new Error('用户停止生成'))
+          }
+        }
+      }
+      return
+    }
     const id = String(payload.requestId || '').slice(0, 80)
     if (!id) return
     if (payload.type === 'abort') {
@@ -1354,15 +1405,17 @@ export function createSupplierInjector({
       }
     }, 10_000)
     heartbeatTimer.unref?.()
+    const startedAt = Date.now()
     entry.aborts.set(id, controller)
-    entry.requestMeta.set(id, { convId })
+    entry.requestMeta.set(id, { convId, startedAt, label: ref })
+    void broadcastRunningDirect()
 
     const reqState = {
       id,
       ref,
       reasoning: String(payload.reasoning || ''),
       reasoningChars: 0,
-      startedAt: Date.now(),
+      startedAt,
       status: 'running',
     }
     lastRequest = { ...reqState }
@@ -2032,6 +2085,7 @@ export function createSupplierInjector({
       clearInterval(heartbeatTimer)
       entry.aborts.delete(id)
       entry.requestMeta.delete(id)
+      void broadcastRunningDirect()
     }
   }
 
