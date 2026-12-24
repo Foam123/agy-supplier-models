@@ -1493,4 +1493,30 @@ describe('teamwork.mjs parser, free assignment resolver, and orchestration tools
       fs.rmSync(tmp, { recursive: true, force: true })
     }
   })
+
+  it('injects Jev routing instructions into Lead prompt only when jev MCP is mounted while keeping workers free of jev', () => {
+    const providers = [{
+      id: 'p1',
+      name: 'Magpie',
+      protocol: 'openai',
+      baseUrl: 'https://example.invalid/v1',
+      apiKey: 'sk-test',
+      models: ['group/deepseek-v4-flash', 'codex/gpt-6.2-sol'],
+    }]
+    const withoutJev = buildTeamworkSystemPrompt({
+      providers,
+      mixCfg: { mcpServers: ['labview-mcp_labview', 'agy-mnemon_mnemon'] },
+      mcpServers: [{ id: 'labview-mcp_labview', alias: 'labview' }],
+    })
+    assert.doesNotMatch(withoutJev, /jev_decide/)
+
+    const withJev = buildTeamworkSystemPrompt({
+      providers,
+      mixCfg: { mcpServers: ['jev', 'agy-mnemon_mnemon'] },
+      mcpServers: [{ id: 'jev', alias: 'jev' }, { id: 'agy-mnemon_mnemon', alias: 'mnemon' }],
+    })
+    assert.match(withJev, /Jev 智能选模与定档/)
+    assert.match(withJev, /jev_decide/)
+    assert.match(withJev, /切勿把 `jev` 传入工人的 `mcpServers`/)
+  })
 })

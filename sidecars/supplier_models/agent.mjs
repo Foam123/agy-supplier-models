@@ -1894,7 +1894,9 @@ export async function createAgentSession({
   }
 
   const effectiveMcpServers = mcpServers === undefined
-    ? (Array.isArray(perms.mcpServers) ? perms.mcpServers : [])
+    ? (Array.isArray(perms.mcpServers)
+      ? perms.mcpServers.filter(s => !/(?:^|[\s_-])jev(?:$|[\s_-])/i.test(String(s || '').trim()))
+      : [])
     : (Array.isArray(mcpServers) ? mcpServers : [])
 
   let executor

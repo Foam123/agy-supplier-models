@@ -1814,6 +1814,7 @@ export function createSupplierInjector({
             cwd: executor.cwd || cwd,
             conversationId: convId,
             sessionsDir,
+            mcpServers: executor.mcpServers,
           })}`
           : baseChatSystem
         let retryEmpty = false

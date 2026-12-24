@@ -446,6 +446,7 @@ export function buildTeamworkSystemPrompt({
   conversationId = '',
   sessionsDir = defaultSessionsDir(),
   existingWorkers = null,
+  mcpServers = null,
 } = {}) {
   const now = Date.now()
   const models = flattenPublicModels(providers)
@@ -512,6 +513,29 @@ export function buildTeamworkSystemPrompt({
     return `- \`${w.sessionId}\` | 角色: ${w.role || '未命名'} | 模型: ${w.model || w.ref} | 状态: ${w.status} (${turnStr}${phasePart}${toolPart}${ctxPart}${tokPart}${advPart}, 运行 ${w.elapsedSec}s / 空闲 ${w.idleSec}s${wtPart})`
   })
 
+  const mountedMcps = Array.isArray(mcpServers)
+    ? mcpServers
+    : (Array.isArray(mixCfg?.mcpServers) ? mixCfg.mcpServers : [])
+  const jevEntry = mountedMcps.find(s => {
+    const label = typeof s === 'string' ? s : `${s?.id || ''} ${s?.alias || ''}`
+    return /(?:^|[\s_-])jev(?:$|[\s_-])/i.test(label)
+  })
+  const jevServerLabel = jevEntry
+    ? (typeof jevEntry === 'string' ? jevEntry : (jevEntry.alias || jevEntry.id || 'jev'))
+    : ''
+  const jevRoutingLines = jevServerLabel
+    ? [
+      `## Jev 智能选模与定档（已挂载 \`${jevServerLabel}\` MCP）`,
+      '- 在调用 `team_spawn_worker` / `team_parallel_review` 派单前，若用户未同时指定具体模型与思考等级，请先通过 `mcp_call_tool` 调用 `jev_decide`（首次可先用 `mcp_tool_schema` 查看参数）从「可用内部工人模型清单」的健康候选模型及各自支持的 `reasoning` 档位中评估最优组合：',
+      '  - 用户未指定模型与档位：由 `jev_decide` 同时选择最优「模型 + 思考等级」（自动跳过冷却中、移出自动调度或标为「一般不用」的模型）；',
+      '  - 用户已指认模型/角色但未指定思考等级：严格锁定用户指认的模型，仅用 `jev_decide` 从该模型支持的 `reasoning` 列表中选最优思考等级；',
+      '  - 简单单句问答、或用户已同时指明模型与档位时，可直接派单无需调 `jev_decide`。',
+      '- 选定后直接传 `ref` 与 `reasoning` 给 `team_spawn_worker`，并在阶段/最终汇总中简要对照 Jev 推荐与实际执行配置。',
+      '- **切勿把 `jev` 传入工人的 `mcpServers`**（工人默认 `mcpServers: []`，只执行任务不负责选模）。',
+      '',
+    ]
+    : []
+
   return [
     '# 内部工人团队编排模式（/teamwork Team Lead）',
     '你正在作为 **Team Lead（团队总管）** 协调多个第三方内部工人并发协作完成任务。',
@@ -525,6 +549,7 @@ export function buildTeamworkSystemPrompt({
     '- **无论用户在 `[lead=...]` / `[workers=...]` / `[team=角色:模型]` 还是自然语言正文中指认了任何模型或角色映射（例如“让 MiniMax M4 写后端，DeepSeek 写单测，M3.1 做审查”或“全部用内部工人1”），你都必须严格按用户指认传对应的 `ref` 给 `team_spawn_worker` / `team_parallel_review`，优先于控制台预设。**',
     '- 若用户要求更换某角色的模型，直接在新一轮派单中切换即可。',
     '',
+    ...jevRoutingLines,
     '## 团队协作工具与工作流',
     '1. `team_list_models`：实时查询模型健康度、冷却状态、思考等级与预设角色映射。',
     '2. `team_list_workers`：实时查看当前会话（或指定 `sessionId`）内部工人的详细体检状态：真实 `sa_*` `sessionId`、轮次、工具分布（`toolBreakdown`）、最近工具（`recentTools`）、上下文占比（`metricsSummary`）、正在思考的内容尾段（`recentThinking`）以及客观异常信号（`signals`）。**跨轮跟进、评估子代理进展、决定继续等或让它总结停下前，先调 `team_list_workers` 看清现状；严禁把角色名称当作 `sessionId` 传入其他工具。**',
