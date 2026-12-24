@@ -2419,6 +2419,41 @@ describe('runtime.js DOM, routing, streaming, context, and UX fixes', () => {
       assert.match(advCard.textContent, /请确认联锁门控是否允许旁路/)
       const chips2 = [...env.doc.querySelector('[data-agy-supplier-wd-metrics]').querySelectorAll('.agy-sup-wd-metric')].map(el => el.textContent)
       assert.ok(chips2.some(c => c.includes('顾问 2/3')))
+
+      // Delegation / handoff request renders structured proposedSubtasks list
+      env.sandbox.__agySupplierHost.workerDetail({
+        sessionId: 'sa_tok_run',
+        ref: 'prov_a::auto/kimi-k3.2-flash',
+        role: '高级工人2号',
+        parentConversationId: 'convTok',
+        mode: 'workspace_write',
+        status: 'waiting_advisor',
+        currentTurn: 42,
+        maxTurns: -1,
+        advisorRef: 'prov_a::codex/gpt-6.2-sol',
+        advisorUses: 2,
+        advisorMaxUses: 3,
+        advisorRequest: {
+          question: '已完成前 2 个模块，申请由干净上下文新工人接力剩余部分',
+          urgency: 'delegate',
+          delegateMode: 'handoff',
+          proposedSubtasks: [
+            { role: '剩余 VI 接力工人', mode: 'workspace_write', files: ['UI_Format.vi', 'UI_Gates.vi'], task: '修复剩余 2 个 VI', reason: '清空上下文历史' },
+          ],
+          requestedAt: now + 200,
+        },
+        metrics: { tokPerSec: 130.0, contextTokens: 670000, contextWindow: 1000000, contextPct: 67.0, inputTokens: 115000000, outputTokens: 504000 },
+        conversation: [{ role: 'user', text: '审查联锁' }],
+        createdAt: now - 60000,
+        updatedAt: now + 200,
+      }, 'sa_tok_run')
+
+      const delCard = env.doc.querySelector('[data-agy-supplier-delegate-request]')
+      assert.ok(delCard, 'drawer should render delegation request banner with proposedSubtasks')
+      assert.match(delCard.textContent, /串行接力/)
+      assert.match(delCard.textContent, /建议拆分子任务/)
+      assert.match(delCard.textContent, /剩余 VI 接力工人/)
+      assert.match(delCard.textContent, /UI_Format\.vi, UI_Gates\.vi/)
     } finally {
       env.cleanup()
     }

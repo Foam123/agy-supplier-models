@@ -5297,10 +5297,23 @@
         advBanner.className = 'agy-sup-w-banner'
         advBanner.setAttribute('data-tone', 'warn')
         advBanner.setAttribute('data-agy-supplier-advisor-request', 'true')
+        const isDelegate = req.urgency === 'delegate' || (Array.isArray(req.proposedSubtasks) && req.proposedSubtasks.length > 0)
+        if (isDelegate) advBanner.setAttribute('data-agy-supplier-delegate-request', 'true')
+        const modeTag = req.delegateMode === 'handoff' ? '串行接力' : (req.delegateMode === 'parallel' ? '并行拆分' : '拆分/接力')
+        const subtasksText = Array.isArray(req.proposedSubtasks) && req.proposedSubtasks.length
+          ? `\n建议拆分子任务：\n${req.proposedSubtasks.map((st, idx) => {
+            const m = st.mode ? ` (${st.mode})` : ''
+            const f = Array.isArray(st.files) && st.files.length ? ` [${st.files.join(', ')}]` : ''
+            const r = st.reason ? ` — ${st.reason}` : ''
+            return `${idx + 1}) ${st.role || `子任务${idx + 1}`}${m}${f}：${st.task || ''}${r}`
+          }).join('\n')}`
+          : ''
         const optText = Array.isArray(req.options) && req.options.length
           ? `\n备选方案：${req.options.map((o, idx) => `${idx + 1}) ${o}`).join(' · ')}`
           : ''
-        advBanner.textContent = `🙋 子代理向主代理求助（等待答复，也可在下方输入框直接回复唤醒）：\n${req.question}${optText}`
+        advBanner.textContent = isDelegate
+          ? `📋 子代理申请新建/接力子代理（${modeTag} · 等待主代理审批，也可在下方输入框直接回复）：\n${req.question}${subtasksText}${optText}`
+          : `🙋 子代理向主代理求助（等待答复，也可在下方输入框直接回复唤醒）：\n${req.question}${optText}`
         body.appendChild(advBanner)
       }
       if (det.guardrailWarnings?.length) {

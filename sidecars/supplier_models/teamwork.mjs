@@ -504,7 +504,9 @@ export function buildTeamworkSystemPrompt({
     const tokOut = Number(w.metricsSummary?.outputTokens) || 0
     const tokPart = (tokIn > 0 || tokOut > 0) ? ` · tok:${fmtCompactTokens(tokIn)}入/${fmtCompactTokens(tokOut)}出` : ''
     const advPart = w.status === 'waiting_advisor' && w.advisorRequest?.question
-      ? ` · ❗求助: ${String(w.advisorRequest.question).slice(0, 60)}`
+      ? (w.advisorRequest.urgency === 'delegate'
+        ? ` · 📋申请拆分: ${String(w.advisorRequest.question).slice(0, 60)}`
+        : ` · ❗求助: ${String(w.advisorRequest.question).slice(0, 60)}`)
       : (w.advisorUses > 0 ? ` · 顾问:${w.advisorUses}/${w.advisorMaxUses || 3}` : '')
     const wtPart = w.isolated ? ` · worktree:${w.worktreeStatus || 'active'}` : ''
     return `- \`${w.sessionId}\` | 角色: ${w.role || '未命名'} | 模型: ${w.model || w.ref} | 状态: ${w.status} (${turnStr}${phasePart}${toolPart}${ctxPart}${tokPart}${advPart}, 运行 ${w.elapsedSec}s / 空闲 ${w.idleSec}s${wtPart})`
@@ -527,7 +529,7 @@ export function buildTeamworkSystemPrompt({
     '1. `team_list_models`：实时查询模型健康度、冷却状态、思考等级与预设角色映射。',
     '2. `team_list_workers`：实时查看当前会话（或指定 `sessionId`）内部工人的详细体检状态：真实 `sa_*` `sessionId`、轮次、工具分布（`toolBreakdown`）、最近工具（`recentTools`）、上下文占比（`metricsSummary`）、正在思考的内容尾段（`recentThinking`）以及客观异常信号（`signals`）。**跨轮跟进、评估子代理进展、决定继续等或让它总结停下前，先调 `team_list_workers` 看清现状；严禁把角色名称当作 `sessionId` 传入其他工具。**',
     '3. `team_spawn_worker`：异步拉起一个内部工人（可同轮并发多次调用！）。请给每个工人起清晰的 `role`（如 `"Frontend Worker"`、`"API Worker"`、`"Code Reviewer"`），并在 `task` 中明确其负责的文件范围与验收标准，避免多工人同时修改同一批文件。**默认省略 `maxTurns` 以尊重用户在供应商模型控制台设置的轮次策略（复杂审查/开发跑很多轮属正常现象，不要擅自设过紧硬上限）**。工人默认不挂载外部 MCP（`mcpServers: []`）以保持工具表精简并防并发争抢浏览器；仅当该工人确需使用外部 MCP（如 `["chrome-devtools"]`）时才显式传入 `mcpServers`。显式指定模型时默认禁用静默换模（`autoFallback: false`）。',
-    '4. `team_wait_workers`：批量等待已派发工人完成（`waitAll: true` 或先完成先处理 `waitAll: false`），获取完整回答、`filesModified`、`fileDiffs`，以及运行中工人的实时进度（`live.phaseSummary`、`live.recentThinking`、`idleSec`、`recentTools`、`toolBreakdown`、`signals`）。若某工人遇到硬阻塞或关键决策主动调用了 `ask_main_agent`，会立刻以 `status: "waiting_advisor"` 唤醒返回并附上 `advisorRequest`——请立即查看其提问并通过 `team_continue_worker` 给出清晰指导将其唤醒续跑。长任务单次等待建议设 `timeoutMs: 180000`–`300000`，切勿以 5–15 秒高频短轮询。',
+    '4. `team_wait_workers`：批量等待已派发工人完成（`waitAll: true` 或先完成先处理 `waitAll: false`），获取完整回答、`filesModified`、`fileDiffs`，以及运行中工人的实时进度（`live.phaseSummary`、`live.recentThinking`、`idleSec`、`recentTools`、`toolBreakdown`、`signals`）。若某工人遇到硬阻塞或关键决策主动调用了 `ask_main_agent`，会立刻以 `status: "waiting_advisor"` 唤醒返回并附上 `advisorRequest`——常规求助请立即查看提问并通过 `team_continue_worker` 给出指导唤醒续跑；若 `advisorRequest.urgency === "delegate"`（申请拆分子任务或换干净上下文接力），请由你审核文件边界、独占资源（如 LabVIEW 须串行）与用户模型约束后统一裁决：批准并行则自己调 `team_spawn_worker` 拉起平级新工人并用 `team_continue_worker` 缩小原工人范围；批准串行接力则先用 `team_continue_worker({ disableTools: true })` 让原工人收尾交接后再拉起新工人；驳回则直接告知原工人按原范围继续完成。长任务单次等待建议设 `timeoutMs: 180000`–`300000`，切勿以 5–15 秒高频短轮询。',
     '5. `team_continue_worker`：若某工人产出不达标，或在阶段性总结后仍需继续深挖，在原会话与原 worktree 上让它继续执行；需要同时续跑多个工人时传 `async: true` 后统一用 `team_wait_workers` 等待。',
     '6. `team_parallel_review`：对关键方案或高风险补丁，抽选 2–3 个互补模型并发盲评交叉复核。',
     '7. `team_merge_worker`：对开启 `isolateWorktree: true` 的写工人，**必须先 `dryRun: true` 冲突预检**，确认 `canApply`/`ok` 无冲突后再 `dryRun: false, cleanup: true` 合并回主工作区；若冲突则手动裁决并用 `discard: true` 清理。',
@@ -695,6 +697,7 @@ export function createTeamworkToolBundle({
           sessionId: { type: 'string', description: 'Worker sessionId to continue.' },
           prompt: { type: 'string', description: 'Follow-up instruction or rework brief.' },
           async: { type: 'boolean', description: 'true to resume asynchronously in background and wait later via team_wait_workers; false (default) waits synchronously.' },
+          disableTools: { type: 'boolean', description: 'true to disable tool calls on this continuation and have the worker output a clean wrap-up/handoff summary directly (default false).' },
           maxTurns: { type: 'number', description: 'Optional max tool rounds for this continuation (-1 for unlimited, or 1-200; omit to inherit Console setting).' },
         },
         required: ['sessionId', 'prompt'],
@@ -982,9 +985,20 @@ export function createTeamworkToolBundle({
           : res
         const notFoundNote = notFoundIds.length > 0 ? ` · 无效 ID ${notFoundIds.length}` : ''
         const waitingAdvList = results.filter(r => r.status === 'waiting_advisor')
-        const waitingAdvNote = waitingAdvList.length > 0
-          ? ` · 待主控答复 ${waitingAdvList.length}（${waitingAdvList.map(r => r.role || r.sessionId).slice(0, 2).join('、')}）`
-          : ''
+        const delegateAdvList = waitingAdvList.filter(r => r.advisorRequest?.urgency === 'delegate' || (Array.isArray(r.advisorRequest?.proposedSubtasks) && r.advisorRequest.proposedSubtasks.length > 0))
+        const normalAdvList = waitingAdvList.filter(r => !delegateAdvList.includes(r))
+        if (delegateAdvList.length > 0) {
+          out.delegateRequestIds = delegateAdvList.map(r => r.sessionId)
+          out.delegateGuidance = '检测到工人提交了拆分/接力申请（urgency=delegate）：请审核 proposedSubtasks 的文件冲突、独占资源与用户模型指认；批准并行请调用 team_spawn_worker 拉起平级新工人并用 team_continue_worker 调整原工人范围；批准串行接力请先用 team_continue_worker({ disableTools: true }) 让原工人收尾交接再拉起新工人；驳回请直接用 team_continue_worker 指示其继续完成。'
+        }
+        const waitingParts = []
+        if (delegateAdvList.length > 0) {
+          waitingParts.push(`待审批拆分 ${delegateAdvList.length}（${delegateAdvList.map(r => r.role || r.sessionId).slice(0, 2).join('、')}）`)
+        }
+        if (normalAdvList.length > 0) {
+          waitingParts.push(`待主控答复 ${normalAdvList.length}（${normalAdvList.map(r => r.role || r.sessionId).slice(0, 2).join('、')}）`)
+        }
+        const waitingAdvNote = waitingParts.length > 0 ? ` · ${waitingParts.join(' · ')}` : ''
         return {
           ok: true,
           summary: `完成 ${doneN}/${results.length}${res.stillRunningIds?.length ? `（运行中 ${res.stillRunningIds.length}${runningBrief ? `：${runningBrief}` : ''}）` : ''}${waitingAdvNote}${notFoundNote}`,
@@ -1007,6 +1021,7 @@ export function createTeamworkToolBundle({
           sessionId,
           prompt,
           maxTurns: contMaxTurns,
+          disableTools: Boolean(args.disableTools),
           timeoutMs: Math.max(10_000, Math.min(3_600_000, Math.floor(Number(args.timeoutMs) || 1_800_000))),
           async: runAsync,
           providers,

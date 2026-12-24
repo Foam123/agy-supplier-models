@@ -1257,7 +1257,7 @@ describe('teamwork.mjs parser, free assignment resolver, and orchestration tools
         if (step === 1) {
           sawAskAdvisorInSchema = toolNames.includes('ask_advisor')
           const sysMsg = (payload.messages || []).find(m => m.role === 'system')?.content || ''
-          assert.match(String(sysMsg), /Do NOT call `ask_main_agent` merely because an optional\/disabled tool/)
+          assert.match(String(sysMsg), /do NOT call `ask_main_agent` merely because an optional\/disabled tool/i)
           res.write(`data: ${JSON.stringify({
             choices: [{
               delta: {
@@ -1321,6 +1321,172 @@ describe('teamwork.mjs parser, free assignment resolver, and orchestration tools
       assert.match(observedToolError, /不要仅因顾问不可用而调用 ask_main_agent/)
       assert.equal(waitData.results[0].status, 'completed')
       assert.equal((waitData.waitingAdvisorIds || []).length, 0)
+    } finally {
+      server.close()
+      clearMemorySessionsForTest()
+      fs.rmSync(tmp, { recursive: true, force: true })
+    }
+  })
+
+  it('supports delegation/handoff requests via ask_main_agent(urgency="delegate", proposedSubtasks) and flat peer spawning with disableTools wrap-up', async () => {
+    clearMemorySessionsForTest()
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-tw-delegate-'))
+    const workspace = path.join(tmp, 'ws')
+    const sessionsDir = path.join(tmp, 'sessions')
+    const healthStore = path.join(tmp, 'health.json')
+    fs.mkdirSync(workspace, { recursive: true })
+
+    let sawDelegateSchema = false
+    let sawDistinctionPrompt = false
+    let handoffWrapSawNoTools = null
+    let peerWorkerRan = false
+
+    const server = http.createServer((req, res) => {
+      let body = ''
+      req.on('data', c => { body += c })
+      req.on('end', () => {
+        const payload = JSON.parse(body || '{}')
+        const sysMsg = (payload.messages || []).find(m => m.role === 'system')?.content || ''
+        const users = (payload.messages || []).filter(m => m.role === 'user').map(m => String(m.content || ''))
+        const lastUser = users[users.length - 1] || ''
+        const tools = payload.tools || []
+        res.writeHead(200, { 'Content-Type': 'text/event-stream' })
+
+        if (lastUser.includes('接手剩余 3 个 VI')) {
+          peerWorkerRan = true
+          res.write(`data: ${JSON.stringify({ choices: [{ delta: { content: '平级接力工人已在干净上下文中完成剩余 3 个 VI。' }, finish_reason: null }] })}\n\n`)
+          res.write(`data: ${JSON.stringify({ choices: [{ delta: {}, finish_reason: 'stop' }] })}\n\n`)
+          res.end('data: [DONE]\n\n')
+          return
+        }
+
+        if (lastUser.includes('批准串行接力，请输出交接摘要')) {
+          handoffWrapSawNoTools = tools.length === 0
+          res.write(`data: ${JSON.stringify({ choices: [{ delta: { content: '交接摘要：前 2 个 VI 已验收通过，剩余 3 个 VI 待新工人处理。' }, finish_reason: null }] })}\n\n`)
+          res.write(`data: ${JSON.stringify({ choices: [{ delta: {}, finish_reason: 'stop' }] })}\n\n`)
+          res.end('data: [DONE]\n\n')
+          return
+        }
+
+        const askMainDef = tools.find(t => t.function?.name === 'ask_main_agent')
+        if (askMainDef?.function?.parameters?.properties?.urgency?.enum?.includes('delegate')
+          && askMainDef?.function?.parameters?.properties?.proposedSubtasks
+          && askMainDef?.function?.parameters?.properties?.delegateMode) {
+          sawDelegateSchema = true
+        }
+        if (/Distinguish escalation paths cleanly/.test(sysMsg) && /ask_advisor/.test(sysMsg) && /urgency `"delegate"`/.test(sysMsg)) {
+          sawDistinctionPrompt = true
+        }
+
+        res.write(`data: ${JSON.stringify({
+          choices: [{
+            delta: {
+              tool_calls: [{
+                index: 0,
+                id: 'ask_main_delegate_1',
+                type: 'function',
+                function: {
+                  name: 'ask_main_agent',
+                  arguments: JSON.stringify({
+                    urgency: 'delegate',
+                    delegateMode: 'handoff',
+                    question: '前 2 个核心 VI 已完成但上下文较重，申请由干净上下文新工人接力剩余 3 个 VI。',
+                    context: '已完成 UI_Auto_Cycle_FGV.vi 与 UI_SubMain_Update_States_PLC.vi。',
+                    proposedSubtasks: [
+                      {
+                        role: 'LabVIEW 剩余 VI 接力工人',
+                        mode: 'workspace_write',
+                        files: ['UI_Format_SubMain_Diag.vi', 'UI_SG_Eval_Motors_Coverage.vi', 'UI_Compute_Safety_Gates.vi'],
+                        task: '按审查报告修复第 3-5 个 VI 并校验图标与 execState',
+                        reason: '独占 LabVIEW 须串行，且新上下文可清空前 80 轮调试负担',
+                      },
+                    ],
+                  }),
+                },
+              }],
+            },
+            finish_reason: null,
+          }],
+        })}\n\n`)
+        res.write(`data: ${JSON.stringify({ choices: [{ delta: {}, finish_reason: 'tool_calls' }] })}\n\n`)
+        res.end('data: [DONE]\n\n')
+      })
+    })
+    await new Promise(resolve => server.listen(0, '127.0.0.1', resolve))
+    const { port } = server.address()
+
+    const providers = [{
+      id: 'mock',
+      name: 'Mock',
+      protocol: 'openai',
+      baseUrl: `http://127.0.0.1:${port}/v1`,
+      apiKey: 'sk-del',
+      models: ['deepseek-v4-flash', 'gpt-6.2-sol'],
+    }]
+
+    try {
+      const bundle = createTeamworkToolBundle({
+        cwd: workspace,
+        toolsMode: 'full',
+        providers,
+        healthStore,
+        sessionsDir,
+        conversationId: 'conv-delegate-handoff',
+        mixCfg: { teamworkRoles: { 顾问: 'mock::gpt-6.2-sol' } },
+      })
+
+      const spawnRes = await bundle.execute('team_spawn_worker', {
+        role: 'LabVIEW 修复工人',
+        task: '串行修复 5 个 VI',
+        ref: 'mock::deepseek-v4-flash',
+        mode: 'workspace_write',
+        isolateWorktree: false,
+      })
+      assert.equal(spawnRes.ok, true)
+      const sid1 = JSON.parse(spawnRes.output).sessionId
+
+      const waitRes = await bundle.execute('team_wait_workers', { sessionIds: [sid1], waitAll: true, timeoutMs: 5000 })
+      assert.equal(waitRes.ok, true)
+      assert.match(waitRes.summary, /待审批拆分 1/)
+      const waitData = JSON.parse(waitRes.output)
+      assert.equal(sawDelegateSchema, true)
+      assert.equal(sawDistinctionPrompt, true)
+      assert.deepEqual(waitData.waitingAdvisorIds, [sid1])
+      assert.deepEqual(waitData.delegateRequestIds, [sid1])
+      assert.match(waitData.delegateGuidance || '', /proposedSubtasks/)
+      const reqObj = waitData.results[0].advisorRequest
+      assert.equal(reqObj.urgency, 'delegate')
+      assert.equal(reqObj.delegateMode, 'handoff')
+      assert.equal(reqObj.proposedSubtasks.length, 1)
+      assert.equal(reqObj.proposedSubtasks[0].role, 'LabVIEW 剩余 VI 接力工人')
+      assert.deepEqual(reqObj.proposedSubtasks[0].files, ['UI_Format_SubMain_Diag.vi', 'UI_SG_Eval_Motors_Coverage.vi', 'UI_Compute_Safety_Gates.vi'])
+
+      // Lead approves serial handoff: wrap up original worker with disableTools=true
+      const wrapRes = await bundle.execute('team_continue_worker', {
+        sessionId: sid1,
+        disableTools: true,
+        prompt: '批准串行接力，请输出交接摘要后结束。',
+      })
+      assert.equal(wrapRes.ok, true)
+      assert.equal(handoffWrapSawNoTools, true)
+      const wrapData = JSON.parse(wrapRes.output)
+      assert.equal(wrapData.status, 'completed')
+      assert.match(wrapData.answer, /交接摘要/)
+
+      // Lead spawns a flat peer worker with clean context
+      const peerSpawn = await bundle.execute('team_spawn_worker', {
+        role: 'LabVIEW 剩余 VI 接力工人',
+        task: `接手剩余 3 个 VI。上游交接：${wrapData.answer}`,
+        ref: 'mock::deepseek-v4-flash',
+        mode: 'workspace_write',
+        isolateWorktree: false,
+      })
+      const sid2 = JSON.parse(peerSpawn.output).sessionId
+      const peerWait = await bundle.execute('team_wait_workers', { sessionIds: [sid2], waitAll: true, timeoutMs: 5000 })
+      const peerData = JSON.parse(peerWait.output)
+      assert.equal(peerWorkerRan, true)
+      assert.equal(peerData.results[0].status, 'completed')
+      assert.match(peerData.results[0].answer, /干净上下文中完成剩余 3 个 VI/)
     } finally {
       server.close()
       clearMemorySessionsForTest()

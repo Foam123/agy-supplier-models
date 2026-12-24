@@ -658,6 +658,32 @@ function resolveAdvisorConfig({
   }
 }
 
+function sanitizeProposedSubtasks(raw) {
+  if (!Array.isArray(raw)) return []
+  const out = []
+  for (const item of raw) {
+    if (!item || typeof item !== 'object') continue
+    const task = String(item.task || '').trim().slice(0, 1200)
+    if (!task) continue
+    const role = String(item.role || '').trim().slice(0, 80) || `Subtask ${out.length + 1}`
+    const rawMode = String(item.mode || '').trim()
+    const mode = rawMode === 'read_only' || rawMode === 'workspace_write' ? rawMode : ''
+    const files = Array.isArray(item.files)
+      ? item.files.map(f => String(f || '').trim().slice(0, 200)).filter(Boolean).slice(0, 12)
+      : []
+    const reason = String(item.reason || '').trim().slice(0, 300)
+    out.push({
+      role,
+      task,
+      ...(mode ? { mode } : {}),
+      ...(files.length ? { files } : {}),
+      ...(reason ? { reason } : {}),
+    })
+    if (out.length >= 6) break
+  }
+  return out
+}
+
 function buildAdvisorToolDefinitions(session) {
   const defs = []
   if (session?.advisorRef && (session.advisorMaxUses ?? DEFAULT_ADVISOR_MAX_USES) > 0) {
@@ -679,14 +705,30 @@ function buildAdvisorToolDefinitions(session) {
   if (session?.enableAskMain !== false) {
     defs.push({
       name: 'ask_main_agent',
-      description: 'Pause your execution loop (status: waiting_advisor) and escalate directly to the main orchestrator agent ONLY when you hit a genuine hard blocker, requirement ambiguity, destructive/irreversible choice, or an issue the advisor could not resolve. Never call this just because a disabled/unavailable tool failed, and once the main agent replies with instructions (including to proceed on your own or stop), follow them directly without re-escalating the same issue. Your full context is preserved; the main agent will reply and resume you.',
+      description: 'Pause your execution loop (status: waiting_advisor) and escalate directly to the main orchestrator agent for: (A) a genuine hard blocker, requirement ambiguity, destructive/irreversible choice, or an issue the advisor could not resolve (urgency: blocker/ambiguity/decision); OR (B) requesting the main agent to spawn new peer subagents (urgency: delegate + proposedSubtasks) when the workload clearly splits into disjoint modules, requires different permissions/tools, or needs a fresh-context handoff after heavy progress. You CANNOT spawn subagents yourself. Never call this just because a disabled/unavailable tool failed, never use delegate for technical puzzles that ask_advisor can answer or for small tasks, and once the main agent replies (including declining a split or telling you to proceed/stop), follow those instructions directly without re-escalating. Your full context is preserved; the main agent will reply and resume you.',
       parameters: {
         type: 'object',
         properties: {
-          question: { type: 'string', description: 'Exact question or blocker for the main agent.' },
-          context: { type: 'string', description: 'Relevant evidence (file paths, line numbers, verified facts, failed attempts).' },
+          question: { type: 'string', description: 'Exact question, blocker, or delegation/handoff proposal summary for the main agent.' },
+          context: { type: 'string', description: 'Relevant evidence (completed work, file paths, line numbers, verified facts, failed attempts).' },
           options: { type: 'array', items: { type: 'string' }, description: 'Optional candidate options when asking the main agent to choose.' },
-          urgency: { type: 'string', enum: ['decision', 'blocker', 'ambiguity'], description: 'Reason for escalating to the main agent.' },
+          urgency: { type: 'string', enum: ['decision', 'blocker', 'ambiguity', 'delegate'], description: 'Reason for escalating: decision/blocker/ambiguity for main-agent ruling, or delegate to request new peer subagents / fresh-context handoff.' },
+          delegateMode: { type: 'string', enum: ['parallel', 'handoff'], description: 'When urgency="delegate": "parallel" to run new peer workers concurrently on disjoint files, or "handoff" to wrap up and hand remaining work to a fresh-context peer worker (use for heavy context or serialized shared resources).' },
+          proposedSubtasks: {
+            type: 'array',
+            description: 'When urgency="delegate": up to 6 proposed peer subtasks for the main agent to review and optionally spawn. Do NOT pick underlying model IDs—the main agent assigns models.',
+            items: {
+              type: 'object',
+              properties: {
+                role: { type: 'string', description: 'Short role title for the proposed peer worker.' },
+                task: { type: 'string', description: 'Clear task scope and acceptance criteria for this peer worker.' },
+                mode: { type: 'string', enum: ['read_only', 'workspace_write'], description: 'Suggested workspace mode.' },
+                files: { type: 'array', items: { type: 'string' }, description: 'Optional disjoint file/directory paths this peer worker would touch.' },
+                reason: { type: 'string', description: 'Brief reason why splitting or handing off this subtask helps.' },
+              },
+              required: ['role', 'task'],
+            },
+          },
         },
         required: ['question'],
       },
@@ -697,11 +739,24 @@ function buildAdvisorToolDefinitions(session) {
 
 function formatMainAgentRequestBanner(req) {
   if (!req || typeof req !== 'object') return '[等待主代理答复]'
+  const isDelegate = req.urgency === 'delegate' || (Array.isArray(req.proposedSubtasks) && req.proposedSubtasks.length > 0)
+  const modeTag = req.delegateMode === 'handoff' ? ' · 串行接力' : (req.delegateMode === 'parallel' ? ' · 并行拆分' : '')
   const lines = [
-    `[等待主代理答复${req.urgency ? ` · ${req.urgency}` : ''}]`,
-    `问题：${req.question || ''}`,
+    isDelegate
+      ? `[等待主代理审批拆分/接力${modeTag}]`
+      : `[等待主代理答复${req.urgency ? ` · ${req.urgency}` : ''}]`,
+    `${isDelegate ? '申请说明' : '问题'}：${req.question || ''}`,
   ]
   if (req.context) lines.push(`背景与证据：${String(req.context).slice(0, 1200)}`)
+  if (Array.isArray(req.proposedSubtasks) && req.proposedSubtasks.length) {
+    lines.push('建议拆分子任务：')
+    req.proposedSubtasks.forEach((st, i) => {
+      const modeStr = st.mode ? ` (${st.mode})` : ''
+      const filesStr = Array.isArray(st.files) && st.files.length ? ` [${st.files.join(', ')}]` : ''
+      const reasonStr = st.reason ? ` — 理由：${st.reason}` : ''
+      lines.push(`${i + 1}. ${st.role}${modeStr}${filesStr}：${st.task}${reasonStr}`)
+    })
+  }
   if (Array.isArray(req.options) && req.options.length) {
     lines.push('备选方案：')
     req.options.forEach((opt, i) => lines.push(`${i + 1}. ${opt}`))
@@ -749,7 +804,10 @@ function buildDefaultSystem({ cwd, hasWorkspace, mode, allowCommands, allowWeb, 
     lines.push(`You have an \`ask_advisor\` tool backed by a dedicated advisor model (${shortAdv}, max ${advisorMaxUses} uses). By default, consult it only at high-leverage moments: before hard-to-reverse architectural changes, when stuck on the same error/logic after 2 attempts, or for a final review before completing complex work—never waste advisor calls on trivial lookups. However, if the user or orchestrator explicitly instructs you to consult the advisor, always follow that instruction.`)
   }
   if (enableAskMain !== false) {
-    lines.push('If you hit requirement ambiguity, a destructive/irreversible choice, or a hard blocker that you (and the advisor, if available) cannot resolve, call `ask_main_agent` to pause cleanly with your full context preserved and let the main agent answer and resume you. Do NOT call `ask_main_agent` merely because an optional/disabled tool (such as `ask_advisor`) is unavailable, and do NOT re-escalate once the main agent has already instructed you to proceed or finish.')
+    const advisorDistinction = (advisorRef && advisorMaxUses > 0)
+      ? 'Distinguish escalation paths cleanly: (1) Technical/design/debugging difficulty where ~300 words of expert advice lets you finish alone -> use `ask_advisor` (do NOT wake the main agent or request new workers). (2) Requirement ambiguity, destructive/irreversible choice, necessary deviation from instructions, or a hard blocker even the advisor could not resolve -> call `ask_main_agent` with urgency `"ambiguity"`, `"decision"`, or `"blocker"`. (3) Workload/scope/permission/context-overload bottleneck (disjoint parallel modules, different required permissions/tools, or fresh-context handoff after heavy progress) -> you CANNOT spawn subagents yourself; call `ask_main_agent` with urgency `"delegate"`, `delegateMode` (`"parallel"` or `"handoff"`), and `proposedSubtasks` so the main agent can decide whether to spawn peer workers.'
+      : 'If you hit requirement ambiguity, a destructive/irreversible choice, or a hard blocker you cannot resolve, call `ask_main_agent` with urgency `"ambiguity"`, `"decision"`, or `"blocker"` to pause cleanly and let the main agent answer. You CANNOT spawn subagents yourself; if the workload clearly splits into disjoint modules, requires different permissions/tools, or needs a fresh-context handoff after heavy progress, call `ask_main_agent` with urgency `"delegate"`, `delegateMode` (`"parallel"` or `"handoff"`), and `proposedSubtasks` to request peer workers from the main agent.'
+    lines.push(`${advisorDistinction} Never use \`delegate\` for small tasks or technical puzzles; do NOT call \`ask_main_agent\` merely because an optional/disabled tool (such as \`ask_advisor\`) is unavailable; and once the main agent replies (including declining a split or telling you to proceed/finish), follow those instructions directly without re-escalating.`)
   }
   if (hasWorkspace && mode === 'workspace_write') {
     lines.push(ESCALATION_PROTOCOL_SUFFIX)
@@ -1259,18 +1317,32 @@ async function executeLoop(session, {
         result = { ok: false, summary: '缺少问题', output: 'Error: ask_main_agent 需要提供具体的 question。' }
       } else {
         const options = Array.isArray(args.options) ? args.options.map(x => String(x || '').trim()).filter(Boolean).slice(0, 6) : []
+        const proposedSubtasks = sanitizeProposedSubtasks(args.proposedSubtasks)
+        const rawUrgency = String(args.urgency || '').trim()
+        const urgency = ['decision', 'blocker', 'ambiguity', 'delegate'].includes(rawUrgency)
+          ? rawUrgency
+          : (proposedSubtasks.length > 0 ? 'delegate' : 'blocker')
+        const rawDelegateMode = String(args.delegateMode || '').trim()
+        const delegateMode = (urgency === 'delegate' || proposedSubtasks.length > 0) && ['parallel', 'handoff'].includes(rawDelegateMode)
+          ? rawDelegateMode
+          : ''
         pendingMainAgentRequest = {
           turn,
           question: question.slice(0, 2000),
           ...(args.context ? { context: String(args.context).trim().slice(0, 6000) } : {}),
           ...(options.length ? { options } : {}),
-          urgency: ['decision', 'blocker', 'ambiguity'].includes(String(args.urgency || '')) ? String(args.urgency) : 'blocker',
+          urgency,
+          ...(delegateMode ? { delegateMode } : {}),
+          ...(proposedSubtasks.length ? { proposedSubtasks } : {}),
           requestedAt: Date.now(),
         }
+        const isDelegate = urgency === 'delegate' || proposedSubtasks.length > 0
         result = {
           ok: true,
-          summary: '已挂起等待主代理答复',
-          output: '已将求助请求提交给主代理并暂停当前执行循环，保留全部上下文，等待主代理答复后恢复。',
+          summary: isDelegate ? `已挂起等待主代理审批拆分 (${proposedSubtasks.length || 1}项)` : '已挂起等待主代理答复',
+          output: isDelegate
+            ? '已将拆分子任务/接力申请提交给主代理并暂停当前执行循环，保留全部上下文，等待主代理审批并指示后续范围或收尾交接。'
+            : '已将求助请求提交给主代理并暂停当前执行循环，保留全部上下文，等待主代理答复后恢复。',
         }
       }
     } else {
@@ -2928,9 +3000,17 @@ export function listAgentSessions({ limit = 20, sessionsDir = defaultSessionsDir
             currentTurn: Number(raw.currentTurn) || 0,
             maxTurns: Number(raw.maxTurns) || 30,
             lastTool: String(raw.lastTool || ''),
-            livePhase: raw.status === 'running' ? summarizeLivePhase(raw.live) : (raw.status === 'waiting_advisor' ? '等待主代理答复' : ''),
+            livePhase: raw.status === 'running' ? summarizeLivePhase(raw.live) : (raw.status === 'waiting_advisor' ? (raw.advisorRequest?.urgency === 'delegate' ? '等待主代理审批拆分' : '等待主代理答复') : ''),
             ...(raw.advisorRef ? { advisorRef: String(raw.advisorRef), advisorUses: Number(raw.advisorUses) || 0, advisorMaxUses: Number.isFinite(Number(raw.advisorMaxUses)) ? Number(raw.advisorMaxUses) : DEFAULT_ADVISOR_MAX_USES } : {}),
-            ...(raw.status === 'waiting_advisor' && raw.advisorRequest ? { advisorRequest: { question: String(raw.advisorRequest.question || '').slice(0, 200), urgency: raw.advisorRequest.urgency || 'blocker', requestedAt: raw.advisorRequest.requestedAt || 0 } } : {}),
+            ...(raw.status === 'waiting_advisor' && raw.advisorRequest ? {
+              advisorRequest: {
+                question: String(raw.advisorRequest.question || '').slice(0, 200),
+                urgency: raw.advisorRequest.urgency || 'blocker',
+                ...(raw.advisorRequest.delegateMode ? { delegateMode: raw.advisorRequest.delegateMode } : {}),
+                ...(Array.isArray(raw.advisorRequest.proposedSubtasks) && raw.advisorRequest.proposedSubtasks.length ? { proposedSubtasksCount: raw.advisorRequest.proposedSubtasks.length } : {}),
+                requestedAt: raw.advisorRequest.requestedAt || 0,
+              },
+            } : {}),
             metrics: raw.metrics && typeof raw.metrics === 'object' ? raw.metrics : null,
             isolated: Boolean(raw.worktree),
             worktreeStatus: effectiveWorktreeStatus(raw.worktree),
@@ -2966,9 +3046,17 @@ export function listAgentSessions({ limit = 20, sessionsDir = defaultSessionsDir
       currentTurn: s.currentTurn || 0,
       maxTurns: s.maxTurns || 30,
       lastTool: s.lastTool || '',
-      livePhase: s.status === 'running' ? summarizeLivePhase(s.live) : (s.status === 'waiting_advisor' ? '等待主代理答复' : ''),
+      livePhase: s.status === 'running' ? summarizeLivePhase(s.live) : (s.status === 'waiting_advisor' ? (s.advisorRequest?.urgency === 'delegate' ? '等待主代理审批拆分' : '等待主代理答复') : ''),
       ...(s.advisorRef ? { advisorRef: s.advisorRef, advisorUses: s.advisorUses || 0, advisorMaxUses: s.advisorMaxUses ?? DEFAULT_ADVISOR_MAX_USES } : {}),
-      ...(s.status === 'waiting_advisor' && s.advisorRequest ? { advisorRequest: { question: String(s.advisorRequest.question || '').slice(0, 200), urgency: s.advisorRequest.urgency || 'blocker', requestedAt: s.advisorRequest.requestedAt || 0 } } : {}),
+      ...(s.status === 'waiting_advisor' && s.advisorRequest ? {
+        advisorRequest: {
+          question: String(s.advisorRequest.question || '').slice(0, 200),
+          urgency: s.advisorRequest.urgency || 'blocker',
+          ...(s.advisorRequest.delegateMode ? { delegateMode: s.advisorRequest.delegateMode } : {}),
+          ...(Array.isArray(s.advisorRequest.proposedSubtasks) && s.advisorRequest.proposedSubtasks.length ? { proposedSubtasksCount: s.advisorRequest.proposedSubtasks.length } : {}),
+          requestedAt: s.advisorRequest.requestedAt || 0,
+        },
+      } : {}),
       metrics: s.metrics || null,
       isolated: Boolean(s.worktree),
       worktreeStatus: effectiveWorktreeStatus(s.worktree),
