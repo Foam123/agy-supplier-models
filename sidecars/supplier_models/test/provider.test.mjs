@@ -11,6 +11,7 @@ import {
   extractDelta,
   extractError,
   extractReasoning,
+  extractReasoningEffortsFromUpstreamEntry,
   findModel,
   formatProtocolMessages,
   loadCatalog,
@@ -19,6 +20,7 @@ import {
   reasoningBudget,
   streamCompletion,
   streamTurnWithTools,
+  syncUpstreamReasoningEfforts,
 } from '../provider.mjs'
 
 let server
@@ -240,6 +242,111 @@ describe('provider.mjs request building and message normalization', () => {
       'high',
     )
     assert.equal('reasoning_effort' in noThinkBody, false)
+  })
+
+  it('extracts and syncs upstream reasoning_levels/supported_reasoning_levels including empty, off, none, ultra, and persistent', async () => {
+    assert.deepEqual(
+      extractReasoningEffortsFromUpstreamEntry({ reasoning_levels: ['low', 'high', 'max'] }),
+      ['low', 'high', 'max'],
+    )
+    assert.deepEqual(
+      extractReasoningEffortsFromUpstreamEntry({ supported_reasoning_levels: [{ effort: 'off' }, { effort: 'minimal' }, { effort: 'low' }, { effort: 'max' }] }),
+      ['off', 'minimal', 'low', 'max'],
+    )
+    assert.deepEqual(
+      extractReasoningEffortsFromUpstreamEntry({ reasoning_levels: ['none', 'low', 'high', 'ultra', 'persistent'] }),
+      ['none', 'low', 'high', 'ultra', 'persistent'],
+    )
+    assert.deepEqual(
+      extractReasoningEffortsFromUpstreamEntry({ reasoning: true, reasoning_levels: [] }),
+      [],
+    )
+    assert.deepEqual(
+      extractReasoningEffortsFromUpstreamEntry({ reasoning: false }),
+      [],
+    )
+    assert.deepEqual(
+      extractReasoningEffortsFromUpstreamEntry({ supported_parameters: ['tools', 'temperature'] }),
+      [],
+    )
+    assert.equal(extractReasoningEffortsFromUpstreamEntry({ id: 'unknown-model' }), undefined)
+
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-sup-caps-'))
+    try {
+      const shared = path.join(dir, 'shared.json')
+      const local = path.join(dir, 'local.json')
+      const cachePath = path.join(dir, 'upstream-capabilities.json')
+      fs.writeFileSync(shared, JSON.stringify({
+        providers: [{
+          id: 'p1',
+          name: 'Magpie',
+          protocol: 'openai',
+          baseUrl: 'http://127.0.0.1:9999/v1',
+          apiKey: 'k',
+          models: ['auto/kimi-k3.2-flash', 'aws-quick/balanced', 'group/sensenova-6-9', 'local-override'],
+          modelMeta: {
+            'auto/kimi-k3.2-flash': { contextWindow: 1000000, reasoningEfforts: ['low', 'medium', 'high'] },
+          },
+        }],
+      }))
+      fs.writeFileSync(local, JSON.stringify({
+        providers: [
+          {
+            id: 'p1',
+            name: 'Magpie',
+            protocol: 'openai',
+            baseUrl: 'http://127.0.0.1:9999/v1',
+            apiKey: 'k',
+            models: ['auto/kimi-k3.2-flash', 'aws-quick/balanced', 'group/sensenova-6-9', 'local-override'],
+            modelMeta: {
+              'local-override': { reasoningEfforts: ['low', 'medium'] },
+            },
+          },
+          {
+            id: 'fixed',
+            name: 'Fixed',
+            protocol: 'openai',
+            baseUrl: 'http://127.0.0.1:9998/v1',
+            apiKey: 'k2',
+            models: ['fixed-model'],
+            reasoningEfforts: false,
+          },
+        ],
+      }))
+
+      const providers = loadCatalog({ localStore: local, sharedStore: shared, upstreamCache: cachePath })
+      const syncRes = await syncUpstreamReasoningEfforts(providers, {
+        cachePath,
+        fetchImpl: async () => ({
+          ok: true,
+          async json() {
+            return {
+              data: [
+                { id: 'auto/kimi-k3.2-flash', reasoning_levels: ['low', 'high', 'max'] },
+                { id: 'aws-quick/balanced', reasoning: true, reasoning_levels: [] },
+                { id: 'group/sensenova-6-9', supported_reasoning_levels: [{ effort: 'off' }, { effort: 'minimal' }, { effort: 'low' }, { effort: 'medium' }, { effort: 'high' }, { effort: 'max' }] },
+                { id: 'local-override', reasoning_levels: ['low', 'high', 'max'] },
+              ],
+            }
+          },
+        }),
+      })
+      assert.equal(syncRes.changed, true)
+      assert.equal(syncRes.synced.length, 1)
+      assert.equal(syncRes.skipped.some(s => s.id === 'fixed' && s.reason === 'explicit_provider_override'), true)
+
+      const refreshed = publicCatalog(loadCatalog({ localStore: local, sharedStore: shared, upstreamCache: cachePath }))
+      const p1Models = Object.fromEntries(refreshed.find(p => p.id === 'p1').models.map(m => [m.model, m.reasoningEfforts]))
+      assert.deepEqual(p1Models, {
+        'auto/kimi-k3.2-flash': ['low', 'high', 'max'],
+        'aws-quick/balanced': [],
+        'group/sensenova-6-9': ['off', 'minimal', 'low', 'medium', 'high', 'max'],
+        'local-override': ['low', 'medium'],
+      })
+      assert.deepEqual(refreshed.find(p => p.id === 'fixed').models[0].reasoningEfforts, [])
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true })
+    }
   })
 })
 

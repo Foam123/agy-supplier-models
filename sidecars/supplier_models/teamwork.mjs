@@ -18,7 +18,7 @@ import { inferContextWindow, loadCatalog, publicCatalog, redactText, resolveMode
 
 const TEAMWORK_CMD_RE = /^\/?teamwork(?:\s|$|\[)/i
 const TEAMWORK_EXIT_RE = /^\/?(?:teamwork-exit|exit-teamwork|teamwork\s+(?:off|exit|stop))(?:\s|$)/i
-const ALLOWED_REASONING = new Set(['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'])
+const ALLOWED_REASONING = new Set(['off', 'none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra', 'persistent'])
 
 const WELL_KNOWN_WORKER_NUMBERS = [
   ['deepseek-v4-flash', 'deepseek-v4.1-flash', 'deepseek'],
@@ -549,10 +549,10 @@ function clampReasoningForModel(rawReasoning, modelMeta) {
   const clean = String(rawReasoning || '').trim().toLowerCase()
   if (!clean || !ALLOWED_REASONING.has(clean)) return ''
   const supported = Array.isArray(modelMeta?.reasoningEfforts) ? modelMeta.reasoningEfforts : []
-  if (!supported.length) return clean
+  if (!supported.length) return ''
   if (supported.includes(clean)) return clean
   // Graceful closest downgrade/upgrade
-  const order = ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max']
+  const order = ['off', 'none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra', 'persistent']
   const idx = order.indexOf(clean)
   for (let delta = 1; delta < order.length; delta++) {
     if (idx - delta >= 0 && supported.includes(order[idx - delta])) return order[idx - delta]

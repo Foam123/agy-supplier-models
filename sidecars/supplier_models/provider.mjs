@@ -1,23 +1,46 @@
-import { readFileSync } from 'node:fs'
+import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import { defaultHealthStore, recordFailure, recordSuccess } from './health.mjs'
 import { defaultLocalConfigPath } from './i18n.mjs'
 
 const SHARED_STORE = join(homedir(), '.gemini', 'antigravity', 'plugin_data', 'agy-powertools', 'ai-providers.json')
 const PROTOCOLS = new Set(['openai', 'openai-responses', 'anthropic', 'gemini'])
-const REASONING_ORDER = ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max']
+const REASONING_ORDER = ['off', 'none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra', 'persistent']
 const REASONING_EFFORTS = new Set(REASONING_ORDER)
-const REASONING_BUDGETS = { minimal: 1024, low: 2048, medium: 8192, high: 16384, xhigh: 24576, max: 32768 }
+const REASONING_BUDGETS = { minimal: 1024, low: 2048, medium: 8192, high: 16384, xhigh: 24576, max: 32768, ultra: 32768, persistent: 32768 }
 const EFFORT_FALLBACK_ORDER = {
   off: ['off'],
+  none: ['none'],
   minimal: ['low', 'medium'],
   low: ['minimal', 'medium'],
   medium: ['high', 'low'],
   high: ['xhigh', 'max', 'medium'],
   xhigh: ['max', 'high'],
-  max: ['xhigh', 'high'],
+  max: ['ultra', 'xhigh', 'high'],
+  ultra: ['max', 'xhigh', 'high'],
+  persistent: ['ultra', 'max', 'high'],
 }
+const UPSTREAM_EFFORT_ARRAY_FIELDS = [
+  'supported_reasoning_efforts',
+  'supportedReasoningEfforts',
+  'supported_reasoning_levels',
+  'supportedReasoningLevels',
+  'reasoning_efforts',
+  'reasoningEfforts',
+  'reasoning_levels',
+  'reasoningLevels',
+  'thinking_levels',
+  'thinkingLevels',
+]
+const UPSTREAM_REASONING_BOOL_FIELDS = [
+  'supports_reasoning',
+  'supportsReasoning',
+  'supports_thinking',
+  'supportsThinking',
+  'reasoning',
+  'thinking',
+]
 
 function cleanReasoning(value) {
   const reasoning = String(value || '').trim().toLowerCase()
@@ -143,12 +166,179 @@ function cleanProvider(raw) {
   }
 }
 
+export function extractReasoningEffortsFromUpstreamEntry(entry) {
+  if (!entry || typeof entry !== 'object' || Array.isArray(entry)) return undefined
+  for (const field of UPSTREAM_EFFORT_ARRAY_FIELDS) {
+    if (!Object.hasOwn(entry, field) || !Array.isArray(entry[field])) continue
+    const out = []
+    for (const item of entry[field]) {
+      const rawVal = typeof item === 'string'
+        ? item
+        : (item && typeof item === 'object' ? (item.reasoningEffort ?? item.reasoning_effort ?? item.effort ?? item.level ?? item.value ?? item.id) : '')
+      const clean = cleanReasoning(rawVal)
+      if (clean) out.push(clean)
+    }
+    return sortEfforts(out)
+  }
+  if (entry.thinking && typeof entry.thinking === 'object' && Array.isArray(entry.thinking.levels)) {
+    return normalizeReasoningEfforts(entry.thinking.levels) ?? []
+  }
+  if (entry.reasoning && typeof entry.reasoning === 'object') {
+    if (Array.isArray(entry.reasoning.efforts)) return normalizeReasoningEfforts(entry.reasoning.efforts) ?? []
+    if (Array.isArray(entry.reasoning.levels)) return normalizeReasoningEfforts(entry.reasoning.levels) ?? []
+  }
+  for (const field of UPSTREAM_REASONING_BOOL_FIELDS) {
+    if (Object.hasOwn(entry, field) && entry[field] === false) return []
+  }
+  if (Array.isArray(entry.supported_parameters) && entry.supported_parameters.length > 0) {
+    const lower = entry.supported_parameters.filter(p => typeof p === 'string').map(p => p.trim().toLowerCase())
+    if (lower.length > 0 && !lower.some(p => p === 'reasoning' || p === 'reasoning_effort' || p === 'include_reasoning' || p === 'thinking')) {
+      return []
+    }
+  }
+  return undefined
+}
+
+export function defaultUpstreamCapabilitiesPath(localStore = defaultLocalConfigPath()) {
+  return join(dirname(localStore), 'upstream-capabilities.json')
+}
+
+export function loadUpstreamCapabilitiesCache(cachePath = defaultUpstreamCapabilitiesPath()) {
+  const raw = readJson(cachePath)
+  if (!raw || typeof raw !== 'object' || !raw.providers || typeof raw.providers !== 'object') {
+    return { version: 1, providers: {} }
+  }
+  return { version: 1, providers: raw.providers }
+}
+
+function saveUpstreamCapabilitiesCache(cache, cachePath = defaultUpstreamCapabilitiesPath()) {
+  const dir = dirname(cachePath)
+  mkdirSync(dir, { recursive: true })
+  const tmp = `${cachePath}.${process.pid}.${Date.now()}.tmp`
+  writeFileSync(tmp, JSON.stringify(cache, null, 2) + '\n', 'utf8')
+  renameSync(tmp, cachePath)
+}
+
+function matchUpstreamModelEntry(items, model) {
+  const exact = String(model || '').trim()
+  if (!exact) return null
+  const lower = exact.toLowerCase()
+  const byExact = items.find(it => String(it?.id || it?.name || '').trim() === exact)
+  if (byExact) return byExact
+  const byLower = items.find(it => String(it?.id || it?.name || '').trim().toLowerCase() === lower)
+  if (byLower) return byLower
+  const suffixMatches = items.filter(it => {
+    const id = String(it?.id || it?.name || '').trim().toLowerCase()
+    return id.includes('/') && id.split('/').pop() === lower
+  })
+  return suffixMatches.length === 1 ? suffixMatches[0] : null
+}
+
+function arraysEqual(a, b) {
+  if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false
+  for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return false
+  return true
+}
+
+export async function syncUpstreamReasoningEfforts(providers, {
+  cachePath = defaultUpstreamCapabilitiesPath(),
+  timeoutMs = 4000,
+  fetchImpl = fetch,
+  now = Date.now,
+} = {}) {
+  const list = Array.isArray(providers) ? providers : []
+  const cache = loadUpstreamCapabilitiesCache(cachePath)
+  let changed = false
+  const synced = []
+  const skipped = []
+
+  await Promise.all(list.map(async provider => {
+    if (!provider?.id || !provider?.baseUrl || !Array.isArray(provider.models) || !provider.models.length) return
+    if (provider.protocol !== 'openai' && provider.protocol !== 'openai-responses') return
+    if (provider.reasoningEfforts !== undefined) {
+      skipped.push({ id: provider.id, reason: 'explicit_provider_override' })
+      return
+    }
+    const base = String(provider.baseUrl).replace(/\/+$/, '').replace(/\/(?:chat\/completions|responses)$/i, '')
+    const url = originPathname(base) === '' ? `${base}/v1/models` : `${base}/models`
+    try {
+      const res = await fetchImpl(url, {
+        method: 'GET',
+        headers: {
+          ...(provider.apiKey ? { authorization: `Bearer ${provider.apiKey}` } : {}),
+          ...(provider.extraHeaders || {}),
+        },
+        signal: AbortSignal.timeout(timeoutMs),
+      })
+      if (!res.ok) {
+        skipped.push({ id: provider.id, reason: `http_${res.status}` })
+        return
+      }
+      const body = await res.json()
+      const items = Array.isArray(body?.data) ? body.data : (Array.isArray(body?.models) ? body.models : [])
+      if (!items.length) {
+        skipped.push({ id: provider.id, reason: 'empty_models' })
+        return
+      }
+      const prevEntry = cache.providers[provider.id]
+      const prevModels = (prevEntry && prevEntry.baseUrl === base && prevEntry.models && typeof prevEntry.models === 'object')
+        ? prevEntry.models
+        : {}
+      const nextModels = {}
+      let providerChanged = prevEntry?.baseUrl !== base
+      let matchedCount = 0
+      for (const model of provider.models) {
+        const hit = matchUpstreamModelEntry(items, model)
+        if (!hit) continue
+        const efforts = extractReasoningEffortsFromUpstreamEntry(hit)
+        if (!Array.isArray(efforts)) continue
+        nextModels[model] = efforts
+        matchedCount++
+        if (!Object.hasOwn(prevModels, model) || !arraysEqual(prevModels[model], efforts)) {
+          providerChanged = true
+        }
+      }
+      if (!matchedCount) {
+        skipped.push({ id: provider.id, reason: 'no_reasoning_metadata' })
+        return
+      }
+      for (const oldModel of Object.keys(prevModels)) {
+        if (!Object.hasOwn(nextModels, oldModel)) providerChanged = true
+      }
+      if (providerChanged) {
+        cache.providers[provider.id] = {
+          baseUrl: base,
+          fetchedAt: now(),
+          models: nextModels,
+        }
+        changed = true
+      }
+      synced.push({ id: provider.id, count: matchedCount, changed: providerChanged })
+    } catch (err) {
+      skipped.push({ id: provider.id, reason: String(err?.message || err || 'fetch_failed') })
+    }
+  }))
+
+  if (changed) saveUpstreamCapabilitiesCache(cache, cachePath)
+  return { ok: true, changed, synced, skipped, cachePath }
+}
+
 export function loadCatalog({
   localStore = defaultLocalConfigPath(),
   sharedStore = process.env.AGY_SUPPLIER_SHARED_STORE || SHARED_STORE,
+  upstreamCache,
 } = {}) {
   const shared = readJson(sharedStore)
   const local = readJson(localStore)
+  const useDefaultCache = upstreamCache === undefined
+    && localStore === defaultLocalConfigPath()
+    && sharedStore === (process.env.AGY_SUPPLIER_SHARED_STORE || SHARED_STORE)
+  const resolvedCachePath = upstreamCache === null || upstreamCache === false
+    ? ''
+    : (typeof upstreamCache === 'string' && upstreamCache
+        ? upstreamCache
+        : (useDefaultCache ? defaultUpstreamCapabilitiesPath(localStore) : ''))
+  const cache = resolvedCachePath ? loadUpstreamCapabilitiesCache(resolvedCachePath) : null
   const excludeSharedAll = Boolean(local?.excludeSharedAll)
   const excludeSharedIds = new Set(
     (Array.isArray(local?.excludeSharedIds) ? local.excludeSharedIds : [])
@@ -161,6 +351,7 @@ export function loadCatalog({
       .filter(Boolean),
   )
   const merged = new Map()
+  const localModelEffortOverrides = new Map()
   if (!excludeSharedAll) {
     for (const raw of shared?.providers || []) {
       const provider = cleanProvider(raw)
@@ -175,7 +366,36 @@ export function loadCatalog({
     const next = previous ? { ...previous, ...provider, models: provider.models } : provider
     const hasExplicitMax = raw && typeof raw === 'object' && ('maxTokens' in raw || 'max_tokens' in raw)
     if (hasExplicitMax && !provider.maxTokens) delete next.maxTokens
+    if (raw?.modelMeta && typeof raw.modelMeta === 'object' && !Array.isArray(raw.modelMeta)) {
+      const overridden = new Set()
+      for (const [m, meta] of Object.entries(raw.modelMeta)) {
+        if (meta && typeof meta === 'object' && 'reasoningEfforts' in meta) overridden.add(m)
+      }
+      if (overridden.size) localModelEffortOverrides.set(provider.id, overridden)
+    }
     merged.set(provider.id, next)
+  }
+  if (cache?.providers) {
+    for (const [id, provider] of merged.entries()) {
+      if (provider.reasoningEfforts !== undefined) continue
+      const entry = cache.providers[id]
+      if (!entry || !entry.models || typeof entry.models !== 'object') continue
+      const base = String(provider.baseUrl || '').replace(/\/+$/, '').replace(/\/(?:chat\/completions|responses)$/i, '')
+      if (entry.baseUrl !== base) continue
+      const localOverrides = localModelEffortOverrides.get(id)
+      const nextMeta = provider.modelMeta ? { ...provider.modelMeta } : {}
+      let patched = false
+      for (const model of provider.models) {
+        if (localOverrides?.has(model)) continue
+        if (!Object.hasOwn(entry.models, model)) continue
+        const cachedEfforts = normalizeReasoningEfforts(entry.models[model])
+        if (!Array.isArray(cachedEfforts)) continue
+        const cur = nextMeta[model] && typeof nextMeta[model] === 'object' ? nextMeta[model] : {}
+        nextMeta[model] = { ...cur, reasoningEfforts: cachedEfforts }
+        patched = true
+      }
+      if (patched) merged.set(id, { ...provider, modelMeta: nextMeta })
+    }
   }
   const list = [...merged.values()]
   if (!excludeRefs.size) return list
@@ -550,7 +770,7 @@ function bodyFor(provider, messages, system, reasoning = '', { includeUsage = tr
       ...(budget ? { temperature: 1, thinking: { type: 'enabled', budget_tokens: budget } } : {}),
     }
   }
-  const thinkingConfig = effort === 'off'
+  const thinkingConfig = (effort === 'off' || effort === 'none')
     ? { thinkingBudget: 0 }
     : (budget ? { thinkingBudget: budget, includeThoughts: true } : null)
   return {
@@ -1124,7 +1344,7 @@ function turnBodyFor(provider, messages, system = '', reasoning = '', tools = []
     if (Array.isArray(m?.parts)) return { role: m.role === 'assistant' ? 'model' : (m.role || 'user'), parts: m.parts }
     return { role: m?.role === 'assistant' || m?.role === 'model' ? 'model' : 'user', parts: [{ text: String(m?.content || '') }] }
   })
-  const thinkingConfig = effort === 'off'
+  const thinkingConfig = (effort === 'off' || effort === 'none')
     ? { thinkingBudget: 0 }
     : (budget ? { thinkingBudget: budget, includeThoughts: true } : null)
   return {

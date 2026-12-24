@@ -8,7 +8,7 @@ import { pruneOrphanUiState } from './history_store.mjs'
 import { createSupplierInjector } from './injector.mjs'
 import { discoverMcpServers, publicMcpCatalog } from './mcp_bridge.mjs'
 import { loadMixConfig, pickMixConfigPatch, pruneOrphanMixSettings, saveHostMixConfig, saveMixConfig, syncExecutorRuleFile } from './mix_settings.mjs'
-import { loadCatalog, probeModel, publicCatalog } from './provider.mjs'
+import { loadCatalog, probeModel, publicCatalog, syncUpstreamReasoningEfforts } from './provider.mjs'
 import { parseSshRemoteUri, pushConfigToRemoteHost } from './ssh_sync.mjs'
 import { localeExpression, readPreferredLocale } from './i18n.mjs'
 
@@ -407,11 +407,11 @@ function renderOrchestrator(d) {
     }
     if (execLabel === t("自动选择（左下角切换）")) execLabel = execRef
   }
-  const effortLabels = { '': t("默认"), off: t("关闭"), minimal: t("极低"), low: t("低"), medium: t("中"), high: t("高"), xhigh: t("极高"), max: t("最高") }
+  const effortLabels = { '': t("默认"), off: t("关闭"), none: t("无"), minimal: t("极低"), low: t("低"), medium: t("中"), high: t("高"), xhigh: t("极高"), max: t("最高"), ultra: t("超高"), persistent: t("持续") }
   const curExecEffort = String(mix.orchestratorExecutorReasoning || '')
   const supportedEfforts = Array.isArray(execEfforts)
     ? execEfforts
-    : ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max']
+    : ['off', 'none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra', 'persistent']
   const effectiveExecEffort = supportedEfforts.includes(curExecEffort) ? curExecEffort : ''
   const execDesc = (execRef && supportedEfforts.length && effectiveExecEffort)
     ? execLabel + ' · ' + (effortLabels[effectiveExecEffort] || effectiveExecEffort)
@@ -943,6 +943,24 @@ if (isMain) {
   } catch {}
   console.log('[agy-supplier] sidecar started')
 
+  const refreshUpstreamCapabilities = async () => {
+    try {
+      const result = await syncUpstreamReasoningEfforts(loadCatalog())
+      if (result?.changed) {
+        injector.setCatalog()
+        console.log('[agy-supplier] synced upstream reasoningEfforts:', JSON.stringify(result.synced))
+      }
+      return result
+    } catch {
+      return null
+    }
+  }
+  void refreshUpstreamCapabilities()
+  const capabilitySyncTimer = setInterval(() => {
+    void refreshUpstreamCapabilities()
+  }, 5 * 60 * 1000)
+  capabilitySyncTimer.unref?.()
+
   const status = () => {
     const providers = loadCatalog()
     const pub = publicCatalog(providers, loadMixConfig().contextWindows)
@@ -1000,6 +1018,7 @@ if (isMain) {
         return result
       }, 'POST')
       app.api('/api/probe', async data => {
+        await refreshUpstreamCapabilities()
         const providers = loadCatalog()
         if (data?.ref) {
           const single = await probeModel(String(data.ref), { providers })

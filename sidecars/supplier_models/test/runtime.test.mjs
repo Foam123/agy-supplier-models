@@ -1435,6 +1435,38 @@ describe('runtime.js DOM, routing, streaming, context, and UX fixes', () => {
     }
   })
 
+  it('renders exact upstream effort labels for none, off, max, ultra, and persistent', () => {
+    const catalog = [
+      {
+        id: 'p1',
+        name: 'magpie',
+        models: [
+          { ref: 'p1::auto/kimi-k3.2-flash', label: 'magpie / auto/kimi-k3.2-flash', provider: 'magpie', model: 'auto/kimi-k3.2-flash', reasoningEfforts: ['low', 'high', 'max'] },
+          { ref: 'p1::workbuddy/deepseek-v4.1-flash', label: 'magpie / workbuddy/deepseek-v4.1-flash', provider: 'magpie', model: 'workbuddy/deepseek-v4.1-flash', reasoningEfforts: ['none', 'low', 'high', 'max', 'ultra', 'persistent'] },
+        ],
+      },
+    ]
+    const env = createHarness({ preferredLocale: 'zh-CN' })
+    try {
+      env.sandbox.__agySupplier.setCatalog(catalog)
+      env.clickEl(env.panel.querySelectorAll('[data-agy-supplier-provider]')[0])
+      env.clickEl(env.doc.querySelector('[data-agy-supplier-portal] [data-ref="p1::auto/kimi-k3.2-flash"]'))
+      env.clickEl(env.panel.querySelectorAll('[data-agy-supplier-provider]')[0])
+      assert.deepEqual(
+        env.doc.querySelectorAll('[data-agy-supplier-portal] [data-agy-supplier-effort]').map(b => b.textContent),
+        ['默认', '低', '高', '最高'],
+      )
+      env.clickEl(env.doc.querySelector('[data-agy-supplier-portal] [data-ref="p1::workbuddy/deepseek-v4.1-flash"]'))
+      env.clickEl(env.panel.querySelectorAll('[data-agy-supplier-provider]')[0])
+      assert.deepEqual(
+        env.doc.querySelectorAll('[data-agy-supplier-portal] [data-agy-supplier-effort]').map(b => b.textContent),
+        ['默认', '无', '低', '高', '最高', '超高', '持续'],
+      )
+    } finally {
+      env.cleanup()
+    }
+  })
+
   it('supports selecting and syncing reasoning effort for orchestrator external executor', () => {
     const catalog = [
       {

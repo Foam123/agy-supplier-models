@@ -14,16 +14,19 @@
     { value: 'full', label: t("联网读写"), hint: t("允许联网、读写文件并执行命令") },
   ]
   const DEFAULT_EFFORT_KEYS = ['low', 'medium', 'high', 'xhigh']
-  const EFFORT_ORDER = ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max']
+  const EFFORT_ORDER = ['off', 'none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra', 'persistent']
   const EFFORT_CATALOG = {
     '': { value: '', label: t("默认"), hint: t("按模型默认设置") },
     off: { value: 'off', label: t("关闭") },
+    none: { value: 'none', label: t("无") },
     minimal: { value: 'minimal', label: t("极低") },
     low: { value: 'low', label: t("低") },
     medium: { value: 'medium', label: t("中") },
     high: { value: 'high', label: t("高") },
     xhigh: { value: 'xhigh', label: t("极高") },
     max: { value: 'max', label: t("最高") },
+    ultra: { value: 'ultra', label: t("超高") },
+    persistent: { value: 'persistent', label: t("持续") },
   }
 
   const state = {
