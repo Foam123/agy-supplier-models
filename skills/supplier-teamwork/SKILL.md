@@ -33,6 +33,7 @@ description: 混合与直连 `/teamwork` 多智能体团队协作工作流：支
 3. **同轮并发派单**：
    - 所有 `supplier_*` 工具须通过 `call_mcp_tool`（`ServerName: "agy-supplier-models_supplier_models"`）调用，勿裸写工具名；
    - 内部工人用 `supplier_agent_start` 并发拉起（只读调研/审计 `mode: "read_only"`；写代码 `mode: "workspace_write"` + `isolateWorktree: true` + 按需 `allowCommands: true`，互不重叠文件范围）；**省略 `timeoutMs` 与 `maxTurns`** 以继承默认 30 分钟预算、180s 活跃度滑动超时与控制台轮次设置，切勿手动传 `180000` 短超时；
+   - **纯代码只读审计或无需外部 MCP 时显式传 `mcpServers: []`**，避免挂载无关重型 MCP 拖慢上下文；**同一时间最多运行 1 个 `codex/*` 重型工人**，避免并发打穿 5 小时额度上限（HTTP 429）；
    - 必要时可与原生 `invoke_subagent` 并行互补。
-4. **等待、异步返工与盲评**：用 `supplier_agent_wait`（默认 120s、上限 150s 防 3 分钟 MCP 宿主超时；返回 `timedOut: true` 时直接再次 wait `stillRunningIds`）收集结果；批量续跑或返工多个工人时务必传 `supplier_agent_continue({ sessionId, prompt, async: true })` 并行唤醒后再统一 wait；高风险改动可用 `supplier_parallel` 交叉复核。
+4. **等待、不半路腰斩、异步返工与盲评**：用 `supplier_agent_wait`（默认 120s、上限 150s 防 3 分钟 MCP 宿主超时）收集结果；返回 `timedOut: true` 仅为分片心跳、不代表卡死——**只要 `idleSec` 较低且轮次/工具仍在推进，直接继续 `wait` 等其自然完工，勿半路打断健康工人**；仅当长期停滞（`idleSec ≥ 120s`）、反复同一报错或明显跑偏时再调 `supplier_agent_cancel`（带 `requestSummary: true` 会自动临时降推理档位快速总结，批量暂停务必加 `async: true` 后统一 wait）；批量续跑或返工多个工人时务必传 `supplier_agent_continue({ sessionId, prompt, async: true })` 并行唤醒后再统一 wait；高风险改动可用 `supplier_parallel` 交叉复核。
 5. **先预检后合入**：对每个写工人先调 `supplier_agent_merge({ sessionId, dryRun: true })`，无冲突再 `dryRun: false, cleanup: true` 落盘回主工作区，最后在主工作区运行完整测试验收。

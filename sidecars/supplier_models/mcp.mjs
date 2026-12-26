@@ -166,7 +166,7 @@ const TOOLS = [
         allowCommands: { type: 'boolean', description: '是否在 workspace_write 模式下允许执行 run_command（默认 false）。' },
         allowWeb: { type: 'boolean', description: '是否启用联网工具 web_search 与 web_fetch（默认 true）。' },
         allowExternalPaths: { type: 'boolean', description: '是否允许跨工作区读写全盘文件（省略时自动跟随主会话 Turbo/跨目录权限；开启 isolateWorktree 时自动关闭以保证隔离）。' },
-        mcpServers: { type: 'array', items: { type: 'string' }, description: '可选：挂载给该子 Agent 的外部 MCP 服务名或别名列表（如 ["labview"]、["*"]；传 [] 禁用；省略时继承控制台默认配置）。' },
+        mcpServers: { type: 'array', items: { type: 'string' }, description: '可选：挂载给该子 Agent 的外部 MCP 服务名或别名列表（如 ["labview"]、["*"]；纯代码只读审计/开发无需外部 MCP 时建议显式传 [] 以降低上下文负担；省略时继承控制台默认配置）。' },
         isolateWorktree: { type: 'boolean', description: '是否为该工人创建独立 git worktree 隔离写操作（多工人并发改代码时建议开启，默认 false）。' },
         autoFallback: { type: 'boolean', description: '所选模型处于冷却期时是否自动降级到健康备选模型（默认 true）。' },
         reasoning: { type: 'string', enum: ['', 'off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'], description: '可选推理强度。' },
@@ -211,12 +211,13 @@ const TOOLS = [
   },
   {
     name: 'supplier_agent_cancel',
-    description: '中止正在运行的异步第三方子 Agent；支持 requestSummary=true 优雅暂停其工具循环并保留上下文，立即基于已有证据输出无工具阶段性总结（后续仍可用 supplier_agent_continue 续跑）。',
+    description: '中止正在运行的异步第三方子 Agent；支持 requestSummary=true 优雅暂停其工具循环并保留上下文，自动临时降推理档位快速输出无工具阶段性总结（不改变原会话推理档位，后续仍可用 supplier_agent_continue 续跑）；批量暂停多个工人时建议传 async=true 避免串行阻塞。',
     inputSchema: {
       type: 'object',
       properties: {
         sessionId: { type: 'string', description: '要中止/暂停的子 Agent sessionId。' },
-        requestSummary: { type: 'boolean', description: 'true 时先暂停工具循环并保留上下文，立刻要求子 Agent 不调工具输出阶段性总结（默认 false 直接硬中止）。' },
+        requestSummary: { type: 'boolean', description: 'true 时先暂停工具循环并保留上下文，自动临时降档要求子 Agent 不调工具快速输出阶段性总结（默认 false 直接硬中止）。' },
+        async: { type: 'boolean', description: '仅在 requestSummary=true 时生效：true 时异步启动无工具总结并立即返回 sessionId，随后用 supplier_agent_wait 统一回收，避免批量暂停串行阻塞（默认 false）。' },
         summaryPrompt: { type: 'string', description: '可选：requestSummary=true 时的自定义总结指令。' },
         cleanupWorktree: { type: 'boolean', description: '中止后是否清理关联的隔离 worktree（默认 false；requestSummary=true 时自动忽略以保留工作树）。' },
       },
@@ -792,7 +793,7 @@ async function callTool(name, args = {}, { onProgress, conversationId: metaConve
       return {
         ...res,
         waitedMsCap: safeWaitMs,
-        nextAction: '部分子 Agent 仍在后台正常运行（未中止）；请根据 live.recentThinking / recentTools / signals 自主判断：继续调用 supplier_agent_wait 等待 stillRunningIds、用 supplier_agent_status 查看完整详情，或调用 supplier_agent_cancel({ sessionId, requestSummary: true }) 暂停并获取阶段性总结。',
+        nextAction: '部分子 Agent 仍在后台正常运行（未中止；timedOut=true 仅表示单次 150s 等待分片到期，不代表卡死）。请先检查 idleSec、currentTurn/recentTools 与 signals：只要 idleSec 较低且轮次/工具仍在推进，优先继续调用 supplier_agent_wait 等待其自然完工，勿半路打断健康工人；仅当长期停滞（idleSec≥120s）、反复同一报错或明显跑偏时，再调用 supplier_agent_cancel（加 requestSummary: true 可自动降档快速总结，批量暂停请同时传 async: true）。',
       }
     }
     return res
@@ -806,6 +807,7 @@ async function callTool(name, args = {}, { onProgress, conversationId: metaConve
   }
   if (name === 'supplier_agent_cancel') {
     const requestSummary = Boolean(args.requestSummary)
+    const runAsyncSummary = requestSummary && Boolean(args.async)
     const cancelRes = await cancelSupplierAgent(args.sessionId, {
       cleanupWorktree: requestSummary ? false : Boolean(args.cleanupWorktree),
     })
@@ -817,11 +819,23 @@ async function callTool(name, args = {}, { onProgress, conversationId: metaConve
       sessionId: args.sessionId,
       prompt: summaryPrompt,
       disableTools: true,
-      timeoutMs: MAX_MCP_SYNC_AGENT_TIMEOUT_MS,
+      preferLowReasoning: true,
+      async: runAsyncSummary,
+      timeoutMs: runAsyncSummary ? undefined : MAX_MCP_SYNC_AGENT_TIMEOUT_MS,
       providers,
       onProgress,
       healthStore,
     })
+    if (runAsyncSummary) {
+      return {
+        sessionId: args.sessionId,
+        ok: true,
+        stoppedAndSummarizing: true,
+        async: true,
+        status: sumRes.status,
+        ref: sumRes.ref,
+      }
+    }
     return {
       sessionId: args.sessionId,
       ok: true,

@@ -934,9 +934,27 @@ export function resolveWorkerTurnLimit(rawMaxTurns, mixCfg = null) {
   return 30
 }
 
+export function pickSummaryReasoning(currentReasoning = '', supportedEfforts = []) {
+  const cur = String(currentReasoning || '').trim().toLowerCase()
+  const supported = Array.isArray(supportedEfforts)
+    ? supportedEfforts.map(s => String(s || '').trim().toLowerCase()).filter(Boolean)
+    : []
+  const preferred = ['low', 'minimal', 'medium']
+  if (supported.length) {
+    for (const tier of preferred) {
+      if (supported.includes(tier)) return tier
+    }
+    if (cur && supported.includes(cur)) return cur
+    return ''
+  }
+  if (/^(high|xhigh|max|ultra|persistent)$/.test(cur)) return 'low'
+  return cur
+}
+
 async function executeLoop(session, {
   maxTurns,
   disableTools = false,
+  reasoning: reasoningOverride,
   timeoutMs = DEFAULT_AGENT_TIMEOUT_MS,
   idleTimeoutMs = DEFAULT_AGENT_IDLE_TIMEOUT_MS,
   softWrapReserveMs,
@@ -951,6 +969,7 @@ async function executeLoop(session, {
   retryBackoffsMs = DEFAULT_RETRY_BACKOFFS_MS,
   maxAutoContinues = MAX_AUTO_CONTINUES,
 } = {}) {
+  const effectiveReasoning = reasoningOverride !== undefined ? String(reasoningOverride || '') : session.reasoning
   const startedAt = Date.now()
   let turnLimit = resolveWorkerTurnLimit(maxTurns)
   const isUnlimited = () => turnLimit === -1
@@ -1426,7 +1445,7 @@ async function executeLoop(session, {
             ref: session.provider,
             messages: session.protocolMessages,
             system: turnSystem,
-            reasoning: session.reasoning,
+            reasoning: effectiveReasoning,
             tools: disableTools ? [] : [...session.executor.definitions, ...buildAdvisorToolDefinitions(session)],
             signal: controller.signal,
             idleTimeoutMs: effectiveIdleMs > 0 ? Math.min(effectiveIdleMs, deadlineMs) : Math.min(240_000, deadlineMs),
@@ -1699,7 +1718,9 @@ async function executeLoop(session, {
           ref: session.provider,
           messages: session.protocolMessages,
           system: `${session.system}\n\n[${wrapLimitDesc}. Do NOT call any more tools. Synthesize and return all concrete findings, file paths, interfaces, completed work, and remaining items gathered from the tool outputs above.]`,
-          reasoning: session.reasoning,
+          reasoning: stoppedBySoftTimeout && reasoningOverride === undefined
+            ? pickSummaryReasoning(effectiveReasoning, session.provider?.reasoningEfforts)
+            : effectiveReasoning,
           tools: [],
           signal: controller.signal,
           idleTimeoutMs: effectiveIdleMs > 0 ? Math.min(effectiveIdleMs, deadlineMs) : Math.min(240_000, deadlineMs),
@@ -2227,9 +2248,18 @@ export function summarizeWorkerDiagnostics(session, { recentLimit = 6 } = {}) {
   }
   const ctxPct = Number(session?.metrics?.contextPct) || 0
   if (ctxPct >= 60) signals.push(`上下文已占 ${ctxPct}%`)
+  const idleSec = session?.status === 'running' && session?.updatedAt
+    ? Math.max(0, Math.round((Date.now() - Number(session.updatedAt)) / 1000))
+    : 0
+  if (session?.status === 'running' && idleSec >= 120) {
+    signals.push(`已空闲停滞 ${idleSec} 秒（无新输出或工具进展）`)
+  }
   const thinkingChars = typeof session?.live?.thinking === 'string' ? session.live.thinking.length : 0
-  if (session?.status === 'running' && thinkingChars >= 8000) {
-    signals.push(`当前单轮思考已达 ${thinkingChars} 字`)
+  const isHeavyReasoning = /^(high|xhigh|max|ultra|persistent)$/i.test(String(session?.reasoning || '').trim())
+  if (session?.status === 'running' && thinkingChars >= 12_000 && (!isHeavyReasoning || idleSec >= 90)) {
+    signals.push(idleSec >= 90
+      ? `单轮思考已达 ${thinkingChars} 字且停滞 ${idleSec} 秒`
+      : `当前单轮思考已达 ${thinkingChars} 字`)
   }
   const m = session?.metrics && typeof session.metrics === 'object' ? session.metrics : null
   const metricsSummary = m ? {
@@ -2595,6 +2625,8 @@ export async function continueSupplierAgent({
   prompt,
   maxTurns,
   disableTools = false,
+  reasoning,
+  preferLowReasoning = false,
   timeoutMs = DEFAULT_AGENT_TIMEOUT_MS,
   idleTimeoutMs = DEFAULT_AGENT_IDLE_TIMEOUT_MS,
   softWrapReserveMs,
@@ -2618,10 +2650,14 @@ export async function continueSupplierAgent({
   appendUserMessageToProtocol(session.protocol, session.protocolMessages, text)
   session.lastError = ''
   session.advisorRequest = null
+  const turnReasoning = reasoning !== undefined
+    ? String(reasoning || '')
+    : (preferLowReasoning ? pickSummaryReasoning(session.reasoning, session.provider?.reasoningEfforts) : undefined)
   const controller = new AbortController()
   const promise = executeLoop(session, {
     maxTurns,
     disableTools,
+    ...(turnReasoning !== undefined ? { reasoning: turnReasoning } : {}),
     timeoutMs,
     idleTimeoutMs,
     softWrapReserveMs,

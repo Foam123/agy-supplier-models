@@ -812,4 +812,138 @@ describe('mcp.mjs stdio MCP server end-to-end (v1.5.0)', () => {
       fs.rmSync(tmp, { recursive: true, force: true })
     }
   })
+
+  it('suppresses false thinking-length signals on active high-reasoning workers, downgrades reasoning on async requestSummary, and preserves original reasoning on continue', async () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-mcp-lowsum-'))
+    const ws = path.join(tmp, 'ws')
+    const sessionsDir = path.join(tmp, 'sessions')
+    const cfgPath = path.join(tmp, 'local.json')
+    const healthPath = path.join(tmp, 'health.json')
+    fs.mkdirSync(ws, { recursive: true })
+
+    let pendingSlowRes = null
+    const seenEfforts = { initial: null, summary: null, resumed: null }
+    const server = http.createServer((req, res) => {
+      let body = ''
+      req.on('data', c => { body += c })
+      req.on('end', () => {
+        const payload = JSON.parse(body || '{}')
+        const users = (payload.messages || []).filter(m => m.role === 'user').map(m => String(m.content || ''))
+        const lastUser = users[users.length - 1] || ''
+        res.writeHead(200, { 'Content-Type': 'text/event-stream' })
+        if (lastUser.includes('阶段性总结')) {
+          seenEfforts.summary = payload.reasoning_effort || null
+          res.write(`data: ${JSON.stringify({ choices: [{ delta: { content: '快速降档总结完成。' }, finish_reason: null }] })}\n\n`)
+          res.write(`data: ${JSON.stringify({ choices: [{ delta: {}, finish_reason: 'stop' }] })}\n\n`)
+          res.end('data: [DONE]\n\n')
+          return
+        }
+        if (lastUser.includes('继续深挖')) {
+          seenEfforts.resumed = payload.reasoning_effort || null
+          res.write(`data: ${JSON.stringify({ choices: [{ delta: { content: '按原高推理档位续跑完成。' }, finish_reason: null }] })}\n\n`)
+          res.write(`data: ${JSON.stringify({ choices: [{ delta: {}, finish_reason: 'stop' }] })}\n\n`)
+          res.end('data: [DONE]\n\n')
+          return
+        }
+        seenEfforts.initial = payload.reasoning_effort || null
+        pendingSlowRes = res
+        // Stream 13k thinking chars while staying active (low idleSec)
+        res.write(`data: ${JSON.stringify({ choices: [{ delta: { reasoning_content: '深度核查中...'.repeat(1800) }, finish_reason: null }] })}\n\n`)
+        res.flushHeaders?.()
+      })
+    })
+    await new Promise(resolve => server.listen(0, '127.0.0.1', resolve))
+    const { port } = server.address()
+
+    fs.writeFileSync(cfgPath, JSON.stringify({
+      providers: [{
+        id: 'mock',
+        name: 'Mock',
+        protocol: 'openai',
+        baseUrl: `http://127.0.0.1:${port}/v1`,
+        apiKey: 'sk-lowsum',
+        models: ['deepseek-v4-flash'],
+        modelMeta: {
+          'deepseek-v4-flash': { reasoningEfforts: ['minimal', 'low', 'medium', 'high', 'max'] },
+        },
+      }],
+    }))
+
+    const client = createMcpClient({
+      AGY_SUPPLIER_LOCAL_STORE: cfgPath,
+      AGY_SUPPLIER_SHARED_STORE: path.join(tmp, 'missing-shared.json'),
+      AGY_SUPPLIER_HEALTH_STORE: healthPath,
+      AGY_SUPPLIER_SESSIONS_DIR: sessionsDir,
+      AGY_SUPPLIER_MIX_STORE: path.join(tmp, 'mix.json'),
+    })
+
+    try {
+      await client.request('initialize', { protocolVersion: '2024-11-05' })
+      const startResp = await client.request('tools/call', {
+        name: 'supplier_agent_start',
+        arguments: {
+          ref: 'mock::deepseek-v4-flash',
+          task: '深度只读审查后端',
+          cwd: ws,
+          mode: 'read_only',
+          reasoning: 'high',
+          mcpServers: [],
+        },
+      })
+      const sid = JSON.parse(startResp.result.content[0].text).sessionId
+      await new Promise(r => setTimeout(r, 250))
+
+      const stResp = await client.request('tools/call', {
+        name: 'supplier_agent_status',
+        arguments: { sessionId: sid },
+      })
+      const st = JSON.parse(stResp.result.content[0].text)
+      assert.equal(st.status, 'running')
+      assert.ok((st.thinkingChars || 0) >= 12000)
+      assert.ok(!(st.diagnostics?.signals || []).some(s => s.includes('思考')), 'active high-reasoning worker should not emit false thinking alarm')
+
+      const waitSlice = await client.request('tools/call', {
+        name: 'supplier_agent_wait',
+        arguments: { sessionIds: [sid], waitAll: true, timeoutMs: 1000 },
+      })
+      const waitData = JSON.parse(waitSlice.result.content[0].text)
+      assert.equal(waitData.timedOut, true)
+      assert.ok((waitData.results[0].live?.thinkingChars || 0) >= 12000)
+      assert.ok(!(waitData.results[0].signals || []).some(s => s.includes('思考')))
+      assert.match(waitData.nextAction || '', /勿半路打断健康工人/)
+
+      // Async requestSummary should return immediately and run at downgraded 'low' effort
+      const cancelAsyncResp = await client.request('tools/call', {
+        name: 'supplier_agent_cancel',
+        arguments: { sessionId: sid, requestSummary: true, async: true },
+      })
+      const cancelAsync = JSON.parse(cancelAsyncResp.result.content[0].text)
+      assert.equal(cancelAsync.stoppedAndSummarizing, true)
+      assert.equal(cancelAsync.async, true)
+
+      const sumWaitResp = await client.request('tools/call', {
+        name: 'supplier_agent_wait',
+        arguments: { sessionIds: [sid], waitAll: true, timeoutMs: 5000 },
+      })
+      const sumWait = JSON.parse(sumWaitResp.result.content[0].text)
+      assert.equal(sumWait.results[0].status, 'completed')
+      assert.match(sumWait.results[0].answer, /快速降档总结完成/)
+
+      // Continuing afterwards must preserve original 'high' reasoning
+      const contResp = await client.request('tools/call', {
+        name: 'supplier_agent_continue',
+        arguments: { sessionId: sid, prompt: '继续深挖剩余文件' },
+      })
+      const contData = JSON.parse(contResp.result.content[0].text)
+      assert.equal(contData.status, 'completed')
+      assert.equal(seenEfforts.initial, 'high')
+      assert.equal(seenEfforts.summary, 'low')
+      assert.equal(seenEfforts.resumed, 'high')
+    } finally {
+      try { pendingSlowRes?.end() } catch {}
+      await client.close()
+      server.close()
+      fs.rmSync(tmp, { recursive: true, force: true })
+    }
+  })
 })
