@@ -8,10 +8,15 @@ import {
   buildLengthContinuePrompt,
   cancelSupplierAgent,
   clearMemorySessionsForTest,
+  compactSessionForArchive,
   continueSupplierAgent,
+  getAgentSession,
   isLocalBudgetTimeoutError,
+  listAgentSessions,
+  pruneStaleLiveAskFiles,
   pruneStaleSessionFiles,
   runSupplierAgent,
+  saveLiveAskRecord,
   startSupplierAgent,
   stitchContinuationText,
   waitSupplierAgents,
@@ -413,6 +418,158 @@ describe('v1.8.5 worker timeout, wrap-up, continuation, health clamp, and storag
       assert.match(keptTools[20].summary, /已省略中间 30 条/)
       assert.equal(keptTools[21].summary, 'step-50')
       assert.equal(keptTools[120].summary, 'step-149')
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true })
+    }
+  })
+
+  it('writes streaming live updates to tiny .live.json overlay, compacts archived sessions, and prunes stale live-asks (v1.8.9)', async () => {
+    clearMemorySessionsForTest()
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-v189-'))
+    const sessionsDir = path.join(tmp, 'sessions')
+    const liveAsksDir = path.join(tmp, 'live-asks')
+    try {
+      // 1. Live overlay: main session stays untouched during streaming; cross-process readers see fresh .live.json; cleaned on completion
+      fs.mkdirSync(sessionsDir, { recursive: true })
+      const fakeId = 'sa_live_overlay_1'
+      const mainFile = path.join(sessionsDir, `${fakeId}.json`)
+      const liveFile = path.join(sessionsDir, `${fakeId}.live.json`)
+      const t0 = Date.now() - 5000
+      fs.writeFileSync(mainFile, JSON.stringify({
+        id: fakeId,
+        ref: 'm1::fast',
+        protocol: 'openai',
+        cwd: tmp,
+        mode: 'read_only',
+        status: 'running',
+        ownerPid: process.pid,
+        currentTurn: 1,
+        maxTurns: 30,
+        lastTool: '',
+        live: { turn: 1, phase: 'connecting', thinking: '', text: '', updatedAt: t0 },
+        protocolMessages: [{ role: 'user', content: 'hi' }],
+        toolTrace: [],
+        createdAt: t0,
+        updatedAt: t0,
+      }), 'utf8')
+      // Prime summary & detail caches from main file first
+      const listBefore = listAgentSessions({ sessionsDir })
+      assert.equal(listBefore.length, 1)
+      assert.equal(listBefore[0].livePhase, '请求模型…')
+      const detBefore = getAgentSession(fakeId, { sessionsDir })
+      assert.equal(detBefore.live.phase, 'connecting')
+
+      // Now write only the tiny .live.json overlay (simulating streaming chunks without touching main file)
+      const t1 = Date.now()
+      fs.writeFileSync(liveFile, JSON.stringify({
+        id: fakeId,
+        status: 'running',
+        ownerPid: process.pid,
+        currentTurn: 2,
+        maxTurns: 30,
+        lastTool: 'read_file',
+        live: { turn: 2, phase: 'thinking', thinking: '分析架构中...', text: '', updatedAt: t1 },
+        toolCalls: 3,
+        updatedAt: t1,
+      }), 'utf8')
+
+      const listAfter = listAgentSessions({ sessionsDir })
+      assert.equal(listAfter.length, 1, '.live.json must not be listed as a separate session')
+      assert.equal(listAfter[0].currentTurn, 2)
+      assert.equal(listAfter[0].lastTool, 'read_file')
+      assert.equal(listAfter[0].toolCalls, 3)
+      assert.match(listAfter[0].livePhase, /思考中/)
+
+      const detAfter = getAgentSession(fakeId, { sessionsDir })
+      assert.equal(detAfter.currentTurn, 2)
+      assert.equal(detAfter.live.thinking, '分析架构中...')
+
+      // Orphan .live.json cleanup via pruneStaleSessionFiles
+      fs.writeFileSync(path.join(sessionsDir, 'sa_gone.live.json'), JSON.stringify({ id: 'sa_gone' }), 'utf8')
+      const gcLive = pruneStaleSessionFiles(sessionsDir, { preserveId: fakeId })
+      assert.ok(gcLive >= 1)
+      assert.equal(fs.existsSync(path.join(sessionsDir, 'sa_gone.live.json')), false)
+      assert.equal(fs.existsSync(liveFile), true)
+
+      // End-to-end streaming run removes .live.json once completed
+      mode = 'active_sliding'
+      reqCount = 0
+      const providers = [{ id: 'm1', name: 'Mock', protocol: 'openai', baseUrl, apiKey: 'k', models: ['fast'] }]
+      const runRes = await runSupplierAgent({
+        ref: 'm1::fast',
+        task: 'stream check',
+        cwd: tmp,
+        timeoutMs: 5000,
+        idleTimeoutMs: 2000,
+        providers,
+        sessionsDir,
+        healthStore: path.join(tmp, 'health.json'),
+        auditLog: path.join(tmp, 'audit.jsonl'),
+      })
+      assert.equal(runRes.status, 'completed')
+      assert.equal(fs.existsSync(path.join(sessionsDir, `${runRes.sessionId}.live.json`)), false)
+
+      // 2. Archive compaction shrinks finished sessions without mutating running/waiting_advisor records
+      const hugeProtocolMessages = [{ role: 'user', content: 'audit repo' }]
+      for (let i = 0; i < 20; i++) {
+        hugeProtocolMessages.push({ role: 'assistant', content: `step ${i}` })
+        hugeProtocolMessages.push({ role: 'tool', tool_call_id: `c_${i}`, content: `TOOL_OUT_${i}_` + 'Z'.repeat(12_000) })
+      }
+      const hugeTurnReasonings = Array.from({ length: 12 }, (_, i) => `REASON_${i}_` + 'R'.repeat(6000))
+      const hugeToolTrace = Array.from({ length: 15 }, (_, i) => ({
+        turn: i + 1,
+        tool: 'write_file',
+        args: { path: `src/f${i}.js`, content: 'C'.repeat(4000) },
+        ok: true,
+        ms: 12,
+        summary: `wrote f${i}`,
+      }))
+      const bigRecord = {
+        id: 'sa_big_archive',
+        protocol: 'openai',
+        status: 'completed',
+        protocolMessages: hugeProtocolMessages,
+        turnReasonings: hugeTurnReasonings,
+        toolTrace: hugeToolTrace,
+      }
+      const beforeBytes = JSON.stringify(bigRecord).length
+      const archived = compactSessionForArchive(bigRecord)
+      const afterBytes = JSON.stringify(archived).length
+      assert.ok(afterBytes < beforeBytes * 0.45, `expected major archive shrink: ${beforeBytes} -> ${afterBytes}`)
+      assert.equal(archived.toolTrace.length, 15, 'all toolTrace entries preserved')
+      assert.ok(archived.turnReasonings[0].length <= 220, 'old turn reasoning compacted')
+      assert.ok(archived.turnReasonings[11].length <= 2500 && archived.turnReasonings[11].length > 500, 'recent reasoning kept longer')
+      assert.ok(archived.protocolMessages.at(-1).content.length > 10_000, 'recent tool output preserved intact')
+      // Original in-memory record must not be mutated
+      assert.equal(bigRecord.turnReasonings[0].length, 'REASON_0_'.length + 6000)
+      // waiting_advisor must NOT be compacted
+      const waitingRecord = { ...bigRecord, status: 'waiting_advisor' }
+      assert.equal(compactSessionForArchive(waitingRecord), waitingRecord)
+
+      // 3. pruneStaleLiveAskFiles removes aged records and stray .tmp while keeping active running asks
+      fs.mkdirSync(liveAsksDir, { recursive: true })
+      const now = Date.now()
+      const oldAsk = path.join(liveAsksDir, 'tw_rev_old.json')
+      fs.writeFileSync(oldAsk, JSON.stringify({ id: 'tw_rev_old', status: 'completed', updatedAt: now - 5 * 86_400_000 }), 'utf8')
+      const oldTime = new Date(now - 5 * 86_400_000)
+      fs.utimesSync(oldAsk, oldTime, oldTime)
+
+      const zombieAsk = path.join(liveAsksDir, 'ask_zombie.json')
+      fs.writeFileSync(zombieAsk, JSON.stringify({ id: 'ask_zombie', status: 'running', ownerPid: 9999999, updatedAt: now - 5 * 86_400_000 }), 'utf8')
+      fs.utimesSync(zombieAsk, oldTime, oldTime)
+
+      const strayTmp = path.join(liveAsksDir, 'ask_stray.json.123.tmp')
+      fs.writeFileSync(strayTmp, '{}', 'utf8')
+      const tmpTime = new Date(now - 10 * 60_000)
+      fs.utimesSync(strayTmp, tmpTime, tmpTime)
+
+      saveLiveAskRecord({ id: 'ask_fresh', status: 'running', updatedAt: now }, liveAsksDir)
+      const askDeleted = pruneStaleLiveAskFiles(liveAsksDir, { now })
+      assert.equal(askDeleted >= 2 || !fs.existsSync(oldAsk), true)
+      assert.equal(fs.existsSync(oldAsk), false)
+      assert.equal(fs.existsSync(zombieAsk), false)
+      assert.equal(fs.existsSync(strayTmp), false)
+      assert.equal(fs.existsSync(path.join(liveAsksDir, 'ask_fresh.json')), true)
     } finally {
       fs.rmSync(tmp, { recursive: true, force: true })
     }

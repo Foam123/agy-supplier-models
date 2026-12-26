@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto'
 import { readdirSync, readFileSync, realpathSync, watch } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { cancelSupplierAgent, getAgentSession, getRunningTaskCount, listAgentSessions, mergeSupplierAgentWorktree, pruneStaleSessionFiles } from './agent.mjs'
+import { cancelSupplierAgent, getAgentSession, getRunningTaskCount, listAgentSessions, mergeSupplierAgentWorktree, pruneStaleLiveAskFiles, pruneStaleSessionFiles } from './agent.mjs'
 import { loadHealthStore, pruneOrphanHealthEntries, resetHealth } from './health.mjs'
 import { pruneOrphanUiState } from './history_store.mjs'
 import { createSupplierInjector } from './injector.mjs'
@@ -934,6 +934,7 @@ if (isMain) {
   syncExecutorRuleFile(loadMixConfig())
   try {
     pruneStaleSessionFiles()
+    pruneStaleLiveAskFiles()
     const startupProviders = loadCatalog()
     if (startupProviders.length > 0) {
       pruneOrphanHealthEntries(startupProviders)

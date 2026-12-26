@@ -112,6 +112,136 @@ export function isRecoverableStreamDrop(errorText) {
 
 const ZOMBIE_RUNNING_STALE_MS = 10 * 60_000
 const MAX_LIVE_ASKS = 20
+const MAX_LIVE_ASK_AGE_MS = 3 * 86_400_000
+const STRAY_TMP_MAX_AGE_MS = 5 * 60_000
+
+const ARCHIVABLE_SESSION_STATUSES = new Set(['completed', 'max_turns', 'cancelled', 'error', 'interrupted'])
+const ARCHIVE_PROTOCOL_MAX_CHARS = 120_000
+const ARCHIVE_PROTOCOL_KEEP_RECENT = 8
+const ARCHIVE_PROTOCOL_STALE_CHARS = 450
+const ARCHIVE_REASONING_KEEP_TURNS = 6
+const ARCHIVE_REASONING_RECENT_CHARS = 2500
+const ARCHIVE_REASONING_OLD_CHARS = 220
+const ARCHIVE_TOOL_ARG_CHARS = 400
+const ARCHIVE_TOOL_ARG_FIELD_CHARS = 160
+const ARCHIVE_TOOL_SUMMARY_CHARS = 300
+
+function liveStateFilePath(sessionsDir, sessionId) {
+  const clean = String(sessionId || '').trim()
+  if (!/^[a-zA-Z0-9_-]{3,80}$/.test(clean)) return null
+  return path.join(sessionsDir, `${clean}.live.json`)
+}
+
+function clearLiveStateFile(sessionsDir, sessionId) {
+  const liveFile = liveStateFilePath(sessionsDir, sessionId)
+  if (liveFile && existsSync(liveFile)) {
+    try { unlinkSync(liveFile) } catch {}
+  }
+}
+
+function readLiveStateOverlay(sessionId, sessionsDir) {
+  const liveFile = liveStateFilePath(sessionsDir, sessionId)
+  if (!liveFile || !existsSync(liveFile)) return null
+  try {
+    const parsed = JSON.parse(readFileSync(liveFile, 'utf8'))
+    return parsed && typeof parsed === 'object' && parsed.id === sessionId ? parsed : null
+  } catch {
+    return null
+  }
+}
+
+function mergeLiveStateOverlay(raw, overlay) {
+  if (!raw || raw.status !== 'running' || !overlay || overlay.id !== raw.id) return raw
+  const rawTs = Number(raw.updatedAt) || 0
+  const liveTs = Number(overlay.updatedAt) || 0
+  if (liveTs < rawTs) return raw
+  return {
+    ...raw,
+    ...(overlay.ownerPid ? { ownerPid: overlay.ownerPid } : {}),
+    currentTurn: overlay.currentTurn ?? raw.currentTurn,
+    maxTurns: overlay.maxTurns ?? raw.maxTurns,
+    lastTool: typeof overlay.lastTool === 'string' ? overlay.lastTool : raw.lastTool,
+    live: overlay.live !== undefined ? overlay.live : raw.live,
+    ...(overlay.metrics && typeof overlay.metrics === 'object' ? { metrics: overlay.metrics } : {}),
+    updatedAt: liveTs,
+  }
+}
+
+function clipArchiveText(text, maxChars) {
+  const s = String(text || '')
+  if (s.length <= maxChars) return s
+  const marker = `…[已精简存档，原长 ${s.length} 字]`
+  return marker.length >= maxChars ? marker.slice(0, maxChars) : s.slice(0, maxChars - marker.length) + marker
+}
+
+function compactArchiveToolArgs(args) {
+  if (args === null || args === undefined) return args
+  if (typeof args === 'string') return clipArchiveText(args, ARCHIVE_TOOL_ARG_CHARS)
+  if (typeof args !== 'object') return args
+  let raw = ''
+  try { raw = JSON.stringify(args) } catch { return {} }
+  if (raw.length <= ARCHIVE_TOOL_ARG_CHARS) return args
+  if (Array.isArray(args)) {
+    return { _truncated: clipArchiveText(raw, ARCHIVE_TOOL_ARG_CHARS) }
+  }
+  const out = {}
+  for (const [k, v] of Object.entries(args)) {
+    if (typeof v === 'string' && v.length > ARCHIVE_TOOL_ARG_FIELD_CHARS) {
+      out[k] = clipArchiveText(v, ARCHIVE_TOOL_ARG_FIELD_CHARS)
+    } else if (v && typeof v === 'object') {
+      const s = JSON.stringify(v)
+      out[k] = s.length > ARCHIVE_TOOL_ARG_FIELD_CHARS ? clipArchiveText(s, ARCHIVE_TOOL_ARG_FIELD_CHARS) : v
+    } else {
+      out[k] = v
+    }
+  }
+  if (JSON.stringify(out).length > ARCHIVE_TOOL_ARG_CHARS * 1.5) {
+    return { _truncated: clipArchiveText(raw, ARCHIVE_TOOL_ARG_CHARS) }
+  }
+  return out
+}
+
+export function compactSessionForArchive(record, {
+  maxProtocolChars = ARCHIVE_PROTOCOL_MAX_CHARS,
+  keepRecentToolOutputs = ARCHIVE_PROTOCOL_KEEP_RECENT,
+  maxStaleToolOutputChars = ARCHIVE_PROTOCOL_STALE_CHARS,
+  keepFullReasoningTurns = ARCHIVE_REASONING_KEEP_TURNS,
+  recentReasoningChars = ARCHIVE_REASONING_RECENT_CHARS,
+  oldReasoningChars = ARCHIVE_REASONING_OLD_CHARS,
+} = {}) {
+  if (!record || typeof record !== 'object' || !ARCHIVABLE_SESSION_STATUSES.has(record.status)) return record
+  const out = { ...record, live: null }
+  if (Array.isArray(record.protocolMessages) && record.protocolMessages.length) {
+    const msgs = structuredClone(record.protocolMessages)
+    compactProtocolToolOutputs(record.protocol, msgs, {
+      maxTotalChars: maxProtocolChars,
+      keepRecent: keepRecentToolOutputs,
+      maxStaleChars: maxStaleToolOutputChars,
+    })
+    out.protocolMessages = msgs
+  }
+  if (Array.isArray(record.turnReasonings) && record.turnReasonings.length) {
+    const cutoff = Math.max(0, record.turnReasonings.length - keepFullReasoningTurns)
+    out.turnReasonings = record.turnReasonings.map((r, i) => {
+      const s = String(r || '')
+      const limit = i >= cutoff ? recentReasoningChars : oldReasoningChars
+      return s.length > limit ? clipArchiveText(s, limit) : s
+    })
+  }
+  if (Array.isArray(record.toolTrace) && record.toolTrace.length) {
+    out.toolTrace = record.toolTrace.map(tr => {
+      if (!tr || typeof tr !== 'object') return tr
+      return {
+        ...tr,
+        args: compactArchiveToolArgs(tr.args),
+        summary: typeof tr.summary === 'string' && tr.summary.length > ARCHIVE_TOOL_SUMMARY_CHARS
+          ? clipArchiveText(tr.summary, ARCHIVE_TOOL_SUMMARY_CHARS)
+          : tr.summary,
+      }
+    })
+  }
+  return out
+}
 
 export function isPidAlive(pid) {
   const n = Number(pid)
@@ -132,13 +262,13 @@ function reconcileZombieRecord(raw, filePath, { now = Date.now() } = {}) {
   const stale = updatedAt > 0 && (now - updatedAt) > ZOMBIE_RUNNING_STALE_MS
   const deadPid = pid > 0 && pid !== process.pid && !isPidAlive(pid)
   if (!deadPid && !stale) return raw
-  const next = {
+  const next = compactSessionForArchive({
     ...raw,
     status: 'interrupted',
     live: null,
     lastError: raw.lastError || (deadPid ? `后台进程 (PID ${pid}) 已退出，任务中断` : '长时间无心跳更新，任务可能已中断'),
     updatedAt: now,
-  }
+  })
   if (filePath) {
     try {
       const tmp = `${filePath}.${process.pid}.${now}.tmp`
@@ -147,6 +277,7 @@ function reconcileZombieRecord(raw, filePath, { now = Date.now() } = {}) {
     } catch {
       try { writeFileSync(filePath, JSON.stringify(next), 'utf8') } catch {}
     }
+    if (raw.id) clearLiveStateFile(path.dirname(filePath), raw.id)
   }
   return next
 }
@@ -242,9 +373,9 @@ export function diffWorkspaceSnapshots(beforeSnap, afterSnap) {
   return { skipped: false, snapshotFailed: false, headChanged, beforeHead, afterHead, changedFiles }
 }
 
-const MAX_SESSIONS = 30
+const MAX_SESSIONS = 80
 const MAX_SESSIONS_TOTAL_BYTES = 25 * 1024 * 1024
-const MAX_SESSION_AGE_MS = 7 * 86_400_000
+const MAX_SESSION_AGE_MS = 14 * 86_400_000
 const MIN_SESSIONS_KEEP = 8
 const SESSION_GC_INTERVAL_MS = 60_000
 const sessions = new Map()
@@ -361,7 +492,7 @@ export function pruneStaleSessionFiles(sessionsDir = defaultSessionsDir(), {
     if (!existsSync(sessionsDir)) return 0
     const allNames = readdirSync(sessionsDir)
     const entries = allNames
-      .filter(f => f.endsWith('.json'))
+      .filter(f => f.endsWith('.json') && !f.endsWith('.live.json'))
       .map(f => {
         const full = path.join(sessionsDir, f)
         const id = f.slice(0, -5)
@@ -390,6 +521,7 @@ export function pruneStaleSessionFiles(sessionsDir = defaultSessionsDir(), {
           deleted++
         } catch {}
         clearCancelFlag(sessionsDir, e.id)
+        clearLiveStateFile(sessionsDir, e.id)
       } else {
         kept.push(e)
         keptIds.add(e.id)
@@ -397,9 +529,37 @@ export function pruneStaleSessionFiles(sessionsDir = defaultSessionsDir(), {
       }
     }
     for (const f of allNames) {
+      const full = path.join(sessionsDir, f)
+      if (f.endsWith('.tmp')) {
+        try {
+          const st = statSync(full)
+          if (now - st.mtimeMs > STRAY_TMP_MAX_AGE_MS) {
+            unlinkSync(full)
+            deleted++
+          }
+        } catch {}
+        continue
+      }
+      if (f.endsWith('.live.json')) {
+        const id = f.slice(0, -10)
+        if (!keptIds.has(id)) {
+          try { unlinkSync(full); deleted++ } catch {}
+          continue
+        }
+        if (!runningTasks.has(id)) {
+          try {
+            const jFile = sessionFilePath(sessionsDir, id)
+            const raw = jFile && existsSync(jFile) ? JSON.parse(readFileSync(jFile, 'utf8')) : null
+            if (!raw || raw.status !== 'running') {
+              unlinkSync(full)
+              deleted++
+            }
+          } catch {}
+        }
+        continue
+      }
       if (!f.endsWith('.cancel')) continue
       const id = f.slice(0, -7)
-      const full = path.join(sessionsDir, f)
       if (!keptIds.has(id)) {
         try { unlinkSync(full); deleted++ } catch {}
         continue
@@ -439,12 +599,42 @@ function mergedFileDiffs(session) {
   return [...map.values()].slice(0, 10)
 }
 
+function persistLiveState(session, sessionsDir = defaultSessionsDir()) {
+  if (!session || session.status !== 'running') return
+  const liveFile = liveStateFilePath(sessionsDir, session.id)
+  if (!liveFile) return
+  try {
+    mkdirSync(sessionsDir, { recursive: true })
+    const overlay = {
+      id: session.id,
+      status: session.status,
+      ownerPid: process.pid,
+      currentTurn: session.currentTurn || 0,
+      maxTurns: session.maxTurns || 30,
+      lastTool: session.lastTool || '',
+      live: session.live || null,
+      ...(session.metrics ? { metrics: session.metrics } : {}),
+      toolCalls: Array.isArray(session.toolTrace) ? session.toolTrace.length : 0,
+      updatedAt: session.updatedAt || Date.now(),
+    }
+    const tmp = `${liveFile}.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 6)}.tmp`
+    const payload = JSON.stringify(overlay)
+    try {
+      writeFileSync(tmp, payload, 'utf8')
+      renameSync(tmp, liveFile)
+    } catch {
+      try { unlinkSync(tmp) } catch {}
+      writeFileSync(liveFile, payload, 'utf8')
+    }
+  } catch {}
+}
+
 function persistSession(session, sessionsDir = defaultSessionsDir()) {
   const file = sessionFilePath(sessionsDir, session.id)
   if (!file) return
   try {
     mkdirSync(sessionsDir, { recursive: true })
-    const data = {
+    const rawData = {
       id: session.id,
       ref: session.ref,
       role: session.role || '',
@@ -485,6 +675,9 @@ function persistSession(session, sessionsDir = defaultSessionsDir()) {
       createdAt: session.createdAt,
       updatedAt: session.updatedAt,
     }
+    const data = ARCHIVABLE_SESSION_STATUSES.has(session.status)
+      ? compactSessionForArchive(rawData)
+      : rawData
     const tmp = `${file}.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 6)}.tmp`
     const payload = JSON.stringify(data)
     try {
@@ -493,6 +686,9 @@ function persistSession(session, sessionsDir = defaultSessionsDir()) {
     } catch {
       try { unlinkSync(tmp) } catch {}
       writeFileSync(file, payload, 'utf8')
+    }
+    if (session.status !== 'running') {
+      clearLiveStateFile(sessionsDir, session.id)
     }
     const now = Date.now()
     const lastGc = lastSessionGcAt.get(sessionsDir) || 0
@@ -509,7 +705,10 @@ function loadRawPersistedSession(sessionId, sessionsDir = defaultSessionsDir()) 
   try {
     const raw = JSON.parse(readFileSync(file, 'utf8'))
     if (!raw || typeof raw !== 'object') return null
-    return reconcileZombieRecord(raw, file)
+    const merged = raw.status === 'running'
+      ? mergeLiveStateOverlay(raw, readLiveStateOverlay(raw.id || sessionId, sessionsDir))
+      : raw
+    return reconcileZombieRecord(merged, file)
   } catch {
     return null
   }
@@ -1182,19 +1381,28 @@ async function executeLoop(session, {
     persistSession(session, sessionsDir)
     emitActivity(true)
   }
+  // High-frequency streaming / tool-slot updates only write the tiny .live.json sidecar instead of rewriting megabyte session files.
+  const flushLiveOverlay = () => {
+    if (livePersistTimer) {
+      clearTimeout(livePersistTimer)
+      livePersistTimer = null
+    }
+    session.updatedAt = Date.now()
+    if (session.live) session.live.updatedAt = session.updatedAt
+    persistLiveState(session, sessionsDir)
+    emitActivity(true)
+  }
   const scheduleLivePersist = () => {
     emitActivity()
     if (livePersistTimer) return
-    const msgCount = Array.isArray(session.protocolMessages) ? session.protocolMessages.length : 0
-    const persistDelayMs = msgCount >= 300 ? 2500 : (msgCount >= 80 ? 1500 : 600)
     livePersistTimer = setTimeout(() => {
       livePersistTimer = null
       if (session.status !== 'running') return
       session.updatedAt = Date.now()
       if (session.live) session.live.updatedAt = session.updatedAt
-      persistSession(session, sessionsDir)
+      persistLiveState(session, sessionsDir)
       emitActivity()
-    }, persistDelayMs)
+    }, 450)
     livePersistTimer.unref?.()
   }
 
@@ -1217,7 +1425,7 @@ async function executeLoop(session, {
         activeSlot.ms = 0
         activeSlot.summary = '参数JSON无效'
         activeSlot.outputPreview = output.slice(0, 600)
-        flushLivePersist()
+        flushLiveOverlay()
       }
       return {
         entry: { turn, tool: tc.name, args: tc.arguments, ok: false, ms: 0, summary: '参数JSON无效' },
@@ -1375,7 +1583,7 @@ async function executeLoop(session, {
       activeSlot.ms = elapsedMs
       activeSlot.summary = result.summary || ''
       activeSlot.outputPreview = String(result.output || '').slice(0, 800)
-      flushLivePersist()
+      flushLiveOverlay()
     }
     return {
       entry: {
@@ -1412,7 +1620,7 @@ async function executeLoop(session, {
         startedAt,
         updatedAt: Date.now(),
       }
-      flushLivePersist()
+      flushLiveOverlay()
       if (turn > 1) {
         const ctxWin = inferContextWindow(session.provider, session.provider?.model, loadMixConfig().contextWindows)
         compactProtocolToolOutputs(session.protocol, session.protocolMessages, computeCompactionBudget(ctxWin))
@@ -1617,7 +1825,7 @@ async function executeLoop(session, {
         updatedAt: Date.now(),
       }
       session.lastTool = res.toolCalls[0]?.name || session.lastTool
-      flushLivePersist()
+      flushLiveOverlay()
 
       const canParallelReadOnly = res.toolCalls.length > 1 && res.toolCalls.every(tc => READ_ONLY_TOOLS.has(tc.name))
       const outcomes = canParallelReadOnly
@@ -1712,7 +1920,7 @@ async function executeLoop(session, {
           startedAt,
           updatedAt: Date.now(),
         }
-        flushLivePersist()
+        flushLiveOverlay()
         const wrapLimitDesc = loopStopReason || `已达到最大工具轮次上限 (${turnLimit})`
         beginModelCall()
         const wrapRes = await streamTurnWithTools({
@@ -2867,10 +3075,15 @@ export function getAgentSession(sessionId, { sessionsDir = defaultSessionsDir(),
   let mem = sessions.get(id)
   if (mem && !runningTasks.has(id)) {
     const file = sessionFilePath(sessionsDir, id)
+    const liveFile = liveStateFilePath(sessionsDir, id)
     if (file && existsSync(file)) {
       try {
         const st = statSync(file)
-        if (st.mtimeMs > (Number(mem.updatedAt) || 0) + 5) {
+        let latestMtime = st.mtimeMs
+        if (liveFile && existsSync(liveFile)) {
+          try { latestMtime = Math.max(latestMtime, statSync(liveFile).mtimeMs) } catch {}
+        }
+        if (latestMtime > (Number(mem.updatedAt) || 0) + 5) {
           const fresh = loadRawPersistedSession(id, sessionsDir)
           if (fresh && (Number(fresh.updatedAt) || 0) > (Number(mem.updatedAt) || 0)) {
             sessions.delete(id)
@@ -2918,17 +3131,58 @@ export function getAgentSession(sessionId, { sessionsDir = defaultSessionsDir(),
     }
   }
   const file = sessionFilePath(sessionsDir, id)
+  const liveFile = liveStateFilePath(sessionsDir, id)
   let fileStat = null
+  let liveStat = null
   if (file && existsSync(file)) {
     try {
       fileStat = statSync(file)
+      if (liveFile && existsSync(liveFile)) {
+        try { liveStat = statSync(liveFile) } catch {}
+      }
+      const liveMtimeMs = liveStat?.mtimeMs || 0
+      const liveSize = liveStat?.size || 0
       const cacheKey = `${file}|${includeConversation ? 1 : 0}|${maxConversationItems || 0}`
       const cached = sessionDetailCache.get(cacheKey)
-      if (cached && cached.mtimeMs === fileStat.mtimeMs && cached.size === fileStat.size && cached.value?.status !== 'running') {
-        return cached.value
-      }
-      if (cached && cached.mtimeMs === fileStat.mtimeMs && cached.size === fileStat.size && cached.value?.status === 'running' && (Date.now() - cached.checkedAt) < 1200) {
-        return cached.value
+      if (cached && cached.mtimeMs === fileStat.mtimeMs && cached.size === fileStat.size) {
+        if (cached.value?.status !== 'running') {
+          return cached.value
+        }
+        if (cached.liveMtimeMs === liveMtimeMs && cached.liveSize === liveSize && (Date.now() - cached.checkedAt) < 1200) {
+          return cached.value
+        }
+        if (liveStat) {
+          const overlay = readLiveStateOverlay(id, sessionsDir)
+          if (overlay && (Number(overlay.updatedAt) || 0) >= (Number(cached.value.updatedAt) || 0)) {
+            const ownerPid = Number(overlay.ownerPid ?? cached.ownerPid) || 0
+            const isZombie = !runningTasks.has(id) && (
+              (ownerPid > 0 && ownerPid !== process.pid && !isPidAlive(ownerPid))
+              || (overlay.updatedAt > 0 && (Date.now() - overlay.updatedAt) > ZOMBIE_RUNNING_STALE_MS)
+            )
+            if (!isZombie) {
+              const patched = {
+                ...cached.value,
+                currentTurn: overlay.currentTurn ?? cached.value.currentTurn,
+                maxTurns: overlay.maxTurns ?? cached.value.maxTurns,
+                lastTool: typeof overlay.lastTool === 'string' ? overlay.lastTool : cached.value.lastTool,
+                live: overlay.live && typeof overlay.live === 'object' ? overlay.live : cached.value.live,
+                ...(overlay.metrics && typeof overlay.metrics === 'object' ? { metrics: overlay.metrics } : {}),
+                turnsCompleted: Number.isFinite(Number(overlay.toolCalls)) ? Number(overlay.toolCalls) : cached.value.turnsCompleted,
+                updatedAt: overlay.updatedAt,
+              }
+              sessionDetailCache.set(cacheKey, {
+                mtimeMs: fileStat.mtimeMs,
+                size: fileStat.size,
+                liveMtimeMs,
+                liveSize,
+                ownerPid,
+                checkedAt: Date.now(),
+                value: patched,
+              })
+              return patched
+            }
+          }
+        }
       }
     } catch {}
   }
@@ -2971,7 +3225,15 @@ export function getAgentSession(sessionId, { sessionsDir = defaultSessionsDir(),
   }
   if (file && fileStat) {
     const cacheKey = `${file}|${includeConversation ? 1 : 0}|${maxConversationItems || 0}`
-    sessionDetailCache.set(cacheKey, { mtimeMs: fileStat.mtimeMs, size: fileStat.size, checkedAt: Date.now(), value: result })
+    sessionDetailCache.set(cacheKey, {
+      mtimeMs: fileStat.mtimeMs,
+      size: fileStat.size,
+      liveMtimeMs: liveStat?.mtimeMs || 0,
+      liveSize: liveStat?.size || 0,
+      ownerPid: Number(raw.ownerPid) || 0,
+      checkedAt: Date.now(),
+      value: result,
+    })
     if (sessionDetailCache.size > 48) {
       const oldest = sessionDetailCache.keys().next().value
       if (oldest) sessionDetailCache.delete(oldest)
@@ -3024,18 +3286,68 @@ export function listAgentSessions({ limit = 20, sessionsDir = defaultSessionsDir
   const activeFiles = new Set()
   if (existsSync(sessionsDir)) {
     for (const f of readdirSync(sessionsDir)) {
-      if (!f.endsWith('.json')) continue
+      if (!f.endsWith('.json') || f.endsWith('.live.json')) continue
       const full = path.join(sessionsDir, f)
       activeFiles.add(full)
       try {
         const st = statSync(full)
+        const idFromName = f.slice(0, -5)
+        const liveFile = liveStateFilePath(sessionsDir, idFromName)
+        let liveStat = null
+        if (liveFile && existsSync(liveFile)) {
+          try { liveStat = statSync(liveFile) } catch {}
+        }
+        const liveMtimeMs = liveStat?.mtimeMs || 0
+        const liveSize = liveStat?.size || 0
         const cached = sessionSummaryCache.get(full)
-        if (cached && cached.mtimeMs === st.mtimeMs && cached.size === st.size && cached.summary.status !== 'running') {
-          map.set(cached.summary.sessionId, cached.summary)
-          continue
+        if (cached && cached.mtimeMs === st.mtimeMs && cached.size === st.size) {
+          if (cached.summary.status !== 'running') {
+            map.set(cached.summary.sessionId, cached.summary)
+            continue
+          }
+          if (cached.liveMtimeMs === liveMtimeMs && cached.liveSize === liveSize && (Date.now() - (cached.checkedAt || 0)) < 1200) {
+            map.set(cached.summary.sessionId, cached.summary)
+            continue
+          }
+          if (liveStat) {
+            const overlay = readLiveStateOverlay(idFromName, sessionsDir)
+            if (overlay && (Number(overlay.updatedAt) || 0) >= (Number(cached.summary.updatedAt) || 0)) {
+              const ownerPid = Number(overlay.ownerPid ?? cached.ownerPid) || 0
+              const isZombie = !runningTasks.has(idFromName) && (
+                (ownerPid > 0 && ownerPid !== process.pid && !isPidAlive(ownerPid))
+                || (overlay.updatedAt > 0 && (Date.now() - overlay.updatedAt) > ZOMBIE_RUNNING_STALE_MS)
+              )
+              if (!isZombie) {
+                const nextSummary = {
+                  ...cached.summary,
+                  currentTurn: overlay.currentTurn ?? cached.summary.currentTurn,
+                  maxTurns: overlay.maxTurns ?? cached.summary.maxTurns,
+                  lastTool: typeof overlay.lastTool === 'string' ? overlay.lastTool : cached.summary.lastTool,
+                  livePhase: summarizeLivePhase(overlay.live),
+                  ...(overlay.metrics && typeof overlay.metrics === 'object' ? { metrics: overlay.metrics } : {}),
+                  toolCalls: Number.isFinite(Number(overlay.toolCalls)) ? Number(overlay.toolCalls) : cached.summary.toolCalls,
+                  updatedAt: overlay.updatedAt,
+                }
+                sessionSummaryCache.set(full, {
+                  mtimeMs: st.mtimeMs,
+                  size: st.size,
+                  liveMtimeMs,
+                  liveSize,
+                  ownerPid,
+                  checkedAt: Date.now(),
+                  summary: nextSummary,
+                })
+                map.set(nextSummary.sessionId, nextSummary)
+                continue
+              }
+            }
+          }
         }
         const parsed = JSON.parse(readFileSync(full, 'utf8'))
-        const raw = reconcileZombieRecord(parsed, full)
+        const merged = parsed?.status === 'running'
+          ? mergeLiveStateOverlay(parsed, liveStat ? readLiveStateOverlay(parsed.id || idFromName, sessionsDir) : null)
+          : parsed
+        const raw = reconcileZombieRecord(merged, full)
         if (raw?.id) {
           const summary = {
             sessionId: raw.id,
@@ -3070,7 +3382,15 @@ export function listAgentSessions({ limit = 20, sessionsDir = defaultSessionsDir
             createdAt: Number(raw.createdAt) || 0,
             updatedAt: Number(raw.updatedAt) || 0,
           }
-          sessionSummaryCache.set(full, { mtimeMs: st.mtimeMs, size: st.size, summary })
+          sessionSummaryCache.set(full, {
+            mtimeMs: st.mtimeMs,
+            size: st.size,
+            liveMtimeMs,
+            liveSize,
+            ownerPid: Number(raw.ownerPid) || 0,
+            checkedAt: Date.now(),
+            summary,
+          })
           map.set(raw.id, summary)
         }
       } catch {}
@@ -3122,6 +3442,65 @@ export function listAgentSessions({ limit = 20, sessionsDir = defaultSessionsDir
     .slice(0, Math.max(1, limit))
 }
 
+export function pruneStaleLiveAskFiles(liveAsksDir = defaultLiveAsksDir(), {
+  maxEntries = MAX_LIVE_ASKS,
+  maxAgeMs = MAX_LIVE_ASK_AGE_MS,
+  preserveId = '',
+  now = Date.now(),
+} = {}) {
+  let deleted = 0
+  try {
+    if (!liveAsksDir || !existsSync(liveAsksDir)) return 0
+    const allNames = readdirSync(liveAsksDir)
+    for (const f of allNames) {
+      if (!f.endsWith('.tmp')) continue
+      const full = path.join(liveAsksDir, f)
+      try {
+        const st = statSync(full)
+        if (now - st.mtimeMs > STRAY_TMP_MAX_AGE_MS) {
+          unlinkSync(full)
+          deleted++
+        }
+      } catch {}
+    }
+    const entries = allNames
+      .filter(f => f.endsWith('.json'))
+      .map(f => {
+        const full = path.join(liveAsksDir, f)
+        const id = f.slice(0, -5)
+        try { return { full, id, mtime: statSync(full).mtimeMs } } catch { return { full, id, mtime: 0 } }
+      })
+      .sort((a, b) => b.mtime - a.mtime)
+
+    let keptCount = 0
+    for (const e of entries) {
+      if (e.id === preserveId) {
+        keptCount++
+        continue
+      }
+      const overCount = keptCount >= maxEntries
+      const overAge = maxAgeMs > 0 && e.mtime > 0 && (now - e.mtime) > maxAgeMs
+      if (overCount || overAge) {
+        let isRunning = false
+        try {
+          const parsed = JSON.parse(readFileSync(e.full, 'utf8'))
+          const raw = reconcileZombieRecord(parsed, e.full, { now })
+          isRunning = raw?.status === 'running'
+        } catch {}
+        if (!isRunning) {
+          try {
+            unlinkSync(e.full)
+            deleted++
+            continue
+          } catch {}
+        }
+      }
+      keptCount++
+    }
+  } catch {}
+  return deleted
+}
+
 export function saveLiveAskRecord(record, liveAsksDir = defaultLiveAsksDir()) {
   if (!record?.id) return
   const file = sessionFilePath(liveAsksDir, record.id)
@@ -3141,16 +3520,7 @@ export function saveLiveAskRecord(record, liveAsksDir = defaultLiveAsksDir()) {
       try { unlinkSync(tmp) } catch {}
       writeFileSync(file, payload, 'utf8')
     }
-    const entries = readdirSync(liveAsksDir)
-      .filter(f => f.endsWith('.json'))
-      .map(f => {
-        const full = path.join(liveAsksDir, f)
-        try { return { full, mtime: statSync(full).mtimeMs } } catch { return { full, mtime: 0 } }
-      })
-      .sort((a, b) => b.mtime - a.mtime)
-    for (const stale of entries.slice(MAX_LIVE_ASKS)) {
-      try { unlinkSync(stale.full) } catch {}
-    }
+    pruneStaleLiveAskFiles(liveAsksDir, { preserveId: record.id })
   } catch {}
 }
 
@@ -3264,14 +3634,17 @@ export function clearFinishedAgentSessions({ conversationId = '', sessionsDir = 
   const cleanDir = (dir, isMemSessions) => {
     if (!dir || !existsSync(dir)) return
     for (const f of readdirSync(dir)) {
-      if (!f.endsWith('.json')) continue
+      if (!f.endsWith('.json') || f.endsWith('.live.json')) continue
       const full = path.join(dir, f)
       try {
         const raw = reconcileZombieRecord(JSON.parse(readFileSync(full, 'utf8')), full)
         if (!raw || raw.status === 'running' || raw.status === 'waiting_advisor') continue
         if (scopeCid && normalizeConversationId(raw.parentConversationId) !== scopeCid) continue
         unlinkSync(full)
-        if (isMemSessions && raw.id) clearCancelFlag(dir, raw.id)
+        if (isMemSessions && raw.id) {
+          clearCancelFlag(dir, raw.id)
+          clearLiveStateFile(dir, raw.id)
+        }
         sessionSummaryCache.delete(full)
         for (const k of [...sessionDetailCache.keys()]) {
           if (k.startsWith(`${full}|`)) sessionDetailCache.delete(k)
