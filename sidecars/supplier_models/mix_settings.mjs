@@ -1,3 +1,4 @@
+import { isTestRun, pluginDataPath } from './data_paths.mjs'
 import { existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
@@ -7,7 +8,7 @@ import { loadCatalog, publicCatalog } from './provider.mjs'
 
 export function defaultExecutorRulePath() {
   return process.env.AGY_SUPPLIER_RULE_FILE
-    || resolve(dirname(fileURLToPath(import.meta.url)), '..', '..', 'rules', 'AGENTS.md')
+    || (isTestRun() ? pluginDataPath('rules', 'AGENTS.md') : resolve(dirname(fileURLToPath(import.meta.url)), '..', '..', 'rules', 'AGENTS.md'))
 }
 
 export function buildExecutorRuleMarkdown(mixCfg) {
@@ -57,7 +58,7 @@ export function syncExecutorRuleFile(mixCfg, rulePath = defaultExecutorRulePath(
 
 export function defaultMixStore() {
   return process.env.AGY_SUPPLIER_MIX_STORE
-    || join(homedir(), '.gemini', 'antigravity', 'plugin_data', 'agy-supplier-models', 'mix-settings.json')
+    || pluginDataPath('mix-settings.json')
 }
 
 export function hostMixStorePath(host, baseMixStore = defaultMixStore()) {
@@ -87,12 +88,12 @@ export function defaultHostConfigPath() {
 
 export function defaultActiveWorkspacePath() {
   return process.env.AGY_SUPPLIER_ACTIVE_WORKSPACE_STORE
-    || join(homedir(), '.gemini', 'antigravity', 'plugin_data', 'agy-supplier-models', 'active-workspace.json')
+    || pluginDataPath('active-workspace.json')
 }
 
 export function defaultActiveConversationPath() {
   return process.env.AGY_SUPPLIER_ACTIVE_CONVERSATION_STORE
-    || join(homedir(), '.gemini', 'antigravity', 'plugin_data', 'agy-supplier-models', 'active-conversation.json')
+    || pluginDataPath('active-conversation.json')
 }
 
 export function defaultActiveBindingsPath() {
@@ -195,6 +196,63 @@ export function resolveWorkspaceForConversation(conversationId, storePath = defa
     if (Number.isFinite(ts) && Date.now() - ts > maxAgeMs) return ''
   }
   return cwd
+}
+
+// A conversation counts as "active" if the PreInvocation hook / injector touched its binding recently.
+export const IMPLICIT_CONVERSATION_ACTIVE_WINDOW_MS = 15 * 60_000
+
+export function listRecentConversations({
+  bindingsPath = defaultActiveBindingsPath(),
+  activeConversationPath = defaultActiveConversationPath(),
+  windowMs = IMPLICIT_CONVERSATION_ACTIVE_WINDOW_MS,
+  now = Date.now(),
+} = {}) {
+  const out = new Map()
+  const fresh = ts => windowMs <= 0 || (ts > 0 && now - ts <= windowMs)
+  for (const [rawId, v] of Object.entries(readActiveBindings(bindingsPath).byConversation)) {
+    const id = normalizeConversationId(rawId)
+    const ts = Date.parse(v?.updatedAt || '') || 0
+    if (!id || !fresh(ts)) continue
+    const cwd = typeof v?.cwd === 'string' ? v.cwd.trim() : ''
+    out.set(id, { conversationId: id, cwd, wsKey: normalizeWorkspaceKey(cwd), updatedAt: ts })
+  }
+  try {
+    const raw = JSON.parse(readFileSync(activeConversationPath, 'utf8'))
+    const id = normalizeConversationId(raw?.conversationId)
+    const ts = Date.parse(raw?.updatedAt || '') || 0
+    if (id && fresh(ts) && !out.has(id)) out.set(id, { conversationId: id, cwd: '', wsKey: '', updatedAt: ts })
+  } catch {}
+  return [...out.values()].sort((a, b) => b.updatedAt - a.updatedAt)
+}
+
+// Resolve the owning conversation when the caller did not pass conversationId.
+// Never guesses when several conversations are active at once (in the same workspace, or globally
+// when no cwd is known): returns { conversationId: '', ambiguous: true, candidates } instead.
+export function resolveImplicitConversation({
+  cwd = '',
+  bindingsPath = defaultActiveBindingsPath(),
+  activeConversationPath = defaultActiveConversationPath(),
+  windowMs = IMPLICIT_CONVERSATION_ACTIVE_WINDOW_MS,
+  now = Date.now(),
+} = {}) {
+  const recent = listRecentConversations({ bindingsPath, activeConversationPath, windowMs, now })
+  const wsKey = normalizeWorkspaceKey(cwd)
+  if (wsKey) {
+    const same = recent.filter(r => r.wsKey === wsKey)
+    if (same.length === 1) {
+      return { conversationId: same[0].conversationId, ambiguous: false, source: 'workspace', candidates: [same[0].conversationId] }
+    }
+    if (same.length > 1) {
+      return { conversationId: '', ambiguous: true, source: 'workspace', candidates: same.map(r => r.conversationId) }
+    }
+    const bound = resolveConversationForWorkspace(cwd, bindingsPath)
+    if (bound) return { conversationId: bound, ambiguous: false, source: 'workspace-binding', candidates: [bound] }
+  }
+  if (recent.length > 1) {
+    return { conversationId: '', ambiguous: true, source: 'global', candidates: recent.map(r => r.conversationId) }
+  }
+  const single = recent[0]?.conversationId || loadActiveConversation(activeConversationPath)
+  return { conversationId: single, ambiguous: false, source: 'global', candidates: single ? [single] : [] }
 }
 
 export function readHostPermissions(configPath = defaultHostConfigPath()) {

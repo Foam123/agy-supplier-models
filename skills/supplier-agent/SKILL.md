@@ -28,11 +28,11 @@ description: 通过 supplier_models MCP 工具让 Gemini 原生模型（主代�
 | `supplier_list_models` | 列出可用供应商、`ref`、健康状态与混合开关 | 查看当前模型目录、冷却与开关 |
 | `supplier_ask` | 单轮直答（无工具） | 让第三方模型给建议、翻译、总结或审查片段 |
 | `supplier_parallel` | 多模型并发同题作答 | 方案对比、多模型交叉 Code Review、盲评表决（支持 `quorum` 早停） |
-| `supplier_agent_run` | **带联网+文件/命令+外部 MCP 桥接工具循环的子 Agent** | 联网检索/抓网页 + 读写工作区代码/跑命令 + 调用 `labview` 等外部 MCP（默认 30 轮 / 300 秒，最长 60 分钟） |
-| `supplier_agent_start` | **异步并发启动**第三方子 Agent 工人 | 立即返回 `sessionId`，支持 `role`、`mcpServers` 与 `isolateWorktree: true` 隔离工作树 |
-| `supplier_agent_wait` | 批量等待多个异步子 Agent 完成 | 配合 `supplier_agent_start` 并行编排（支持 `waitAll` 全部/任一返回） |
+| `supplier_agent_run` | **带联网+文件/命令+外部 MCP 桥接工具循环的子 Agent** | 联网检索/抓网页 + 读写工作区代码/跑命令 + 调用 `labview` 等外部 MCP；支持 `ask_advisor` / `ask_main_agent` 升级求助（同步钳位 ≤155s，长任务用 `start`） |
+| `supplier_agent_start` | **异步并发启动**第三方子 Agent 工人 | 立即返回 `sessionId`，支持 `role`、`mcpServers`、`isolateWorktree: true` 与双层顾问（`advisorRef` / `enableAskMain`），默认 30 分钟上限 + 180s 空闲检测 |
+| `supplier_agent_wait` | 批量等待多个异步子 Agent 完成 | 配合 `supplier_agent_start` 并行编排（支持 `waitAll` 全部/任一返回，单次上限 150s，返回 `timedOut` 且仍在推进时继续 wait） |
 | `supplier_agent_merge` | 预检/合入/丢弃隔离 worktree 改动 | 支持 `dryRun: true` 冲突预检、`cleanup: true` 合入清理与 `discard: true` 丢弃 |
-| `supplier_agent_cancel` | 中止正在运行的异步子 Agent | 及时止损跑偏或超时工人，可选清理其隔离 worktree |
+| `supplier_agent_cancel` | 中止或暂停并总结异步子 Agent | 支持 `requestSummary: true` 优雅暂停并自动降档快速总结（批量传 `async: true` 配合 `wait` 回收），或直接中止并可选清理 worktree |
 | `supplier_agent_continue` | 续接已有子 Agent 会话 | 基于 `sessionId` 追问或要求子 Agent 修复问题（自动保留已挂载的 `mcpServers`） |
 | `supplier_agent_status` | 查询会话轨迹、Diff 或列出会话 | 查看工具调用记录、`fileDiffs` 与状态 |
 
@@ -52,6 +52,7 @@ description: 通过 supplier_models MCP 工具让 Gemini 原生模型（主代�
 
 ## 写边界与安全规范
 
+- **多会话防串台（必传 `conversationId`）**：调用 `supplier_ask` / `supplier_parallel` / `supplier_agent_run` / `supplier_agent_start` 时，**务必显式传入当前主会话的 `conversationId`**（以及目标工作区绝对路径 `cwd`）。若省略 `conversationId` 且检测到多个会话同时活跃：未传 `cwd` 会直接报错拒绝猜测，传了 `cwd` 且同工作区多会话活跃则不绑定具体会话并产生告警。
 - 在本地项目改动时，`cwd` 传目标工作区的**绝对路径**（工具内部已做 `realpathSync` 路径逃逸校验与命令安全闸，同时兼容 Windows `&&` 与 PowerShell）。
 - 子 Agent 处于 `workspace_write` 运行期间，主代理与原生蜂群工人不要同时编辑同一批文件；任务返回后检查 `filesModified` / `fileDiffs` 并独立复核结果。
 - 严禁在 Prompt 中把 Antigravity 原生凭据、Token 或与任务无关的敏感密钥交给第三方供应商。

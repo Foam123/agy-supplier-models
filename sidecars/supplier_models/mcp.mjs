@@ -19,7 +19,7 @@ import { CONSOLE_APP_URI, renderConsoleAppHtml } from './console_app.mjs'
 import { pruneOrphanUiState } from './history_store.mjs'
 import { defaultHealthStore, isCoolingDown, loadHealthStore, pickFallbackModel, pruneOrphanHealthEntries, recordFailure, recordSuccess, resetHealth } from './health.mjs'
 import { defaultMcpBridge, discoverMcpServers, publicMcpCatalog } from './mcp_bridge.mjs'
-import { loadActiveConversation, loadActiveWorkspace, loadMixConfig, normalizeConversationId, pickMixConfigPatch, pruneOrphanMixSettings, resolveEffectivePermissions, saveMixConfig } from './mix_settings.mjs'
+import { loadActiveConversation, loadActiveWorkspace, loadMixConfig, normalizeConversationId, pickMixConfigPatch, pruneOrphanMixSettings, resolveEffectivePermissions, resolveImplicitConversation, saveMixConfig } from './mix_settings.mjs'
 import { inferContextWindow, loadCatalog, probeModel, publicCatalog, redactText, resolveModelRef, streamCompletion } from './provider.mjs'
 
 const VERSION = JSON.parse(readFileSync(new URL('./package.json', import.meta.url), 'utf8')).version
@@ -71,7 +71,7 @@ const TOOLS = [
         includeReasoning: { type: 'boolean', description: '是否返回完整思考流正文（默认 false，仅返回 reasoningChars 以节省主上下文）。' },
         timeoutMs: { type: 'integer', description: '单请求超时毫秒数（5000-300000，默认 60000）。' },
         autoFallback: { type: 'boolean', description: '遇冷却或 429/503/超时 时是否自动降级到同族或健康备选模型（默认 true）。' },
-        conversationId: { type: 'string', description: '可选：所属主会话 ID（多会话并行时传入可防止归属串台）。' },
+        conversationId: { type: 'string', description: '强烈建议传入当前主会话 Conversation ID；多会话并行时可防归属串台或未绑定。' },
       },
       required: ['ref', 'prompt'],
     },
@@ -90,7 +90,7 @@ const TOOLS = [
         timeoutMs: { type: 'integer', description: '单模型超时毫秒数（5000-300000，默认 60000）。' },
         quorum: { type: 'integer', description: '可选达标早停数量（如 3 个里成功 2 个即返回，取消慢尾请求）。' },
         autoFallback: { type: 'boolean', description: '冷却/故障时是否自动替换或降级到健康备选模型（默认 true）。' },
-        conversationId: { type: 'string', description: '可选：所属主会话 ID（多会话并行时传入可防止归属串台）。' },
+        conversationId: { type: 'string', description: '强烈建议传入当前主会话 Conversation ID；多会话并行时可防归属串台或未绑定。' },
       },
       required: ['refs', 'prompt'],
     },
@@ -104,7 +104,7 @@ const TOOLS = [
         ref: { type: 'string', description: '模型标识（如 "prov_id::glm-5.3" 或模型名）。' },
         task: { type: 'string', description: '明确的子任务目标、文件范围与验收标准。' },
         cwd: { type: 'string', description: '可选：目标工作区绝对路径（多会话并行时建议显式传入，避免全局活跃工作区被覆盖；传 "" 表示纯联网模式）。' },
-        conversationId: { type: 'string', description: '可选：所属主会话 ID（多会话并行时传入可防止右侧栏工人归属串台）。' },
+        conversationId: { type: 'string', description: '强烈建议传入当前主会话 Conversation ID；多会话并行时可防右侧栏工人归属串台（未传且同时有多个活跃会话且未传 cwd 时会拒绝猜测并报错）。' },
         mode: { type: 'string', enum: ['read_only', 'workspace_write'], description: '权限模式：read_only（默认）或 workspace_write。' },
         allowCommands: { type: 'boolean', description: '是否在 workspace_write 模式下允许执行 run_command（默认 false）。' },
         allowWeb: { type: 'boolean', description: '是否启用联网工具 web_search 与 web_fetch（默认 true）。' },
@@ -161,7 +161,7 @@ const TOOLS = [
         task: { type: 'string', description: '明确的子任务目标、负责文件范围与验收标准。' },
         role: { type: 'string', description: '可选角色标签（如 "Frontend Worker"、"Security Auditor"），用于控制台进度展示。' },
         cwd: { type: 'string', description: '可选：目标工作区绝对路径（多会话并行时建议显式传入，避免全局活跃工作区被覆盖；开启 isolateWorktree 时须为 Git 仓库）。' },
-        conversationId: { type: 'string', description: '可选：所属主会话 ID（多会话并行时传入可防止右侧栏工人归属串台）。' },
+        conversationId: { type: 'string', description: '强烈建议传入当前主会话 Conversation ID；多会话并行时可防右侧栏工人归属串台（未传且同时有多个活跃会话且未传 cwd 时会拒绝猜测并报错）。' },
         mode: { type: 'string', enum: ['read_only', 'workspace_write'], description: '权限模式：read_only（默认）或 workspace_write。' },
         allowCommands: { type: 'boolean', description: '是否在 workspace_write 模式下允许执行 run_command（默认 false）。' },
         allowWeb: { type: 'boolean', description: '是否启用联网工具 web_search 与 web_fetch（默认 true）。' },
@@ -318,7 +318,7 @@ async function askSingleWithFallback({
 
   const askId = `ask_${randomUUID().slice(0, 8)}`
   const parentConversationId = normalizeConversationId(
-    conversationId || process.env.ANTIGRAVITY_CONVERSATION_ID || loadActiveConversation(),
+    conversationId || process.env.ANTIGRAVITY_CONVERSATION_ID || resolveImplicitConversation().conversationId,
   )
   const createdAt = Date.now()
   const askRec = {

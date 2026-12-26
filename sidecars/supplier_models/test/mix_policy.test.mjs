@@ -9,7 +9,9 @@ import {
   buildMixPolicyMessage,
   loadMixConfig,
   recordConversationWorkspace,
+  listRecentConversations,
   resolveConversationForWorkspace,
+  resolveImplicitConversation,
   resolveWorkspaceForConversation,
   saveActiveConversation,
   saveActiveWorkspace,
@@ -206,6 +208,46 @@ describe('mix_settings.mjs and PreInvocation mix_policy_hook.mjs', () => {
     fs.rmSync(tmp, { recursive: true, force: true })
   })
 
+  it('resolveImplicitConversation only binds when exactly one conversation is active', () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-implicit-'))
+    const bindingsPath = path.join(tmp, 'active-bindings.json')
+    const activeConversationPath = path.join(tmp, 'active-conversation.json')
+    const wsA = path.join(tmp, 'A')
+    const wsB = path.join(tmp, 'B')
+    const opts = { bindingsPath, activeConversationPath }
+    try {
+      // Nothing recorded -> empty, not ambiguous
+      assert.deepEqual(resolveImplicitConversation(opts), { conversationId: '', ambiguous: false, source: 'global', candidates: [] })
+
+      // Single active chat -> binds with or without cwd
+      recordConversationWorkspace({ conversationId: 'conv-one', cwd: wsA }, bindingsPath)
+      saveActiveConversation('conv-one', activeConversationPath)
+      assert.equal(resolveImplicitConversation(opts).conversationId, 'conv-one')
+      assert.equal(resolveImplicitConversation({ ...opts, cwd: wsA }).conversationId, 'conv-one')
+
+      // Second chat in another workspace -> global ambiguous, per-workspace still exact
+      recordConversationWorkspace({ conversationId: 'conv-two', cwd: wsB }, bindingsPath)
+      const g = resolveImplicitConversation(opts)
+      assert.equal(g.ambiguous, true)
+      assert.deepEqual(new Set(g.candidates), new Set(['conv-one', 'conv-two']))
+      assert.equal(resolveImplicitConversation({ ...opts, cwd: wsA }).conversationId, 'conv-one')
+      assert.equal(resolveImplicitConversation({ ...opts, cwd: `${wsB}${path.sep}` }).conversationId, 'conv-two')
+
+      // Third chat in workspace A -> workspace A ambiguous
+      recordConversationWorkspace({ conversationId: 'conv-three', cwd: wsA }, bindingsPath)
+      const a = resolveImplicitConversation({ ...opts, cwd: wsA })
+      assert.equal(a.ambiguous, true)
+      assert.equal(a.conversationId, '')
+
+      // After the activity window passes, nothing counts as active any more
+      const later = Date.now() + 16 * 60_000
+      assert.equal(listRecentConversations({ ...opts, now: later }).length, 0)
+      assert.equal(resolveImplicitConversation({ ...opts, now: later }).ambiguous, false)
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true })
+    }
+  })
+
   it('keeps concurrent conversation<->workspace bindings isolated and prevents cross-chat clobbering', async () => {
     const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-bind-'))
     const bindingsStore = path.join(tmp, 'active-bindings.json')
@@ -266,6 +308,25 @@ describe('mix_settings.mjs and PreInvocation mix_policy_hook.mjs', () => {
       })
       assert.equal(s2.parentConversationId, 'conv-az-1111')
       assert.equal(s2.cwd, wsA)
+
+      // Case 3: neither conversationId nor cwd while 2 chats are active -> refuse to guess (no wrong-workspace worker)
+      await assert.rejects(
+        () => createAgentSession({ ref: 'mock::m1', task: 'test', mode: 'read_only', providers }),
+        /补传 conversationId/,
+      )
+
+      // Case 4: a second chat opens in the SAME workspace A; cwd given, no conversationId -> unbound + warning, not misbound
+      assert.equal(recordConversationWorkspace({ conversationId: 'conv-az-3333', cwd: wsA }, bindingsStore), true)
+      const s4 = await createAgentSession({ ref: 'mock::m1', task: 'test', cwd: wsA, mode: 'read_only', providers })
+      assert.equal(s4.parentConversationId, '')
+      assert.equal(s4.cwd, wsA)
+      assert.ok(s4.guardrailWarnings.some(w => /未绑定/.test(w)))
+
+      // Case 5: explicit conversationId still wins in the shared workspace
+      const s5 = await createAgentSession({ ref: 'mock::m1', task: 'test', conversationId: 'conv-az-3333', mode: 'read_only', providers })
+      assert.equal(s5.parentConversationId, 'conv-az-3333')
+      assert.equal(s5.cwd, wsA)
+      assert.equal(s5.guardrailWarnings.length, 0)
     } finally {
       if (prevBindings === undefined) delete process.env.AGY_SUPPLIER_ACTIVE_BINDINGS_STORE
       else process.env.AGY_SUPPLIER_ACTIVE_BINDINGS_STORE = prevBindings

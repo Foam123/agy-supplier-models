@@ -1,3 +1,4 @@
+import { pluginDataPath } from '../sidecars/supplier_models/data_paths.mjs'
 import { mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
@@ -9,7 +10,7 @@ function hookStatePath(input = {}) {
   const artifactDir = typeof input?.artifactDirectoryPath === 'string' ? input.artifactDirectoryPath.trim() : ''
   if (artifactDir) return join(artifactDir, 'scratch', '.agy_supplier_hook_state.json')
   if (process.env.PLUGIN_DATA) return join(process.env.PLUGIN_DATA, 'hook-state.json')
-  return join(homedir(), '.gemini', 'antigravity', 'plugin_data', 'agy-supplier-models', 'hook-state.json')
+  return pluginDataPath('hook-state.json')
 }
 
 function readHookState(file) {

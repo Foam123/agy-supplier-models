@@ -1,3 +1,4 @@
+import { pluginDataPath } from './data_paths.mjs'
 import { randomUUID } from 'node:crypto'
 import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
@@ -10,8 +11,8 @@ import {
   loadActiveWorkspace,
   loadMixConfig,
   normalizeConversationId,
-  resolveConversationForWorkspace,
   resolveEffectivePermissions,
+  resolveImplicitConversation,
   resolveWorkspaceForConversation,
 } from './mix_settings.mjs'
 import { computeCompactionBudget, inferContextWindow, loadCatalog, redactText, resolveModelRef, streamCompletion, streamTurnWithTools } from './provider.mjs'
@@ -328,14 +329,14 @@ export function compactProtocolToolOutputs(protocol, protocolMessages, { maxTota
 
 export function defaultSessionsDir() {
   return process.env.AGY_SUPPLIER_SESSIONS_DIR
-    || path.join(homedir(), '.gemini', 'antigravity', 'plugin_data', 'agy-supplier-models', 'sessions')
+    || pluginDataPath('sessions')
 }
 
 export function defaultLiveAsksDir(sessionsDir = '') {
   if (process.env.AGY_SUPPLIER_LIVE_ASKS_DIR) return process.env.AGY_SUPPLIER_LIVE_ASKS_DIR
   const baseSessions = sessionsDir || process.env.AGY_SUPPLIER_SESSIONS_DIR
   if (baseSessions) return path.join(path.dirname(baseSessions), 'live-asks')
-  return path.join(homedir(), '.gemini', 'antigravity', 'plugin_data', 'agy-supplier-models', 'live-asks')
+  return pluginDataPath('live-asks')
 }
 
 export function clearMemorySessionsForTest() {
@@ -1895,9 +1896,21 @@ export async function createAgentSession({
   const explicitConversationId = normalizeConversationId(
     conversationId || process.env.ANTIGRAVITY_CONVERSATION_ID,
   )
+  const explicitCwd = cwd === undefined ? '' : String(cwd || '').trim()
+  // Without an explicit conversationId, never guess between several concurrently active conversations.
+  const implicitConv = explicitConversationId
+    ? null
+    : resolveImplicitConversation({ cwd: explicitCwd })
+  if (implicitConv?.ambiguous && !explicitCwd) {
+    throw new Error(
+      `检测到 ${implicitConv.candidates.length} 个会话正在同时活跃（${implicitConv.candidates.map(c => c.slice(0, 8)).join(', ')}），`
+      + '无法确定本次工人归属哪个会话及其工作区。请补传 conversationId（即当前会话的 Conversation ID）或显式传 cwd 后重试。',
+    )
+  }
+  const boundConversationId = explicitConversationId || implicitConv?.conversationId || ''
   const requestedCwd = cwd === undefined
     ? (
-      (explicitConversationId ? resolveWorkspaceForConversation(explicitConversationId, defaultActiveBindingsPath()) : '')
+      (boundConversationId ? resolveWorkspaceForConversation(boundConversationId, defaultActiveBindingsPath()) : '')
       || loadActiveWorkspace()
       || mixCfg.defaultWorkspace
       || ''
@@ -1944,11 +1957,11 @@ export async function createAgentSession({
     || ((perms.executorReasoning && (!perms.executor || resolvedRef === perms.executor || fallbackFrom === perms.executor))
       ? perms.executorReasoning
       : '')
-  const parentConversationId = normalizeConversationId(
-    explicitConversationId
-      || (requestedCwd ? resolveConversationForWorkspace(requestedCwd, defaultActiveBindingsPath()) : '')
-      || loadActiveConversation(),
-  )
+  // Ambiguous with an explicit cwd: leave unbound (running unbound workers show in every panel) instead of misbinding.
+  const parentConversationId = normalizeConversationId(boundConversationId)
+  const bindingWarnings = implicitConv?.ambiguous
+    ? [`未传 conversationId 且该工作区有 ${implicitConv.candidates.length} 个会话同时活跃，本工人未绑定到具体会话（运行中会在所有会话侧栏显示）；建议调用时传入 conversationId。`]
+    : []
   const advisorCfg = resolveAdvisorConfig({
     advisorRef,
     advisorReasoning,
@@ -1996,7 +2009,7 @@ export async function createAgentSession({
     toolTrace: [],
     persistedFilesModified: [],
     persistedFileDiffs: [],
-    guardrailWarnings: [],
+    guardrailWarnings: bindingWarnings,
     status: 'created',
     currentTurn: 0,
     maxTurns: turnLimit,

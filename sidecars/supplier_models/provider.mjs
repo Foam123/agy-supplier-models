@@ -1,10 +1,11 @@
+import { siblingPluginDataPath } from './data_paths.mjs'
 import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { defaultHealthStore, recordFailure, recordSuccess } from './health.mjs'
 import { defaultLocalConfigPath } from './i18n.mjs'
 
-const SHARED_STORE = join(homedir(), '.gemini', 'antigravity', 'plugin_data', 'agy-powertools', 'ai-providers.json')
+const SHARED_STORE = siblingPluginDataPath('agy-powertools', 'ai-providers.json')
 const PROTOCOLS = new Set(['openai', 'openai-responses', 'anthropic', 'gemini'])
 const REASONING_ORDER = ['off', 'none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra', 'persistent']
 const REASONING_EFFORTS = new Set(REASONING_ORDER)

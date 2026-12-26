@@ -21,7 +21,7 @@ description: 混合 Orchestrator 编排工作流：由 Antigravity 原生主力�
 
 ### 2. 同轮并发派单（`supplier_agent_start`）
 - 在同一轮工具调用中通过 `call_mcp_tool`（`ServerName: "agy-supplier-models_supplier_models"`）并发发起多个 `supplier_agent_start`，为每个工人指定清晰的 `role`（例如 `"API Worker"`、`"Test Worker"`、`"Security Auditor"`），便于在右侧控制台实时跟踪轮次和状态：
-  - `cwd` 传入目标 Git 仓库绝对路径；
+  - `cwd` 传入目标 Git 仓库绝对路径，并**显式传入当前主会话的 `conversationId`**（防多会话并行时右侧栏工人归属串台或触发多会话歧义拦截）；
   - 默认省略 `timeoutMs` 与 `maxTurns`（自动使用 30 分钟上限 + 180s 活跃滑动超时 + 软超时收尾，切勿传 180000 短超时）；
   - 开启 `isolateWorktree: true` 时，插件会为每个工人创建独立的 `git worktree`，互不干扰且不污染主工作区。
 

@@ -1,3 +1,4 @@
+import { pluginDataPath } from './data_paths.mjs'
 import { createHash } from 'node:crypto'
 import { readFileSync } from 'node:fs'
 import { homedir } from 'node:os'
@@ -25,7 +26,7 @@ const CATALOGS = {
 
 export function defaultLocalConfigPath() {
   return process.env.AGY_SUPPLIER_LOCAL_STORE
-    || join(homedir(), '.gemini', 'antigravity', 'plugin_data', 'agy-supplier-models', 'config.json')
+    || pluginDataPath('config.json')
 }
 
 export function readPreferredLocale(configPath = defaultLocalConfigPath()) {

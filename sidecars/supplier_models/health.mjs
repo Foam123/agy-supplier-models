@@ -1,3 +1,4 @@
+import { pluginDataPath } from './data_paths.mjs'
 import { mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
@@ -9,7 +10,7 @@ export const MAX_HEALTH_LATENCY_SAMPLE_MS = 120_000
 
 export function defaultHealthStore() {
   return process.env.AGY_SUPPLIER_HEALTH_STORE
-    || join(homedir(), '.gemini', 'antigravity', 'plugin_data', 'agy-supplier-models', 'model-health.json')
+    || pluginDataPath('model-health.json')
 }
 
 export function loadHealthStore(storePath = defaultHealthStore()) {

@@ -1,3 +1,4 @@
+import { pluginDataPath } from './data_paths.mjs'
 import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
@@ -35,12 +36,12 @@ function compactToolEntry(tool) {
 
 export function defaultHistoryDir() {
   return process.env.AGY_SUPPLIER_HISTORY_DIR
-    || join(homedir(), '.gemini', 'antigravity', 'plugin_data', 'agy-supplier-models', 'history')
+    || pluginDataPath('history')
 }
 
 export function defaultUiStatePath() {
   return process.env.AGY_SUPPLIER_UI_STATE
-    || join(homedir(), '.gemini', 'antigravity', 'plugin_data', 'agy-supplier-models', 'ui-state.json')
+    || pluginDataPath('ui-state.json')
 }
 
 function safeConvFile(historyDir, convId) {

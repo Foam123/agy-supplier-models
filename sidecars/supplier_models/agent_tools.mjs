@@ -1,3 +1,4 @@
+import { pluginDataPath } from './data_paths.mjs'
 import { execFile } from 'node:child_process'
 import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
@@ -124,7 +125,7 @@ export function buildSafeEnv(baseEnv = process.env) {
 
 export function defaultAuditLog() {
   return process.env.AGY_SUPPLIER_AUDIT_LOG
-    || path.join(homedir(), '.gemini', 'antigravity', 'plugin_data', 'agy-supplier-models', 'command-audit.jsonl')
+    || pluginDataPath('command-audit.jsonl')
 }
 
 const MAX_AUDIT_LOG_BYTES = 2 * 1024 * 1024
