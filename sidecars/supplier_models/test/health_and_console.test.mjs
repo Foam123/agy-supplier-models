@@ -157,8 +157,9 @@ describe('health.mjs circuit breaker, EWMA latency, fallback, and console UI', (
 
     const sideScript = SIDE_PANEL_HTML.match(/<script>([\s\S]*)<\/script>/)?.[1] || ''
     assert.doesNotThrow(() => new Function(sideScript))
+    assert.equal(/\/\^codex\/\/i/.test(sideScript), false, 'escaped regex in template literal must not collapse into division by i')
 
-    const consoleHtml = renderConsoleAppHtml('1.8.3')
+    const consoleHtml = renderConsoleAppHtml('1.9.0')
     assert.equal(consoleHtml.includes('.innerHTML'), false)
     assert.ok(consoleHtml.includes('完整对话'))
     assert.ok(consoleHtml.includes('工具轨迹'))
@@ -170,6 +171,7 @@ describe('health.mjs circuit breaker, EWMA latency, fallback, and console UI', (
     assert.ok(consoleHtml.includes('enableAskMain'))
     const appScript = consoleHtml.match(/<script>([\s\S]*)<\/script>/)?.[1] || ''
     assert.doesNotThrow(() => new Function(appScript))
+    assert.equal(/\/\^codex\/\/i/.test(appScript), false, 'escaped regex in template literal must not collapse into division by i')
 
     const tmpMix = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-adv-mix-'))
     const mixFile = path.join(tmpMix, 'mix.json')

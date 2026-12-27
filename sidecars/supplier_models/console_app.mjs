@@ -746,7 +746,7 @@ function renderAll(d) {
     for (const m of (p.models || [])) {
       const ref = m.ref
       const h = health[ref]
-      const gKey = /^codex\//i.test(m.model || '') ? (p.id + '::codex') : (h?.quotaGroup || '')
+      const gKey = String(m.model || '').toLowerCase().startsWith('codex/') ? (p.id + '::codex') : (h?.quotaGroup || '')
       const gUntil = gKey && quotaGroups[gKey]?.cooldownUntil > now ? quotaGroups[gKey].cooldownUntil : 0
       const effUntil = Math.max(Number(h?.cooldownUntil) || 0, gUntil)
       const cooling = effUntil > now
