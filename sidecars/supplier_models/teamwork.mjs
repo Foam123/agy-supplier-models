@@ -7,13 +7,15 @@ import {
   isAgentFallbackEligible,
   listAgentSessions,
   mergeSupplierAgentWorktree,
+  pauseAndSummarizeSupplierAgent,
   saveLiveAskRecord,
+  sendSupplierAgentMessage,
   startSupplierAgent,
   summarizeWorkerDiagnostics,
   waitSupplierAgents,
 } from './agent.mjs'
 import { normalizeToolArgs } from './agent_tools.mjs'
-import { defaultHealthStore, loadHealthStore, pickFallbackModel, recordFailure, recordSuccess } from './health.mjs'
+import { defaultHealthStore, getEffectiveHealthEntry, loadHealthStore, pickFallbackModel, recordFailure, recordSuccess } from './health.mjs'
 import { inferContextWindow, loadCatalog, publicCatalog, redactText, resolveModelRef, streamCompletion } from './provider.mjs'
 
 const TEAMWORK_CMD_RE = /^\/?teamwork(?:\s|$|\[)/i
@@ -453,8 +455,9 @@ export function buildTeamworkSystemPrompt({
   const modelLines = models.length
     ? models.map(m => {
       const h = healthData?.[m.ref]
-      const status = h?.cooldownUntil > now
-        ? `[冷却中 ~${Math.max(1, Math.ceil((h.cooldownUntil - now) / 60_000))}m]`
+      const eff = getEffectiveHealthEntry(m.ref, healthData, { now })
+      const status = eff.cooling
+        ? `[冷却中 ${eff.humanRemaining || `~${Math.max(1, Math.ceil(eff.remainingMs / 60_000))}m`}]`
         : (h?.ewmaMs > 0 ? `[~${Math.round(h.ewmaMs / 100) / 10}s]` : '[可用]')
       const efforts = m.reasoningEfforts.length ? ` | reasoning: ${m.reasoningEfforts.join('/')}` : ''
       return `- ${m.providerName} / ${m.model}  (ref: \`${m.ref}\`) ${status}${efforts}`
@@ -702,15 +705,30 @@ export function createTeamworkToolBundle({
     },
     {
       name: 'team_wait_workers',
-      description: 'Wait for spawned internal workers to finish (or return early when waitAll is false) and collect their answers, modified files, and diffs.',
+      description: 'Wait for spawned internal workers to finish (or wake immediately when any worker enters waiting_advisor) and collect their answers, modified files, and diffs. Defaults to detail="compact" for running workers.',
       parameters: {
         type: 'object',
         properties: {
           sessionIds: { type: 'array', items: { type: 'string' }, description: 'Array of worker sessionIds returned by team_spawn_worker.' },
           waitAll: { type: 'boolean', description: 'true (default) waits for all listed workers; false returns as soon as any finishes.' },
+          detail: { type: 'string', enum: ['compact', 'minimal', 'full'], description: 'Running worker payload verbosity: compact (default), minimal, or full.' },
+          wakeOnAdvisor: { type: 'boolean', description: 'Wake immediately when any worker enters waiting_advisor (default true).' },
           timeoutMs: { type: 'number', description: 'Wait timeout in ms (default 300000).' },
         },
         required: ['sessionIds'],
+      },
+    },
+    {
+      name: 'team_message_worker',
+      description: 'Send an in-flight steering, new-requirement, or wrap-up instruction to a running/queued internal worker without cancelling it. Set priority="wrap_up" to ask the worker to stop adding searches/edits and synthesize its final report cleanly.',
+      parameters: {
+        type: 'object',
+        properties: {
+          sessionId: { type: 'string', description: 'Running worker sessionId.' },
+          message: { type: 'string', description: 'Instruction text delivered before the worker’s next model turn.' },
+          priority: { type: 'string', enum: ['normal', 'high', 'wrap_up'], description: 'normal (default), high, or wrap_up.' },
+        },
+        required: ['sessionId', 'message'],
       },
     },
     {
@@ -966,6 +984,8 @@ export function createTeamworkToolBundle({
         const res = await waitSupplierAgents({
           sessionIds: ids,
           waitAll: args.waitAll !== false,
+          detail: typeof args.detail === 'string' ? args.detail : 'compact',
+          wakeOnAdvisor: args.wakeOnAdvisor !== false,
           timeoutMs: args.timeoutMs,
           sessionsDir,
           signal,
@@ -1085,53 +1105,73 @@ export function createTeamworkToolBundle({
         }
       }
 
+      if (name === 'team_message_worker') {
+        const sessionId = String(args.sessionId || '').trim()
+        const message = String(args.message || '').trim()
+        if (!sessionId || !message) return { ok: false, summary: '缺少 sessionId 或 message', output: 'Error: sessionId 和 message 均不能为空' }
+        const res = sendSupplierAgentMessage(sessionId, {
+          message,
+          priority: args.priority,
+          sessionsDir,
+        })
+        onWorkerChange?.()
+        return {
+          ok: Boolean(res.ok),
+          summary: res.ok ? `已向 ${sessionId} 投递运行中指令 (${res.priority})` : `投递失败: ${res.error || res.status}`,
+          output: JSON.stringify(res, null, 2),
+        }
+      }
+
       if (name === 'team_cancel_worker') {
         const sessionId = String(args.sessionId || '').trim()
         if (!sessionId) return { ok: false, summary: 'sessionId 不能为空', output: 'Error: sessionId 不能为空' }
         const requestSummary = Boolean(args.requestSummary)
-        const res = await cancelSupplierAgent(sessionId, {
-          cleanupWorktree: requestSummary ? false : Boolean(args.cleanupWorktree),
+        if (!requestSummary) {
+          const res = await cancelSupplierAgent(sessionId, {
+            cleanupWorktree: Boolean(args.cleanupWorktree),
+            sessionsDir,
+          })
+          onWorkerChange?.()
+          if (res.status === 'not_found') {
+            const out = {
+              ...res,
+              ok: false,
+              availableWorkers: buildAvailableWorkersHint(),
+              hint: '未找到该 sessionId（切勿传入角色名）；请使用 availableWorkers 中的真实 sa_* sessionId 或先调用 team_list_workers。',
+            }
+            return { ok: false, summary: `未找到会话 ${sessionId}`, output: JSON.stringify(out, null, 2) }
+          }
+          return { ok: true, summary: `已中止 ${sessionId}`, output: JSON.stringify(res, null, 2) }
+        }
+        const summaryPrompt = String(args.summaryPrompt || '').trim() || DEFAULT_PAUSE_SUMMARY_PROMPT
+        const sumRes = await pauseAndSummarizeSupplierAgent(sessionId, {
+          prompt: summaryPrompt,
+          async: Boolean(args.async),
+          timeoutMs: 180_000,
+          providers,
+          onActivity: touchActivity,
+          signal,
+          healthStore,
           sessionsDir,
+          auditLog,
         })
         onWorkerChange?.()
-        if (res.status === 'not_found') {
+        if (sumRes.status === 'not_found') {
           const out = {
-            ...res,
+            ...sumRes,
             ok: false,
             availableWorkers: buildAvailableWorkersHint(),
             hint: '未找到该 sessionId（切勿传入角色名）；请使用 availableWorkers 中的真实 sa_* sessionId 或先调用 team_list_workers。',
           }
           return { ok: false, summary: `未找到会话 ${sessionId}`, output: JSON.stringify(out, null, 2) }
         }
-        if (requestSummary) {
-          const summaryPrompt = String(args.summaryPrompt || '').trim() || DEFAULT_PAUSE_SUMMARY_PROMPT
-          const sumRes = await continueSupplierAgent({
-            sessionId,
-            prompt: summaryPrompt,
-            disableTools: true,
-            preferLowReasoning: true,
-            timeoutMs: 180_000,
-            providers,
-            onActivity: touchActivity,
-            signal,
-            healthStore,
-            sessionsDir,
-            auditLog,
-          })
-          onWorkerChange?.()
-          const out = {
-            sessionId,
-            ok: true,
-            stoppedAndSummarized: true,
-            status: sumRes.status,
-            answer: sumRes.answer,
-            filesModified: sumRes.filesModified,
-            fileDiffs: sumRes.fileDiffs,
-            ...(sumRes.metrics ? { metrics: sumRes.metrics } : {}),
-          }
-          return { ok: true, summary: `已暂停并获取阶段总结 [${sessionId}]`, output: JSON.stringify(out, null, 2) }
+        return {
+          ok: Boolean(sumRes.ok),
+          summary: sumRes.ok
+            ? (sumRes.async ? `已进入异步阶段总结 [${sessionId}]` : `已暂停并获取阶段总结 [${sessionId}]`)
+            : `暂停总结挂起/待确认 [${sessionId}]`,
+          output: JSON.stringify(sumRes, null, 2),
         }
-        return { ok: true, summary: `已中止 ${sessionId}`, output: JSON.stringify(res, null, 2) }
       }
 
       if (name === 'team_parallel_review') {

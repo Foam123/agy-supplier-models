@@ -725,21 +725,46 @@ function renderAll(d) {
     ['2000000', '2M'],
   ]
   const now = Date.now()
+  const fmtCooldown = until => {
+    const rem = Math.max(0, (Number(until) || 0) - now)
+    if (rem <= 0) return ''
+    const dt = new Date(until)
+    const hhmm = String(dt.getHours()).padStart(2, '0') + ':' + String(dt.getMinutes()).padStart(2, '0')
+    if (rem >= 3600_000) return '冷却 ' + (rem / 3600_000).toFixed(1) + 'h (' + hhmm + ')'
+    return '冷却 ' + Math.max(1, Math.ceil(rem / 60000)) + 'm'
+  }
+  const quotaGroups = health.__quotaGroups && typeof health.__quotaGroups === 'object' ? health.__quotaGroups : {}
   const hNodes = []
+  if (d.telemetry?.totals?.tasks > 0) {
+    const tt = d.telemetry.totals
+    const totTok = (tt.inputTokens || 0) + (tt.outputTokens || 0)
+    const totMin = Math.round((tt.durationMs || 0) / 6000) / 10
+    hNodes.push(el('div', 'muted', '历史任务统计：共 ' + tt.tasks + ' 单 · 完成率 ' + tt.completionRatePct + '% · 累计 ' + fmtCtx(totTok) + ' tok · 耗时 ' + totMin + 'm'))
+  }
   for (const p of (d.catalog || [])) {
     hNodes.push(el('div', 'prov-title', p.name + ' [' + p.protocol + ']'))
     for (const m of (p.models || [])) {
       const ref = m.ref
       const h = health[ref]
-      const cooling = h?.cooldownUntil > now
+      const gKey = /^codex\//i.test(m.model || '') ? (p.id + '::codex') : (h?.quotaGroup || '')
+      const gUntil = gKey && quotaGroups[gKey]?.cooldownUntil > now ? quotaGroups[gKey].cooldownUntil : 0
+      const effUntil = Math.max(Number(h?.cooldownUntil) || 0, gUntil)
+      const cooling = effUntil > now
       const dotCls = cooling ? 'warn' : (h?.status === 'ok' ? 'ok' : (h?.status === 'error' ? 'bad' : ''))
+      const statsHint = h?.taskStats?.total > 0
+        ? (' · ' + Math.round((h.taskStats.completed / h.taskStats.total) * 100) + '%(' + h.taskStats.total + ')')
+        : ''
       const statusText = cooling
-        ? ('冷却 ' + Math.max(1, Math.ceil((h.cooldownUntil - now) / 60000)) + 'm')
-        : (h?.ewmaMs ? (h.ewmaMs + 'ms') : (h?.status === 'error' ? '失败' : '未测'))
+        ? fmtCooldown(effUntil)
+        : (h?.ewmaMs ? (h.ewmaMs + 'ms' + statsHint) : (h?.status === 'error' ? '失败' : '未测'))
       const row = el('div', 'model-row')
       const left = el('div', 'model-name')
       left.append(el('span', 'dot ' + dotCls), el('span', '', m.model))
-      if (h?.lastError) row.title = h.lastError
+      if (gUntil > now && quotaGroups[gKey]?.sourceRef && quotaGroups[gKey].sourceRef !== ref) {
+        row.title = '共享额度组冷却（由 ' + quotaGroups[gKey].sourceRef + ' 触发）'
+      } else if (h?.lastError) {
+        row.title = h.lastError
+      }
       const right = el('div', 'btns')
       const ctxSel = el('select', 'sel ctx-sel')
       ctxSel.title = '设置该模型的上下文窗口（同步影响直连与子工人的压缩上限）'
@@ -799,10 +824,12 @@ function renderAll(d) {
   }
   const sNodes = sessions.slice(0, 10).map(s => {
     const card = el('div', 'session-card')
-    const dotCls = s.status === 'completed' ? 'ok' : ((s.status === 'error' || s.status === 'cancelled') ? 'bad' : 'warn')
-    let desc = s.status === 'running'
-      ? ('运行中 · 第 ' + (s.currentTurn || 1) + '/' + (s.maxTurns === -1 ? '∞' : (s.maxTurns || 30)) + ' 轮' + (s.livePhase ? ' · ' + s.livePhase : (s.lastTool ? ' · ' + s.lastTool : '')))
-      : (s.status + ' · ' + (s.toolCalls || 0) + '步 · 改' + ((s.filesModified || []).length) + '文件')
+    const dotCls = s.status === 'completed' ? 'ok' : ((s.status === 'error' || s.status === 'cancelled' || s.status === 'incomplete') ? 'bad' : 'warn')
+    const turnStr = '第 ' + (s.modelTurns || s.currentTurn || 1) + '/' + (s.maxTurns === -1 ? '∞' : (s.maxTurns || 30)) + ' 轮'
+    const toolStr = (s.toolCalls || 0) + '工具'
+    let desc = (s.status === 'running' || s.status === 'summarizing' || s.status === 'queued')
+      ? ((s.status === 'summarizing' ? '总结中' : (s.status === 'queued' ? '排队中' : '运行中')) + ' · ' + turnStr + ' · ' + toolStr + (s.livePhase ? ' · ' + s.livePhase : (s.lastTool ? ' · ' + s.lastTool : '')))
+      : (s.status + ' · ' + turnStr + ' · ' + toolStr + ' · 改' + ((s.filesModified || []).length) + '文件')
     if (s.reasoningEffort) desc += ' · 思考 ' + s.reasoningEffort
     if (s.isolated) desc += ' · ' + (s.worktreeStatus || 'worktree')
     const label = (s.role ? s.role + ' · ' : '') + (s.ref || s.sessionId)

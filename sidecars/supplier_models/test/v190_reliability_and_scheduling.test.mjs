@@ -1,0 +1,730 @@
+import assert from 'node:assert/strict'
+import fs from 'node:fs'
+import http from 'node:http'
+import os from 'node:os'
+import path from 'node:path'
+import { afterEach, describe, it } from 'node:test'
+import {
+  clearMemorySessionsForTest,
+  continueSupplierAgent,
+  detectMalformedFinalAnswer,
+  getAgentSession,
+  inferVerificationStatus,
+  pauseAndSummarizeSupplierAgent,
+  runSupplierAgent,
+  sendSupplierAgentMessage,
+  startSupplierAgent,
+  summarizeWorkerDiagnostics,
+  waitSupplierAgents,
+} from '../agent.mjs'
+import {
+  getEffectiveHealthEntry,
+  isCoolingDown,
+  parseCooldownInfo,
+  parseCooldownUntil,
+  pickFallbackModel,
+  recordFailure,
+  recordTaskOutcome,
+  summarizeHealthTelemetry,
+} from '../health.mjs'
+
+function sseReply(res, delta, finishReason = 'stop') {
+  res.writeHead(200, { 'content-type': 'text/event-stream' })
+  res.write(`data: ${JSON.stringify({ choices: [{ index: 0, delta, finish_reason: finishReason }] })}\n\n`)
+  res.end('data: [DONE]\n\n')
+}
+
+function makeTempEnv(prefix = 'agy-v190-') {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix))
+  return {
+    dir,
+    sessionsDir: path.join(dir, 'sessions'),
+    healthStore: path.join(dir, 'health.json'),
+    auditLog: path.join(dir, 'audit.jsonl'),
+    workDir: path.join(dir, 'work'),
+  }
+}
+
+describe('v1.9.0 reliability, token optimization, in-flight messaging, and quota scheduling', () => {
+  const cleanups = []
+
+  afterEach(async () => {
+    clearMemorySessionsForTest()
+    while (cleanups.length) {
+      const fn = cleanups.pop()
+      try { await fn() } catch {}
+    }
+  })
+
+  it('detects malformed final answers without false positives on code-quoted DSML and infers verification status', () => {
+    assert.equal(detectMalformedFinalAnswer('').malformed, true)
+    assert.equal(detectMalformedFinalAnswer('   \n  ').reason, 'empty_answer')
+    assert.equal(
+      detectMalformedFinalAnswer('<｜DSML｜ calls>\n<｜DSML｜ invoke name="list_dir">\n</｜DSML｜ invoke>\n</｜DSML｜ calls>').reason,
+      'raw_tool_markup',
+    )
+    assert.equal(
+      detectMalformedFinalAnswer('<tool_call>{"name":"read_file"}</tool_call>').reason,
+      'raw_tool_markup',
+    )
+    // Legitimate code review discussing DSML markup inside prose / code blocks must NOT false-positive.
+    assert.equal(
+      detectMalformedFinalAnswer('在 `agent.mjs` 中修复了模型输出 `<｜DSML｜ calls>` 原始标签时误判完成的问题，并补充了单测验证。').malformed,
+      false,
+    )
+    assert.equal(detectMalformedFinalAnswer('OK').malformed, false)
+
+    assert.equal(inferVerificationStatus([]), 'not_run')
+    assert.equal(inferVerificationStatus([{ tool: 'run_command', args: { command: 'node --test' }, ok: true }]), 'passed')
+    assert.equal(inferVerificationStatus([
+      { tool: 'run_command', args: { command: 'node --test' }, ok: true },
+      { tool: 'run_command', args: { command: 'pytest -q' }, ok: false },
+    ]), 'failed')
+  })
+
+  it('prevents false completed on soft-timeout summary failure & raw DSML, preserves uncompacted context, and recovers via continue', async () => {
+    const env = makeTempEnv('agy-v190-false-complete-')
+    fs.mkdirSync(env.workDir, { recursive: true })
+    fs.writeFileSync(path.join(env.workDir, 'a.txt'), 'hello world\n', 'utf8')
+    cleanups.push(() => fs.rmSync(env.dir, { recursive: true, force: true }))
+
+    let mode = 'soft_fail'
+    let reqCount = 0
+    const server = http.createServer((req, res) => {
+      const chunks = []
+      req.on('data', c => chunks.push(c))
+      req.on('end', async () => {
+        reqCount++
+        if (mode === 'soft_fail') {
+          if (reqCount === 1) {
+            await new Promise(r => setTimeout(r, 2650))
+            sseReply(res, {
+              content: 'Still applying the fix.',
+              tool_calls: [{ index: 0, id: 'tc1', type: 'function', function: { name: 'list_dir', arguments: '{"path":"."}' } }],
+            }, 'tool_calls')
+            return
+          }
+          if (reqCount === 2) {
+            // Soft-timeout wrap-up fails with HTTP 400
+            res.writeHead(400, { 'content-type': 'application/json' })
+            res.end(JSON.stringify({ error: { message: 'Summary temporarily unavailable' } }))
+            return
+          }
+          // Continue recovery succeeds
+          sseReply(res, { content: 'Recovered full summary: inspected a.txt and verified directory contents.' })
+          return
+        }
+        if (mode === 'dsml_auto_recover') {
+          if (reqCount === 1) {
+            sseReply(res, { content: '<｜DSML｜ calls>\n<｜DSML｜ invoke name="list_dir">\n</｜DSML｜ invoke>\n</｜DSML｜ calls>' })
+            return
+          }
+          sseReply(res, { content: '自动补交后的有效完整交付报告。' })
+          return
+        }
+        // Always returns raw DSML even on recovery
+        sseReply(res, { content: '<｜DSML｜ calls><｜DSML｜ invoke name="list_dir"/></｜DSML｜ calls>' })
+      })
+    })
+    await new Promise(r => server.listen(0, '127.0.0.1', r))
+    cleanups.push(() => new Promise(r => server.close(r)))
+    const providers = [{
+      id: 'mock',
+      name: 'Mock',
+      protocol: 'openai',
+      baseUrl: `http://127.0.0.1:${server.address().port}/v1`,
+      apiKey: 'sk-test',
+      models: ['worker'],
+    }]
+
+    // 1. Soft-timeout wrap-up fails -> MUST be incomplete, NOT completed with prior progress text!
+    const r1 = await runSupplierAgent({
+      ref: 'mock::worker',
+      task: 'Inspect workdir',
+      cwd: env.workDir,
+      mode: 'read_only',
+      allowWeb: false,
+      advisorRef: 'none',
+      autoFallback: false,
+      mcpServers: [],
+      timeoutMs: 5000,
+      softWrapReserveMs: 2500,
+      retryBackoffsMs: [],
+      maxAutoContinues: 0,
+      providers,
+      sessionsDir: env.sessionsDir,
+      healthStore: env.healthStore,
+      auditLog: env.auditLog,
+    })
+    assert.equal(r1.status, 'incomplete')
+    assert.equal(r1.summaryStatus, 'failed')
+    assert.equal(r1.deliveryQuality, 'incomplete')
+    assert.notEqual(r1.answer, 'Still applying the fix.')
+    // Verify context was NOT prematurely archived/compacted
+    const diskRaw = JSON.parse(fs.readFileSync(path.join(env.sessionsDir, `${r1.sessionId}.json`), 'utf8'))
+    assert.equal(diskRaw.status, 'incomplete')
+    assert.equal(diskRaw.preserveContextForSummary, true)
+    assert.ok(Array.isArray(diskRaw.protocolMessages) && diskRaw.protocolMessages.length >= 3)
+
+    // Continue with disableTools recovers cleanly into completed
+    const recovered = await continueSupplierAgent({
+      sessionId: r1.sessionId,
+      prompt: '请补交最终报告',
+      disableTools: true,
+      providers,
+      sessionsDir: env.sessionsDir,
+      healthStore: env.healthStore,
+      auditLog: env.auditLog,
+    })
+    assert.equal(recovered.status, 'completed')
+    assert.match(recovered.answer, /Recovered full summary/)
+
+    // 2. Raw DSML triggers 1 automatic no-tool recovery turn -> succeeds cleanly
+    mode = 'dsml_auto_recover'
+    reqCount = 0
+    const r2 = await runSupplierAgent({
+      ref: 'mock::worker',
+      task: 'Check files',
+      cwd: env.workDir,
+      mode: 'read_only',
+      allowWeb: false,
+      advisorRef: 'none',
+      autoFallback: false,
+      mcpServers: [],
+      providers,
+      sessionsDir: env.sessionsDir,
+      healthStore: env.healthStore,
+      auditLog: env.auditLog,
+    })
+    assert.equal(reqCount, 2)
+    assert.equal(r2.status, 'completed')
+    assert.match(r2.answer, /自动补交后/)
+
+    // 3. Persistent raw DSML even after recovery -> incomplete, never completed
+    mode = 'dsml_always'
+    reqCount = 0
+    const r3 = await runSupplierAgent({
+      ref: 'mock::worker',
+      task: 'Check files',
+      cwd: env.workDir,
+      mode: 'read_only',
+      allowWeb: false,
+      advisorRef: 'none',
+      autoFallback: false,
+      mcpServers: [],
+      providers,
+      sessionsDir: env.sessionsDir,
+      healthStore: env.healthStore,
+      auditLog: env.auditLog,
+    })
+    assert.equal(r3.status, 'incomplete')
+    assert.equal(r3.stopReason, 'raw_tool_markup')
+  })
+
+  it('handles pause-and-summarize with single owning-process summary, preserves uncompacted early context, prevents duplicate triggers, and reports busy cross-process honestly', async () => {
+    const env = makeTempEnv('agy-v190-pause-sum-')
+    fs.mkdirSync(env.workDir, { recursive: true })
+    const largeMarker = 'UNIQUE_EARLY_EVIDENCE_' + 'X'.repeat(800)
+    fs.writeFileSync(path.join(env.workDir, 'evidence.txt'), largeMarker, 'utf8')
+    cleanups.push(() => fs.rmSync(env.dir, { recursive: true, force: true }))
+
+    let callNum = 0
+    let summaryCalls = 0
+    let seenLargeMarkerInSummary = false
+    let openSlowRes = null
+    const server = http.createServer((req, res) => {
+      const chunks = []
+      req.on('data', c => chunks.push(c))
+      req.on('end', () => {
+        const body = JSON.parse(Buffer.concat(chunks).toString('utf8'))
+        callNum++
+        if (callNum === 1) {
+          sseReply(res, {
+            tool_calls: [{ index: 0, id: 'c1', type: 'function', function: { name: 'read_file', arguments: '{"path":"evidence.txt"}' } }],
+          }, 'tool_calls')
+          return
+        }
+        if (body.tools && body.tools.length > 0) {
+          // Turn 2: slow open stream waiting for pause-and-summarize
+          openSlowRes = res
+          res.writeHead(200, { 'content-type': 'text/event-stream' })
+          res.write(`data: ${JSON.stringify({ choices: [{ index: 0, delta: { reasoning_content: 'thinking...' }, finish_reason: null }] })}\n\n`)
+          res.flushHeaders?.()
+          return
+        }
+        // Summary turn (tools omitted / empty)
+        summaryCalls++
+        const serialized = JSON.stringify(body.messages || [])
+        seenLargeMarkerInSummary = serialized.includes(largeMarker)
+        sseReply(res, { content: '阶段性总结：已完整读取 evidence.txt 并保留全部早期上下文。' })
+      })
+    })
+    await new Promise(r => server.listen(0, '127.0.0.1', r))
+    cleanups.push(() => {
+      try { openSlowRes?.end() } catch {}
+      return new Promise(r => server.close(r))
+    })
+    const providers = [{
+      id: 'mock',
+      name: 'Mock',
+      protocol: 'openai',
+      baseUrl: `http://127.0.0.1:${server.address().port}/v1`,
+      apiKey: 'sk-test',
+      models: ['worker'],
+    }]
+
+    const started = await startSupplierAgent({
+      ref: 'mock::worker',
+      task: 'Read evidence.txt then analyze deeply',
+      cwd: env.workDir,
+      mode: 'read_only',
+      allowWeb: false,
+      advisorRef: 'none',
+      autoFallback: false,
+      mcpServers: [],
+      providers,
+      sessionsDir: env.sessionsDir,
+      healthStore: env.healthStore,
+      auditLog: env.auditLog,
+    })
+
+    // Wait until turn 2 stream is open
+    const deadline = Date.now() + 3000
+    while (callNum < 2 && Date.now() < deadline) {
+      await new Promise(r => setTimeout(r, 30))
+    }
+    assert.equal(callNum, 2)
+
+    // Fire pause-and-summarize twice concurrently to verify single summary execution & idempotency
+    const [p1, p2] = await Promise.all([
+      pauseAndSummarizeSupplierAgent(started.sessionId, {
+        requestId: 'req_once',
+        async: false,
+        providers,
+        sessionsDir: env.sessionsDir,
+        healthStore: env.healthStore,
+        auditLog: env.auditLog,
+      }),
+      pauseAndSummarizeSupplierAgent(started.sessionId, {
+        requestId: 'req_once',
+        async: false,
+        providers,
+        sessionsDir: env.sessionsDir,
+        healthStore: env.healthStore,
+        auditLog: env.auditLog,
+      }),
+    ])
+    assert.equal(summaryCalls, 1, 'pause-and-summarize must only trigger one summary call')
+    assert.equal(seenLargeMarkerInSummary, true, 'early tool output must NOT be archived/truncated before summarizing')
+    assert.equal(p1.ok, true)
+    assert.equal(p1.status, 'completed')
+    assert.match(p1.answer, /阶段性总结/)
+    assert.equal(p2.ok, true)
+    assert.equal(p2.status, 'completed')
+
+    // Calling pause-and-summarize on an already-completed worker preserves existing answer
+    const p3 = await pauseAndSummarizeSupplierAgent(started.sessionId, {
+      providers,
+      sessionsDir: env.sessionsDir,
+      healthStore: env.healthStore,
+      auditLog: env.auditLog,
+    })
+    assert.equal(p3.alreadyCompleted, true)
+    assert.equal(summaryCalls, 1)
+
+    // Cross-process unresponsive running session returns honest pending diagnostic instead of ok:true + crash
+    fs.mkdirSync(env.sessionsDir, { recursive: true })
+    fs.writeFileSync(path.join(env.sessionsDir, 'sa_remote_busy.json'), JSON.stringify({
+      id: 'sa_remote_busy',
+      status: 'running',
+      ownerPid: process.pid, // alive PID, not in runningTasks -> simulates another live process
+      runEpoch: 2,
+      ref: 'mock::worker',
+      mode: 'read_only',
+      cwd: env.workDir,
+      protocol: 'openai',
+      toolTrace: [],
+      protocolMessages: [],
+      createdAt: Date.now(),
+      updatedAt: Date.now(),
+    }))
+    const remoteRes = await pauseAndSummarizeSupplierAgent('sa_remote_busy', {
+      waitForAckMs: 250,
+      providers,
+      sessionsDir: env.sessionsDir,
+      healthStore: env.healthStore,
+      auditLog: env.auditLog,
+    })
+    assert.equal(remoteRes.ok, false)
+    assert.equal(remoteRes.pending, true)
+    assert.equal(remoteRes.blocker, 'owning_process_busy')
+  })
+
+  it('delivers in-flight messages with receipts and supports priority=wrap_up smooth completion', async () => {
+    const env = makeTempEnv('agy-v190-msg-')
+    fs.mkdirSync(env.workDir, { recursive: true })
+    fs.writeFileSync(path.join(env.workDir, 'doc.txt'), 'content', 'utf8')
+    cleanups.push(() => fs.rmSync(env.dir, { recursive: true, force: true }))
+
+    let turn = 0
+    const seenMessages = []
+    const server = http.createServer((req, res) => {
+      const chunks = []
+      req.on('data', c => chunks.push(c))
+      req.on('end', async () => {
+        const body = JSON.parse(Buffer.concat(chunks).toString('utf8'))
+        seenMessages.push(JSON.stringify(body.messages || []))
+        turn++
+        if (turn === 1) {
+          await new Promise(r => setTimeout(r, 150))
+          sseReply(res, {
+            tool_calls: [{ index: 0, id: 't1', type: 'function', function: { name: 'read_file', arguments: '{"path":"doc.txt"}' } }],
+          }, 'tool_calls')
+          return
+        }
+        if (turn === 2 && body.tools && body.tools.length > 0) {
+          await new Promise(r => setTimeout(r, 150))
+          sseReply(res, {
+            tool_calls: [{ index: 0, id: 't2', type: 'function', function: { name: 'list_dir', arguments: '{"path":"."}' } }],
+          }, 'tool_calls')
+          return
+        }
+        // Summary / wrap_up turn (tools=[])
+        sseReply(res, { content: '已按运行中指令收尾，交付最终调研报告。' })
+      })
+    })
+    await new Promise(r => server.listen(0, '127.0.0.1', r))
+    cleanups.push(() => new Promise(r => server.close(r)))
+    const providers = [{
+      id: 'mock',
+      name: 'Mock',
+      protocol: 'openai',
+      baseUrl: `http://127.0.0.1:${server.address().port}/v1`,
+      apiKey: 'sk-test',
+      models: ['worker'],
+    }]
+
+    const started = await startSupplierAgent({
+      ref: 'mock::worker',
+      task: 'Inspect doc.txt',
+      cwd: env.workDir,
+      mode: 'read_only',
+      allowWeb: false,
+      advisorRef: 'none',
+      autoFallback: false,
+      mcpServers: [],
+      providers,
+      sessionsDir: env.sessionsDir,
+      healthStore: env.healthStore,
+      auditLog: env.auditLog,
+    })
+
+    // Send high-priority guidance while turn 1 is in flight
+    const m1 = sendSupplierAgentMessage(started.sessionId, {
+      message: '重点关注 doc.txt 的格式约束',
+      priority: 'high',
+      sessionsDir: env.sessionsDir,
+    })
+    assert.equal(m1.ok, true)
+    assert.equal(m1.priority, 'high')
+
+    // Wait briefly until turn 2 starts, then send wrap_up
+    const t0 = Date.now()
+    while (turn < 2 && Date.now() - t0 < 2000) {
+      await new Promise(r => setTimeout(r, 30))
+    }
+    const m2 = sendSupplierAgentMessage(started.sessionId, {
+      message: '资料已足够，停止搜索并直接整理最终报告。',
+      priority: 'wrap_up',
+      sessionsDir: env.sessionsDir,
+    })
+    assert.equal(m2.ok, true)
+    assert.equal(m2.priority, 'wrap_up')
+
+    const waited = await waitSupplierAgents({
+      sessionIds: [started.sessionId],
+      waitAll: true,
+      timeoutMs: 5000,
+      sessionsDir: env.sessionsDir,
+    })
+    const item = waited.results[0]
+    assert.equal(item.status, 'completed')
+    assert.equal(item.stopReason, 'wrap_up_message')
+    assert.match(item.answer, /已按运行中指令收尾/)
+    assert.ok(item.ackedMessages?.some(r => r.messageId === m1.messageId))
+    assert.ok(item.ackedMessages?.some(r => r.messageId === m2.messageId))
+    assert.ok(seenMessages.some(s => s.includes('重点关注 doc.txt 的格式约束')))
+  })
+
+  it('wakes waitAll immediately on waiting_advisor, compacts running wait payloads, separates modelTurns vs toolCallCount, and flags over-research', async () => {
+    const env = makeTempEnv('agy-v190-wait-')
+    fs.mkdirSync(env.sessionsDir, { recursive: true })
+    cleanups.push(() => fs.rmSync(env.dir, { recursive: true, force: true }))
+
+    const hugeDiff = '+'.repeat(15_000)
+    const now = Date.now()
+    // Busy worker with huge fileDiffs + 2 model turns + 5 tool calls
+    fs.writeFileSync(path.join(env.sessionsDir, 'sa_busy.json'), JSON.stringify({
+      id: 'sa_busy',
+      status: 'running',
+      ownerPid: process.pid,
+      ref: 'mock::worker',
+      mode: 'workspace_write',
+      cwd: env.workDir,
+      protocol: 'openai',
+      currentTurn: 2,
+      modelTurns: 2,
+      maxTurns: 30,
+      lastTool: 'edit_file',
+      live: { turn: 2, phase: 'thinking', thinking: 'T'.repeat(5000), text: 'P'.repeat(5000) },
+      toolTrace: [
+        { turn: 1, tool: 'read_file', ok: true, ms: 5, summary: 'read a' },
+        { turn: 1, tool: 'read_file', ok: true, ms: 5, summary: 'read b' },
+        { turn: 2, tool: 'edit_file', ok: true, ms: 5, summary: 'edit a' },
+        { turn: 2, tool: 'edit_file', ok: true, ms: 5, summary: 'edit b' },
+        { turn: 2, tool: 'run_command', ok: true, ms: 5, summary: 'test' },
+      ],
+      filesModified: ['src/app.js'],
+      fileDiffs: [{ path: 'src/app.js', diff: hugeDiff }],
+      lastAnswer: 'Old huge previous answer '.repeat(200),
+      createdAt: now - 10_000,
+      updatedAt: now,
+    }))
+    fs.writeFileSync(path.join(env.sessionsDir, 'sa_flip.json'), JSON.stringify({
+      id: 'sa_flip',
+      status: 'running',
+      ownerPid: process.pid,
+      ref: 'mock::worker',
+      mode: 'read_only',
+      cwd: env.workDir,
+      protocol: 'openai',
+      currentTurn: 1,
+      modelTurns: 1,
+      toolTrace: [],
+      createdAt: now - 5_000,
+      updatedAt: now,
+    }))
+
+    // Flip sa_flip into waiting_advisor after 120ms while sa_busy stays running
+    setTimeout(() => {
+      fs.writeFileSync(path.join(env.sessionsDir, 'sa_flip.json'), JSON.stringify({
+        id: 'sa_flip',
+        status: 'waiting_advisor',
+        ownerPid: process.pid,
+        ref: 'mock::worker',
+        mode: 'read_only',
+        cwd: env.workDir,
+        protocol: 'openai',
+        currentTurn: 1,
+        modelTurns: 1,
+        toolTrace: [],
+        advisorRequest: { question: '需要确认方案 A 还是 B？', urgency: 'decision', requestedAt: Date.now() },
+        lastAnswer: '等待主代理答复',
+        createdAt: now - 5_000,
+        updatedAt: Date.now(),
+      }))
+    }, 120)
+
+    const t0 = Date.now()
+    const wCompact = await waitSupplierAgents({
+      sessionIds: ['sa_busy', 'sa_flip'],
+      waitAll: true,
+      wakeOnAdvisor: true,
+      timeoutMs: 2500,
+      crossProcessPollMs: 40,
+      sessionsDir: env.sessionsDir,
+    })
+    const waitedMs = Date.now() - t0
+    assert.ok(waitedMs < 1200, `waitAll should wake immediately on waiting_advisor (took ${waitedMs}ms)`)
+    assert.equal(wCompact.needsInput, true)
+    assert.equal(wCompact.timedOut, false)
+    assert.deepEqual(wCompact.waitingAdvisorIds, ['sa_flip'])
+
+    const busyCompact = wCompact.results.find(r => r.sessionId === 'sa_busy')
+    assert.equal(busyCompact.modelTurns, 2)
+    assert.equal(busyCompact.turnsCompleted, 2, 'turnsCompleted must reflect modelTurns, not toolTrace.length')
+    assert.equal(busyCompact.toolCallCount, 5)
+    assert.equal('fileDiffs' in busyCompact, false, 'compact running wait must omit heavy fileDiffs')
+    assert.equal(busyCompact.fileDiffCount, 1)
+    assert.equal(busyCompact.hasPendingDiffs, true)
+    assert.equal('answer' in busyCompact, false, 'compact running wait must omit stale lastAnswer')
+
+    // Compare compact vs minimal vs full serialized payload size
+    const wMinimal = await waitSupplierAgents({
+      sessionIds: ['sa_busy'],
+      waitAll: true,
+      detail: 'minimal',
+      timeoutMs: 1000,
+      crossProcessPollMs: 200,
+      sessionsDir: env.sessionsDir,
+    })
+    const wFull = await waitSupplierAgents({
+      sessionIds: ['sa_busy'],
+      waitAll: true,
+      detail: 'full',
+      timeoutMs: 1000,
+      crossProcessPollMs: 200,
+      sessionsDir: env.sessionsDir,
+    })
+    const bytesMinimal = Buffer.byteLength(JSON.stringify(wMinimal))
+    const bytesCompact = Buffer.byteLength(JSON.stringify(busyCompact))
+    const bytesFull = Buffer.byteLength(JSON.stringify(wFull))
+    assert.ok(bytesCompact < bytesFull * 0.25, `compact (${bytesCompact}B) must be dramatically smaller than full (${bytesFull}B)`)
+    assert.ok(bytesMinimal < bytesFull * 0.2, `minimal (${bytesMinimal}B) must be ultra-lean`)
+    assert.equal(wFull.results[0].fileDiffs.length, 1)
+
+    // Over-research diminishing-returns detection
+    const researchTrace = []
+    for (let i = 0; i < 28; i++) {
+      researchTrace.push({
+        turn: Math.floor(i / 2) + 1,
+        tool: 'web_fetch',
+        args: { url: `https://docs.example.com/page-${i % 8}` },
+        ok: true,
+        ms: 100,
+        summary: `fetched page-${i % 8}`,
+      })
+    }
+    const diag = summarizeWorkerDiagnostics({ status: 'running', toolTrace: researchTrace, updatedAt: Date.now() })
+    assert.equal(diag.researchMetrics.webFetchCount, 28)
+    assert.equal(diag.researchMetrics.uniqueHosts, 1)
+    assert.ok(diag.researchMetrics.duplicateUrlRate > 0.6)
+    assert.ok(diag.signals.some(s => s.includes('调研重复抓取偏高')))
+    assert.ok(diag.signals.some(s => s.includes('调研收益下降')))
+  })
+
+  it('parses long 429 reset windows before truncation, enforces shared codex quota groups without cross-account leakage, queues concurrent codex workers, and records telemetry', async () => {
+    const env = makeTempEnv('agy-v190-quota-')
+    fs.mkdirSync(env.workDir, { recursive: true })
+    cleanups.push(() => fs.rmSync(env.dir, { recursive: true, force: true }))
+
+    const now = 1797765813 * 1000 - 15235 * 1000
+    for (const n of [15235, 17636, 17647]) {
+      const errJson = 'HTTP 429: ' + 'padding '.repeat(50) + JSON.stringify({
+        error: { code: 'insufficient_quota', resets_at: Math.floor(now / 1000) + n, resets_in_seconds: n, limit_window_minutes: 300 },
+      })
+      const info = parseCooldownInfo(errJson, now)
+      assert.equal(Math.round((info.cooldownUntil - now) / 1000), n)
+      assert.equal(info.cooldownKind, 'quota_exhausted')
+      assert.equal(info.limitWindowMinutes, 300)
+      assert.equal(parseCooldownUntil(errJson, now), info.cooldownUntil)
+    }
+
+    // Record failure with >300-char error body on provA::codex/gpt-6.3-astra
+    const longQuotaErr = `HTTP 429 upstream gateway verbose error header ${'x'.repeat(320)} {"error":{"code":"insufficient_quota","resets_in_seconds":15235,"limit_window_minutes":300}}`
+    recordFailure('provA::codex/gpt-6.3-astra', longQuotaErr, env.healthStore)
+
+    // Same-provider sibling codex/gpt-6.2-sol MUST share cooldown; different provider provB MUST NOT!
+    const siblingCd = isCoolingDown('provA::codex/gpt-6.2-sol', env.healthStore)
+    assert.equal(siblingCd.cooling, true)
+    assert.ok(siblingCd.remainingMs > 14_000 * 1000, 'must preserve full ~4.2h reset window even after 300-char lastError truncation')
+    assert.equal(siblingCd.sharedFromRef, 'provA::codex/gpt-6.3-astra')
+
+    const otherAccountCd = isCoolingDown('provB::codex/gpt-6.3-astra', env.healthStore)
+    assert.equal(otherAccountCd.cooling, false, 'different provider/account must remain independent')
+
+    // pickFallbackModel skips sibling provA::codex/gpt-6.2-sol and picks non-codex healthy model
+    const fb = pickFallbackModel('provA::codex/gpt-6.3-astra', [
+      { id: 'provA', models: ['codex/gpt-6.3-astra', 'codex/gpt-6.2-sol', 'group/deepseek-v4-flash'] },
+    ], { storePath: env.healthStore })
+    assert.equal(fb.ref, 'provA::group/deepseek-v4-flash')
+
+    // Explicit pinned model (autoFallback=false) refuses silent swap and reports recovery time
+    const mockProviders = [
+      { id: 'provA', name: 'A', protocol: 'openai', baseUrl: 'http://127.0.0.1:1/v1', apiKey: 'k', models: ['codex/gpt-6.2-sol', 'group/deepseek-v4-flash'] },
+    ]
+    await assert.rejects(
+      startSupplierAgent({
+        ref: 'provA::codex/gpt-6.2-sol',
+        task: 'Pinned test',
+        cwd: env.workDir,
+        autoFallback: false,
+        providers: mockProviders,
+        sessionsDir: env.sessionsDir,
+        healthStore: env.healthStore,
+      }),
+      /冷却中.*未自动切换/,
+    )
+
+    // Concurrency queueing for same-provider codex/* (limit = 1)
+    let codexCalls = 0
+    let releaseFirst = null
+    const server = http.createServer((req, res) => {
+      const chunks = []
+      req.on('data', c => chunks.push(c))
+      req.on('end', async () => {
+        codexCalls++
+        if (codexCalls === 1) {
+          await new Promise(r => { releaseFirst = r })
+          sseReply(res, { content: 'First codex worker done.' })
+          return
+        }
+        sseReply(res, { content: 'Second codex worker done after queue release.' })
+      })
+    })
+    await new Promise(r => server.listen(0, '127.0.0.1', r))
+    cleanups.push(() => new Promise(r => server.close(r)))
+    const liveProviders = [{
+      id: 'provC',
+      name: 'C',
+      protocol: 'openai',
+      baseUrl: `http://127.0.0.1:${server.address().port}/v1`,
+      apiKey: 'sk-c',
+      models: ['codex/gpt-6.2-sol', 'codex/gpt-6.3-astra'],
+    }]
+
+    const w1 = await startSupplierAgent({
+      ref: 'provC::codex/gpt-6.2-sol',
+      task: 'Heavy codex task 1',
+      cwd: env.workDir,
+      allowWeb: false,
+      advisorRef: 'none',
+      autoFallback: false,
+      mcpServers: [],
+      providers: liveProviders,
+      sessionsDir: env.sessionsDir,
+      healthStore: env.healthStore,
+      auditLog: env.auditLog,
+      queuePollMs: 60,
+    })
+    assert.equal(w1.status, 'running')
+
+    const w2 = await startSupplierAgent({
+      ref: 'provC::codex/gpt-6.3-astra',
+      task: 'Heavy codex task 2',
+      cwd: env.workDir,
+      allowWeb: false,
+      advisorRef: 'none',
+      autoFallback: false,
+      mcpServers: [],
+      providers: liveProviders,
+      sessionsDir: env.sessionsDir,
+      healthStore: env.healthStore,
+      auditLog: env.auditLog,
+      queuePollMs: 60,
+    })
+    assert.equal(w2.status, 'queued')
+    assert.equal(w2.queueInfo.reason, 'quota_group_concurrency')
+    assert.deepEqual(w2.queueInfo.aheadSessionIds, [w1.sessionId])
+
+    // Release worker 1 -> worker 2 automatically dequeues and completes!
+    while (!releaseFirst) await new Promise(r => setTimeout(r, 20))
+    releaseFirst()
+    const allDone = await waitSupplierAgents({
+      sessionIds: [w1.sessionId, w2.sessionId],
+      waitAll: true,
+      timeoutMs: 5000,
+      sessionsDir: env.sessionsDir,
+    })
+    assert.equal(allDone.allSucceeded, true)
+    assert.equal(allDone.results.find(r => r.sessionId === w2.sessionId).status, 'completed')
+
+    // Telemetry aggregation
+    recordTaskOutcome('provC::codex/gpt-6.2-sol', { status: 'incomplete', durationMs: 3000, inputTokens: 1000, outputTokens: 200 }, env.healthStore)
+    const tele = summarizeHealthTelemetry(env.healthStore)
+    assert.ok(tele.totals.tasks >= 3)
+    assert.ok(tele.activeQuotaGroups.some(g => g.quotaGroup === 'provA::codex'))
+    const eff = getEffectiveHealthEntry('provA::codex/gpt-6.2-sol', undefined, { storePath: env.healthStore })
+    assert.equal(eff.cooling, false) // undefined store returns non-cooling safely
+  })
+})

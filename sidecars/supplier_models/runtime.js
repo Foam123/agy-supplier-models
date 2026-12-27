@@ -1,5 +1,5 @@
 (({ locale, setting, t, diagnostic, runtimeHash = '' }) => {
-  const VERSION = '1.8.9'
+  const VERSION = '1.9.0'
   if (globalThis.__agySupplier?.version === VERSION && globalThis.__agySupplier.locale === locale && globalThis.__agySupplier.localeSetting === setting && (!runtimeHash || globalThis.__agySupplier.runtimeHash === runtimeHash)) { globalThis.__agySupplier.ping?.(); return 'already-installed' }
   globalThis.__agySupplier?.dispose?.()
 
@@ -1086,9 +1086,11 @@
       .agy-sup-wo-title{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-weight:500;font-size:12px}
       .agy-sup-wo-sub{font-size:11px;line-height:15px;color:var(--muted-foreground,#52525b);white-space:nowrap;flex:none;font-variant-numeric:tabular-nums}
       .agy-sup-w-dot{width:7px;height:7px;border-radius:50%;flex:none;background:#71717a}
-      .agy-sup-w-dot[data-status="running"]{background:#d97706;animation:agySupplierPulse 1.3s ease-in-out infinite}
+      .agy-sup-w-dot[data-status="running"],.agy-sup-w-dot[data-status="summarizing"]{background:#d97706;animation:agySupplierPulse 1.3s ease-in-out infinite}
+      .agy-sup-w-dot[data-status="queued"]{background:#6366f1;animation:agySupplierPulse 1.8s ease-in-out infinite}
       .agy-sup-w-dot[data-status="waiting_advisor"]{background:#2563eb;animation:agySupplierPulse 1.6s ease-in-out infinite}
       .agy-sup-w-dot[data-status="completed"]{background:#16a34a}
+      .agy-sup-w-dot[data-status="incomplete"]{background:#ea580c}
       .agy-sup-w-dot[data-status="error"],.agy-sup-w-dot[data-status="cancelled"],.agy-sup-w-dot[data-status="interrupted"]{background:#dc2626}
       [data-agy-supplier-worker-pill]{position:fixed;right:18px;bottom:18px;z-index:2147483625;display:inline-flex;align-items:center;gap:6px;padding:0;border-radius:999px;border:1px solid var(--border,color-mix(in srgb,var(--foreground,#888) 22%,transparent));background:var(--card,var(--popover,#fff));color:var(--foreground,#111);box-shadow:0 6px 20px rgba(0,0,0,.16);font-family:"Segoe UI","Microsoft YaHei UI",-apple-system,BlinkMacSystemFont,sans-serif;font-size:12px;line-height:17px}
       .agy-sup-wp-main{appearance:none;border:0;background:transparent;color:inherit;display:inline-flex;align-items:center;gap:7px;padding:6px 11px;cursor:pointer;font-size:12px;line-height:17px;font-weight:500;border-radius:999px}
@@ -4250,7 +4252,10 @@
 
   function workerStatusText(status) {
     if (status === 'running') return t("运行中")
+    if (status === 'summarizing') return t("总结中")
+    if (status === 'queued') return t("排队中")
     if (status === 'waiting_advisor') return t("待答复")
+    if (status === 'incomplete') return t("报告缺失")
     if (status === 'completed') return t("已完成")
     if (status === 'cancelled') return t("已取消")
     if (status === 'interrupted') return t("已中断")
@@ -4312,23 +4317,28 @@
     const effPart = eff ? `思考 ${effortLabel(eff)}` : ''
     const totIn = Number(s.metrics?.inputTokens) || 0
     const totBit = totIn >= 1_000_000 ? ` · 累${formatWorkerTokCount(totIn)}` : ''
-    if (s.status === 'running') {
-      const turn = `T${s.currentTurn || 1}/${s.maxTurns === -1 ? '∞' : (s.maxTurns || 30)}`
+    if (s.status === 'running' || s.status === 'summarizing' || s.status === 'queued') {
+      const turn = `T${s.modelTurns || s.currentTurn || 1}/${s.maxTurns === -1 ? '∞' : (s.maxTurns || 30)}`
+      const toolsBit = s.toolCalls > 0 ? ` · ${s.toolCalls}工具` : ''
       const spd = s.metrics?.tokPerSec > 0 ? ` · ${Math.round(s.metrics.tokPerSec)} tok/s` : ''
       const ctx = s.metrics?.contextPct > 0 ? ` · ${Number(s.metrics.contextPct).toFixed(0)}%` : ''
       const effBit = effPart ? ` · ${effPart}` : ''
-      return s.livePhase ? `${turn} · ${s.livePhase}${effBit}${ctx}${totBit}` : (s.lastTool ? `${turn} · ${s.lastTool}${effBit}${spd}${totBit}` : `${turn}${effBit}${spd}${ctx}${totBit}`)
+      return s.livePhase ? `${turn}${toolsBit} · ${s.livePhase}${effBit}${ctx}${totBit}` : (s.lastTool ? `${turn}${toolsBit} · ${s.lastTool}${effBit}${spd}${totBit}` : `${turn}${toolsBit}${effBit}${spd}${ctx}${totBit}`)
     }
     const m = s.metrics
+    const turnBit = (s.modelTurns || s.currentTurn) ? `T${s.modelTurns || s.currentTurn}` : ''
+    const toolBit = `${s.toolCalls || 0}工具`
     if (m && (m.tokPerSec > 0 || m.contextPct > 0 || totIn > 0)) {
       const bits = []
+      if (s.status === 'incomplete') bits.push(workerStatusText(s.status))
+      if (turnBit) bits.push(`${turnBit}/${toolBit}`)
       if (effPart) bits.push(effPart)
       if (m.tokPerSec > 0) bits.push(`${Math.round(m.tokPerSec)} tok/s`)
       if (m.contextPct > 0) bits.push(`${Number(m.contextPct).toFixed(1)}%`)
       if (totIn >= 1_000_000) bits.push(`累${formatWorkerTokCount(totIn)}`)
       if (bits.length) return bits.join(' · ')
     }
-    const steps = `${s.toolCalls || 0}步`
+    const steps = turnBit ? `${turnBit} · ${toolBit}` : toolBit
     const files = (s.filesModified || []).length ? ` · 改${s.filesModified.length}文件` : ''
     return `${workerStatusText(s.status)}${effPart ? ` · ${effPart}` : ''} · ${steps}${files}`
   }

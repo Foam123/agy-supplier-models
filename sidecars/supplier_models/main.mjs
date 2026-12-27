@@ -347,16 +347,28 @@ function renderHealth(d) {
   const box = document.getElementById('healthList')
   const health = d.health || {}
   const now = Date.now()
+  const quotaGroups = health.__quotaGroups && typeof health.__quotaGroups === 'object' ? health.__quotaGroups : {}
+  const fmtCooldown = until => {
+    const rem = Math.max(0, (Number(until) || 0) - now)
+    if (rem <= 0) return ''
+    const dt = new Date(until)
+    const hhmm = String(dt.getHours()).padStart(2, '0') + ':' + String(dt.getMinutes()).padStart(2, '0')
+    if (rem >= 3600_000) return t("冷却 ") + (rem / 3600_000).toFixed(1) + 'h (' + hhmm + ')'
+    return t("冷却 ") + Math.max(1, Math.ceil(rem / 60000)) + 'm'
+  }
   const nodes = []
   for (const p of (d.catalog || [])) {
     nodes.push(el('div', 'prov-title', p.name + ' [' + p.protocol + ']'))
     for (const m of (p.models || [])) {
       const ref = p.id + '::' + m
       const h = health[ref]
-      const cooling = h?.cooldownUntil > now
+      const gKey = /^codex\//i.test(m || '') ? (p.id + '::codex') : (h?.quotaGroup || '')
+      const gUntil = gKey && quotaGroups[gKey]?.cooldownUntil > now ? quotaGroups[gKey].cooldownUntil : 0
+      const effUntil = Math.max(Number(h?.cooldownUntil) || 0, gUntil)
+      const cooling = effUntil > now
       const dotCls = cooling ? 'warn' : (h?.status === 'ok' ? 'ok' : (h?.status === 'error' ? 'bad' : ''))
       const statusText = cooling
-        ? (t("冷却 ") + Math.max(1, Math.ceil((h.cooldownUntil - now) / 60000)) + 'm')
+        ? fmtCooldown(effUntil)
         : (h?.ewmaMs ? (h.ewmaMs + 'ms') : (h?.status === 'error' ? t("失败") : t("未测")))
       const row = el('div', 'model-row')
       const nameWrap = el('div', 'model-name')

@@ -29,10 +29,11 @@ description: 通过 supplier_models MCP 工具让 Gemini 原生模型（主代�
 | `supplier_ask` | 单轮直答（无工具） | 让第三方模型给建议、翻译、总结或审查片段 |
 | `supplier_parallel` | 多模型并发同题作答 | 方案对比、多模型交叉 Code Review、盲评表决（支持 `quorum` 早停） |
 | `supplier_agent_run` | **带联网+文件/命令+外部 MCP 桥接工具循环的子 Agent** | 联网检索/抓网页 + 读写工作区代码/跑命令 + 调用 `labview` 等外部 MCP；支持 `ask_advisor` / `ask_main_agent` 升级求助（同步钳位 ≤155s，长任务用 `start`） |
-| `supplier_agent_start` | **异步并发启动**第三方子 Agent 工人 | 立即返回 `sessionId`，支持 `role`、`mcpServers`、`isolateWorktree: true` 与双层顾问（`advisorRef` / `enableAskMain`），默认 30 分钟上限 + 180s 空闲检测 |
-| `supplier_agent_wait` | 批量等待多个异步子 Agent 完成 | 配合 `supplier_agent_start` 并行编排（支持 `waitAll` 全部/任一返回，单次上限 150s，返回 `timedOut` 且仍在推进时继续 wait） |
+| `supplier_agent_start` | **异步并发启动**第三方子 Agent 工人 | 立即返回 `sessionId`，支持 `role`、`mcpServers`、`isolateWorktree: true`、`queueOnQuota` 与双层顾问（`advisorRef` / `enableAskMain`）；同额度组 `codex/*` 超并发上限自动进入 `queued` 排队 |
+| `supplier_agent_wait` | 批量等待多个异步子 Agent 完成 | 默认 `detail: "compact"`（运行中不重复传 `fileDiffs` 显著省上下文；可选 `minimal` / `full`；已完成/求助返回完整交付），默认 `wakeOnAdvisor: true` 遇 `waiting_advisor` 立即唤醒，区分 `completed` / `incomplete` / `summarizing` / `queued` |
+| `supplier_agent_message` | 向运行中工人投递纠偏或收尾指令 | 无需取消或打断上下文，工人下一轮调用前读取并返回 `ackedMessages` 回执；传 `priority: "wrap_up"` 平滑转入无工具最终汇总 |
 | `supplier_agent_merge` | 预检/合入/丢弃隔离 worktree 改动 | 支持 `dryRun: true` 冲突预检、`cleanup: true` 合入清理与 `discard: true` 丢弃 |
-| `supplier_agent_cancel` | 中止或暂停并总结异步子 Agent | 支持 `requestSummary: true` 优雅暂停并自动降档快速总结（批量传 `async: true` 配合 `wait` 回收），或直接中止并可选清理 worktree |
+| `supplier_agent_cancel` | 中止或暂停并总结异步子 Agent | 支持 `requestSummary: true` 由原进程原地接管进入 `summarizing` 并保留完整未压缩上下文快速汇总（批量传 `async: true` 配合 `wait` 回收） |
 | `supplier_agent_continue` | 续接已有子 Agent 会话 | 基于 `sessionId` 追问或要求子 Agent 修复问题（自动保留已挂载的 `mcpServers`） |
 | `supplier_agent_status` | 查询会话轨迹、Diff 或列出会话 | 查看工具调用记录、`fileDiffs` 与状态 |
 

@@ -279,6 +279,7 @@ describe('mcp.mjs stdio MCP server end-to-end (v1.5.0)', () => {
       'supplier_agent_status',
       'supplier_agent_start',
       'supplier_agent_wait',
+      'supplier_agent_message',
       'supplier_agent_merge',
       'supplier_agent_cancel',
       'supplier_app_status',

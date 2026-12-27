@@ -1,10 +1,19 @@
 import { pluginDataPath } from './data_paths.mjs'
 import { randomUUID } from 'node:crypto'
-import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
+import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import path from 'node:path'
 import { createToolExecutor } from './agent_tools.mjs'
-import { defaultHealthStore, isCoolingDown, pickFallbackModel, recordFailure, recordSuccess } from './health.mjs'
+import {
+  defaultHealthStore,
+  formatCooldownHuman,
+  inferQuotaGroup,
+  isCoolingDown,
+  pickFallbackModel,
+  recordFailure,
+  recordSuccess,
+  recordTaskOutcome,
+} from './health.mjs'
 import {
   defaultActiveBindingsPath,
   loadActiveConversation,
@@ -115,6 +124,7 @@ const MAX_LIVE_ASKS = 20
 const MAX_LIVE_ASK_AGE_MS = 3 * 86_400_000
 const STRAY_TMP_MAX_AGE_MS = 5 * 60_000
 
+const ACTIVE_WORKER_STATUSES = new Set(['running', 'summarizing', 'queued'])
 const ARCHIVABLE_SESSION_STATUSES = new Set(['completed', 'max_turns', 'cancelled', 'error', 'interrupted'])
 const ARCHIVE_PROTOCOL_MAX_CHARS = 120_000
 const ARCHIVE_PROTOCOL_KEEP_RECENT = 8
@@ -125,6 +135,113 @@ const ARCHIVE_REASONING_OLD_CHARS = 220
 const ARCHIVE_TOOL_ARG_CHARS = 400
 const ARCHIVE_TOOL_ARG_FIELD_CHARS = 160
 const ARCHIVE_TOOL_SUMMARY_CHARS = 300
+const DEFAULT_QUOTA_GROUP_CONCURRENCY = 1
+
+export const DEFAULT_AGENT_PAUSE_SUMMARY_PROMPT = '主代理已请求你暂时停下工具调用并先交出一份阶段性总结。请不要再调用任何工具，直接基于目前已完成的工作简洁汇报：1) 已完成项与具体修改的文件；2) 关键发现与验证结果；3) 尚未完成项与卡点；4) 如后续续跑建议从哪一步接着做。'
+
+export function isActiveWorkerStatus(status) {
+  return ACTIVE_WORKER_STATUSES.has(String(status || ''))
+}
+
+function controlFilePath(sessionsDir, sessionId) {
+  const clean = String(sessionId || '').trim()
+  if (!/^[a-zA-Z0-9_-]{3,80}$/.test(clean)) return null
+  return path.join(sessionsDir, `${clean}.control.json`)
+}
+
+function clearControlFile(sessionsDir, sessionId) {
+  const file = controlFilePath(sessionsDir, sessionId)
+  if (file && existsSync(file)) {
+    try { unlinkSync(file) } catch {}
+  }
+}
+
+function readControlFile(sessionsDir, sessionId) {
+  const file = controlFilePath(sessionsDir, sessionId)
+  if (!file || !existsSync(file)) return null
+  try {
+    const parsed = JSON.parse(readFileSync(file, 'utf8'))
+    return parsed && typeof parsed === 'object' ? parsed : null
+  } catch {
+    return null
+  }
+}
+
+function inboxFilePath(sessionsDir, sessionId) {
+  const clean = String(sessionId || '').trim()
+  if (!/^[a-zA-Z0-9_-]{3,80}$/.test(clean)) return null
+  return path.join(sessionsDir, `${clean}.inbox.jsonl`)
+}
+
+function clearInboxFile(sessionsDir, sessionId) {
+  const file = inboxFilePath(sessionsDir, sessionId)
+  if (file && existsSync(file)) {
+    try { unlinkSync(file) } catch {}
+  }
+}
+
+function readInboxMessages(sessionsDir, sessionId) {
+  const file = inboxFilePath(sessionsDir, sessionId)
+  if (!file || !existsSync(file)) return []
+  try {
+    const lines = readFileSync(file, 'utf8').split(/\r?\n/).filter(Boolean)
+    const out = []
+    for (const line of lines) {
+      try {
+        const parsed = JSON.parse(line)
+        if (parsed && typeof parsed === 'object' && parsed.messageId && parsed.message) {
+          out.push(parsed)
+        }
+      } catch {}
+    }
+    return out
+  } catch {
+    return []
+  }
+}
+
+export function detectMalformedFinalAnswer(text) {
+  const raw = String(text || '')
+  const trimmed = raw.trim()
+  if (!trimmed) {
+    return { malformed: true, reason: 'empty_answer', detail: '模型返回空白结果' }
+  }
+  const hasRawMarkupToken = /<[｜|]DSML[｜|][^>]*>|<(?:tool_call|function_calls|antml:function_calls)\b|<invoke\s+name\s*=/i.test(trimmed)
+  if (!hasRawMarkupToken) {
+    return { malformed: false, reason: '', detail: '' }
+  }
+  // Strip fenced code blocks and inline code so code reviews quoting markup tags do not trigger false positives.
+  const withoutCode = trimmed
+    .replace(/```[\s\S]*?```/g, ' ')
+    .replace(/`[^`\r\n]+`/g, ' ')
+  const startsWithMarkup = /^\s*(?:<[｜|]DSML[｜|]|<(?:tool_call|function_calls|antml:function_calls)\b|<invoke\s+name\s*=)/i.test(trimmed)
+  const strippedProse = withoutCode
+    .replace(/<[｜|]DSML[｜|][\s\S]*?<\/[｜|]DSML[｜|][^>]*>/gi, ' ')
+    .replace(/<\/?[｜|]DSML[｜|][^>]*>/gi, ' ')
+    .replace(/<(tool_call|function_calls|antml:function_calls)[\s\S]*?<\/\1>/gi, ' ')
+    .replace(/<invoke\b[\s\S]*?<\/invoke>/gi, ' ')
+    .replace(/<\/?(?:tool_call|function_calls|antml:function_calls|invoke|parameter)\b[^>]*>/gi, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+  if (startsWithMarkup || (/<[｜|]DSML[｜|]|<(?:tool_call|function_calls|antml:function_calls)\b|<invoke\s+name\s*=/i.test(withoutCode) && strippedProse.length < 24)) {
+    return { malformed: true, reason: 'raw_tool_markup', detail: '最终回复包含未执行的原始工具调用标记，缺少有效正文报告' }
+  }
+  return { malformed: false, reason: '', detail: '' }
+}
+
+export function inferVerificationStatus(toolTrace = []) {
+  const trace = Array.isArray(toolTrace) ? toolTrace : []
+  const verifyRe = /(?:^|\s|&&|;|\|)(?:node\s+--test|npm\s+(?:test|run\s+(?:test|build|check|lint|typecheck))|pnpm\s+(?:test|build|lint)|yarn\s+(?:test|build)|pytest|python(?:\d+(?:\.\d+)?)?\s+-m\s+(?:unittest|pytest)|cargo\s+(?:test|check|clippy|build)|go\s+test|mvn\s+test|gradle\s+test|tsc\b|vitest|jest|check_config\.py)/i
+  let lastVerify = null
+  for (const tr of trace) {
+    if (!tr || tr.tool !== 'run_command') continue
+    const cmd = String(tr.args?.command || tr.args?.cmd || tr.summary || '')
+    if (!verifyRe.test(cmd)) continue
+    lastVerify = tr
+  }
+  if (!lastVerify) return 'not_run'
+  return lastVerify.ok === false ? 'failed' : 'passed'
+}
 
 function liveStateFilePath(sessionsDir, sessionId) {
   const clean = String(sessionId || '').trim()
@@ -151,14 +268,16 @@ function readLiveStateOverlay(sessionId, sessionsDir) {
 }
 
 function mergeLiveStateOverlay(raw, overlay) {
-  if (!raw || raw.status !== 'running' || !overlay || overlay.id !== raw.id) return raw
+  if (!raw || !isActiveWorkerStatus(raw.status) || !overlay || overlay.id !== raw.id) return raw
   const rawTs = Number(raw.updatedAt) || 0
   const liveTs = Number(overlay.updatedAt) || 0
   if (liveTs < rawTs) return raw
   return {
     ...raw,
+    ...(overlay.status && isActiveWorkerStatus(overlay.status) ? { status: overlay.status } : {}),
     ...(overlay.ownerPid ? { ownerPid: overlay.ownerPid } : {}),
     currentTurn: overlay.currentTurn ?? raw.currentTurn,
+    modelTurns: overlay.modelTurns ?? raw.modelTurns,
     maxTurns: overlay.maxTurns ?? raw.maxTurns,
     lastTool: typeof overlay.lastTool === 'string' ? overlay.lastTool : raw.lastTool,
     live: overlay.live !== undefined ? overlay.live : raw.live,
@@ -255,7 +374,7 @@ export function isPidAlive(pid) {
 }
 
 function reconcileZombieRecord(raw, filePath, { now = Date.now() } = {}) {
-  if (!raw || raw.status !== 'running') return raw
+  if (!raw || !isActiveWorkerStatus(raw.status)) return raw
   if (raw.id && runningTasks.has(raw.id)) return raw
   const pid = Number(raw.ownerPid) || 0
   const updatedAt = Number(raw.updatedAt) || 0
@@ -492,7 +611,7 @@ export function pruneStaleSessionFiles(sessionsDir = defaultSessionsDir(), {
     if (!existsSync(sessionsDir)) return 0
     const allNames = readdirSync(sessionsDir)
     const entries = allNames
-      .filter(f => f.endsWith('.json') && !f.endsWith('.live.json'))
+      .filter(f => f.endsWith('.json') && !f.endsWith('.live.json') && !f.endsWith('.control.json'))
       .map(f => {
         const full = path.join(sessionsDir, f)
         const id = f.slice(0, -5)
@@ -522,6 +641,8 @@ export function pruneStaleSessionFiles(sessionsDir = defaultSessionsDir(), {
         } catch {}
         clearCancelFlag(sessionsDir, e.id)
         clearLiveStateFile(sessionsDir, e.id)
+        clearControlFile(sessionsDir, e.id)
+        clearInboxFile(sessionsDir, e.id)
       } else {
         kept.push(e)
         keptIds.add(e.id)
@@ -540,6 +661,20 @@ export function pruneStaleSessionFiles(sessionsDir = defaultSessionsDir(), {
         } catch {}
         continue
       }
+      if (f.endsWith('.control.json')) {
+        const id = f.slice(0, -13)
+        if (!keptIds.has(id)) {
+          try { unlinkSync(full); deleted++ } catch {}
+        }
+        continue
+      }
+      if (f.endsWith('.inbox.jsonl')) {
+        const id = f.slice(0, -12)
+        if (!keptIds.has(id)) {
+          try { unlinkSync(full); deleted++ } catch {}
+        }
+        continue
+      }
       if (f.endsWith('.live.json')) {
         const id = f.slice(0, -10)
         if (!keptIds.has(id)) {
@@ -550,7 +685,7 @@ export function pruneStaleSessionFiles(sessionsDir = defaultSessionsDir(), {
           try {
             const jFile = sessionFilePath(sessionsDir, id)
             const raw = jFile && existsSync(jFile) ? JSON.parse(readFileSync(jFile, 'utf8')) : null
-            if (!raw || raw.status !== 'running') {
+            if (!raw || !isActiveWorkerStatus(raw.status)) {
               unlinkSync(full)
               deleted++
             }
@@ -570,7 +705,7 @@ export function pruneStaleSessionFiles(sessionsDir = defaultSessionsDir(), {
           if (now - st.mtimeMs > 10_000) {
             const jFile = sessionFilePath(sessionsDir, id)
             const raw = jFile && existsSync(jFile) ? JSON.parse(readFileSync(jFile, 'utf8')) : null
-            if (!raw || raw.status !== 'running') {
+            if (!raw || !isActiveWorkerStatus(raw.status)) {
               unlinkSync(full)
               deleted++
             }
@@ -600,7 +735,7 @@ function mergedFileDiffs(session) {
 }
 
 function persistLiveState(session, sessionsDir = defaultSessionsDir()) {
-  if (!session || session.status !== 'running') return
+  if (!session || !isActiveWorkerStatus(session.status)) return
   const liveFile = liveStateFilePath(sessionsDir, session.id)
   if (!liveFile) return
   try {
@@ -610,6 +745,7 @@ function persistLiveState(session, sessionsDir = defaultSessionsDir()) {
       status: session.status,
       ownerPid: process.pid,
       currentTurn: session.currentTurn || 0,
+      modelTurns: Number(session.modelTurns) || session.currentTurn || 0,
       maxTurns: session.maxTurns || 30,
       lastTool: session.lastTool || '',
       live: session.live || null,
@@ -634,6 +770,7 @@ function persistSession(session, sessionsDir = defaultSessionsDir()) {
   if (!file) return
   try {
     mkdirSync(sessionsDir, { recursive: true })
+    const isActive = isActiveWorkerStatus(session.status)
     const rawData = {
       id: session.id,
       ref: session.ref,
@@ -663,19 +800,34 @@ function persistSession(session, sessionsDir = defaultSessionsDir()) {
       ...(session.advisorRequest ? { advisorRequest: session.advisorRequest } : {}),
       ...(Array.isArray(session.advisorHistory) && session.advisorHistory.length ? { advisorHistory: session.advisorHistory.slice(-12) } : {}),
       status: session.status,
-      ...(session.status === 'running' ? { ownerPid: process.pid } : {}),
+      ...(isActive ? { ownerPid: process.pid } : {}),
       currentTurn: session.currentTurn || 0,
+      modelTurns: Number(session.modelTurns) || 0,
+      runEpoch: Number(session.runEpoch) || 0,
+      ...(session.runStartedAt ? { runStartedAt: session.runStartedAt } : {}),
+      ...(session.totalActiveMs > 0 ? { totalActiveMs: session.totalActiveMs } : {}),
       maxTurns: session.maxTurns || 30,
       lastTool: session.lastTool || '',
-      live: session.status === 'running' ? (session.live || null) : null,
+      live: isActive ? (session.live || null) : null,
       ...(session.metrics ? { metrics: session.metrics } : {}),
+      ...(session.stopReason ? { stopReason: session.stopReason } : {}),
+      ...(session.summaryStatus ? { summaryStatus: session.summaryStatus } : {}),
+      ...(session.deliveryQuality ? { deliveryQuality: session.deliveryQuality } : {}),
+      ...(session.verificationStatus ? { verificationStatus: session.verificationStatus } : {}),
+      ...(session.preserveContextForSummary ? { preserveContextForSummary: true } : {}),
+      ...(session.queueInfo ? { queueInfo: session.queueInfo } : {}),
+      ...(Array.isArray(session.ackedMessageIds) && session.ackedMessageIds.length ? { ackedMessageIds: session.ackedMessageIds.slice(-64) } : {}),
+      ...(Array.isArray(session.messageReceipts) && session.messageReceipts.length ? { messageReceipts: session.messageReceipts.slice(-20) } : {}),
+      ...(Array.isArray(session.handledPauseRequestIds) && session.handledPauseRequestIds.length ? { handledPauseRequestIds: session.handledPauseRequestIds.slice(-16) } : {}),
+      ...(session.activePauseRequestId ? { activePauseRequestId: session.activePauseRequestId } : {}),
       worktree: session.worktree || null,
       lastAnswer: session.lastAnswer,
       lastError: session.lastError,
       createdAt: session.createdAt,
       updatedAt: session.updatedAt,
     }
-    const data = ARCHIVABLE_SESSION_STATUSES.has(session.status)
+    const shouldCompact = ARCHIVABLE_SESSION_STATUSES.has(session.status) && !session.preserveContextForSummary
+    const data = shouldCompact
       ? compactSessionForArchive(rawData)
       : rawData
     const tmp = `${file}.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 6)}.tmp`
@@ -687,12 +839,12 @@ function persistSession(session, sessionsDir = defaultSessionsDir()) {
       try { unlinkSync(tmp) } catch {}
       writeFileSync(file, payload, 'utf8')
     }
-    if (session.status !== 'running') {
+    if (!isActive) {
       clearLiveStateFile(sessionsDir, session.id)
     }
     const now = Date.now()
     const lastGc = lastSessionGcAt.get(sessionsDir) || 0
-    if (session.status !== 'running' || (now - lastGc) >= SESSION_GC_INTERVAL_MS) {
+    if (!isActive || (now - lastGc) >= SESSION_GC_INTERVAL_MS) {
       lastSessionGcAt.set(sessionsDir, now)
       pruneStaleSessionFiles(sessionsDir, { preserveId: session.id, now })
     }
@@ -705,7 +857,7 @@ function loadRawPersistedSession(sessionId, sessionsDir = defaultSessionsDir()) 
   try {
     const raw = JSON.parse(readFileSync(file, 'utf8'))
     if (!raw || typeof raw !== 'object') return null
-    const merged = raw.status === 'running'
+    const merged = isActiveWorkerStatus(raw.status)
       ? mergeLiveStateOverlay(raw, readLiveStateOverlay(raw.id || sessionId, sessionsDir))
       : raw
     return reconcileZombieRecord(merged, file)
@@ -795,10 +947,24 @@ function hydrateSession(sessionId, { sessionsDir = defaultSessionsDir(), provide
     advisorHistory: Array.isArray(raw.advisorHistory) ? raw.advisorHistory.slice(-12) : [],
     status: raw.status || 'completed',
     currentTurn: Number(raw.currentTurn) || 0,
+    modelTurns: Number(raw.modelTurns) || Number(raw.currentTurn) || 0,
+    runEpoch: Number(raw.runEpoch) || 0,
+    runStartedAt: Number(raw.runStartedAt) || 0,
+    totalActiveMs: Number(raw.totalActiveMs) || 0,
     maxTurns: Number(raw.maxTurns) || 30,
     lastTool: String(raw.lastTool || ''),
     live: raw.live && typeof raw.live === 'object' ? raw.live : null,
     metrics: raw.metrics && typeof raw.metrics === 'object' ? raw.metrics : null,
+    stopReason: String(raw.stopReason || ''),
+    summaryStatus: String(raw.summaryStatus || ''),
+    deliveryQuality: String(raw.deliveryQuality || ''),
+    verificationStatus: String(raw.verificationStatus || ''),
+    preserveContextForSummary: Boolean(raw.preserveContextForSummary),
+    queueInfo: raw.queueInfo && typeof raw.queueInfo === 'object' ? raw.queueInfo : null,
+    ackedMessageIds: Array.isArray(raw.ackedMessageIds) ? raw.ackedMessageIds.slice(-64) : [],
+    messageReceipts: Array.isArray(raw.messageReceipts) ? raw.messageReceipts.slice(-20) : [],
+    handledPauseRequestIds: Array.isArray(raw.handledPauseRequestIds) ? raw.handledPauseRequestIds.slice(-16) : [],
+    activePauseRequestId: String(raw.activePauseRequestId || ''),
     worktree,
     lastAnswer: String(raw.lastAnswer || ''),
     lastError: String(raw.lastError || ''),
@@ -1154,6 +1320,7 @@ export function pickSummaryReasoning(currentReasoning = '', supportedEfforts = [
 async function executeLoop(session, {
   maxTurns,
   disableTools = false,
+  summarizingMode = false,
   reasoning: reasoningOverride,
   timeoutMs = DEFAULT_AGENT_TIMEOUT_MS,
   idleTimeoutMs = DEFAULT_AGENT_IDLE_TIMEOUT_MS,
@@ -1165,12 +1332,25 @@ async function executeLoop(session, {
   healthStore = defaultHealthStore(),
   sessionsDir = defaultSessionsDir(),
   controller: externalController,
+  pauseBridge = null,
   signal: externalSignal,
   retryBackoffsMs = DEFAULT_RETRY_BACKOFFS_MS,
   maxAutoContinues = MAX_AUTO_CONTINUES,
 } = {}) {
   const effectiveReasoning = reasoningOverride !== undefined ? String(reasoningOverride || '') : session.reasoning
   const startedAt = Date.now()
+  session.runEpoch = (Number(session.runEpoch) || 0) + 1
+  const currentRunEpoch = session.runEpoch
+  session.runStartedAt = startedAt
+  session.preserveContextForSummary = false
+  session.queueInfo = null
+  session.stopReason = ''
+  session.summaryStatus = ''
+  session.deliveryQuality = ''
+  if (!Array.isArray(session.ackedMessageIds)) session.ackedMessageIds = []
+  if (!Array.isArray(session.messageReceipts)) session.messageReceipts = []
+  if (!Array.isArray(session.handledPauseRequestIds)) session.handledPauseRequestIds = []
+  session.activePauseRequestId = ''
   let turnLimit = resolveWorkerTurnLimit(maxTurns)
   const isUnlimited = () => turnLimit === -1
   const turnLabel = t => (isUnlimited() ? `${t}/∞` : `${t}/${turnLimit}`)
@@ -1183,6 +1363,17 @@ async function executeLoop(session, {
     : (deadlineMs >= 60_000 ? Math.min(45_000, Math.floor(deadlineMs * 0.2)) : 0)
   const softDeadlineAt = wrapReserve > 0 ? (startedAt + deadlineMs - wrapReserve) : 0
   const controller = externalController || new AbortController()
+  const loopController = new AbortController()
+  const onOuterAbortForLoop = () => {
+    if (!loopController.signal.aborted) {
+      loopController.abort(controller.signal.reason || new Error('任务中止'))
+    }
+  }
+  if (controller.signal.aborted) {
+    onOuterAbortForLoop()
+  } else {
+    controller.signal.addEventListener('abort', onOuterAbortForLoop, { once: true })
+  }
   let unlinkExternalSignal = null
   if (externalSignal) {
     if (externalSignal.aborted) {
@@ -1221,7 +1412,7 @@ async function executeLoop(session, {
   }
   const reasoningParts = []
   let turnsUsed = 0
-  let lastText = ''
+  let lastProgressText = ''
   let stitchedAnswer = ''
   let lastToolSig = ''
   let repeatToolCount = 0
@@ -1229,6 +1420,9 @@ async function executeLoop(session, {
   let unknownToolCount = 0
   let loopStopReason = ''
   let stoppedBySoftTimeout = false
+  let stoppedByWrapUpMessage = false
+  let pausedByRequest = null
+  let malformedAutoRetried = false
   let autoContinueCount = 0
   const retryLimit = Math.max(0, Math.min(5, Math.floor(Number(maxAutoContinues) ?? MAX_AUTO_CONTINUES)))
   const backoffs = Array.isArray(retryBackoffsMs) && retryBackoffsMs.length ? retryBackoffsMs : DEFAULT_RETRY_BACKOFFS_MS
@@ -1352,7 +1546,7 @@ async function executeLoop(session, {
     }
   }
 
-  session.status = 'running'
+  session.status = summarizingMode ? 'summarizing' : 'running'
   if (!disableTools) session.maxTurns = turnLimit
   session.currentTurn = 0
   session.live = {
@@ -1368,6 +1562,7 @@ async function executeLoop(session, {
   }
   session.updatedAt = Date.now()
   clearCancelFlag(sessionsDir, session.id)
+  clearControlFile(sessionsDir, session.id)
   persistSession(session, sessionsDir)
 
   let livePersistTimer = null
@@ -1397,7 +1592,7 @@ async function executeLoop(session, {
     if (livePersistTimer) return
     livePersistTimer = setTimeout(() => {
       livePersistTimer = null
-      if (session.status !== 'running') return
+      if (!isActiveWorkerStatus(session.status)) return
       session.updatedAt = Date.now()
       if (session.live) session.live.updatedAt = session.updatedAt
       persistLiveState(session, sessionsDir)
@@ -1406,14 +1601,106 @@ async function executeLoop(session, {
     livePersistTimer.unref?.()
   }
 
+  const triggerPauseSummary = req => {
+    if (controller.signal.aborted || pausedByRequest || session.status === 'summarizing') return false
+    const reqId = String(req?.requestId || `ps_${Date.now()}`).trim()
+    if (session.handledPauseRequestIds.includes(reqId)) return false
+    if (req?.runEpoch && Number(req.runEpoch) !== currentRunEpoch) return false
+    pausedByRequest = {
+      requestId: reqId,
+      prompt: String(req?.prompt || '').trim() || DEFAULT_AGENT_PAUSE_SUMMARY_PROMPT,
+      requestedAt: Number(req?.requestedAt) || Date.now(),
+    }
+    session.activePauseRequestId = reqId
+    clearControlFile(sessionsDir, session.id)
+    if (!loopController.signal.aborted) {
+      const pauseErr = new Error('主代理请求暂停并生成阶段性总结')
+      pauseErr.isPauseSummary = true
+      pauseErr.requestId = reqId
+      loopController.abort(pauseErr)
+    }
+    emitActivity(true)
+    return true
+  }
+  if (pauseBridge && typeof pauseBridge === 'object') {
+    pauseBridge.requestPauseSummary = triggerPauseSummary
+  }
+
+  const drainInboxMessages = currentTurnNum => {
+    const msgs = readInboxMessages(sessionsDir, session.id)
+    if (!msgs.length) return { count: 0, wrapUpRequested: false, wrapUpMessage: '' }
+    const ackedSet = new Set(session.ackedMessageIds)
+    let count = 0
+    let wrapUpRequested = false
+    let wrapUpMessage = ''
+    for (const m of msgs) {
+      if (ackedSet.has(m.messageId)) continue
+      ackedSet.add(m.messageId)
+      session.ackedMessageIds.push(m.messageId)
+      if (session.ackedMessageIds.length > 64) session.ackedMessageIds = session.ackedMessageIds.slice(-64)
+      const prio = ['normal', 'high', 'wrap_up'].includes(m.priority) ? m.priority : 'normal'
+      const body = String(m.message || '').trim()
+      if (!body) continue
+      const header = prio === 'wrap_up'
+        ? `[主代理运行中收尾指令 #${m.messageId} — 请在本轮停止新增调研/改动并直接整理最终报告]`
+        : `[主代理运行中指令 (${prio}) #${m.messageId}]`
+      appendUserMessageToProtocol(session.protocol, session.protocolMessages, `${header}\n${body}`)
+      session.messageReceipts.push({
+        messageId: m.messageId,
+        priority: prio,
+        turn: currentTurnNum,
+        ackedAt: Date.now(),
+        preview: body.slice(0, 120),
+      })
+      if (session.messageReceipts.length > 20) session.messageReceipts = session.messageReceipts.slice(-20)
+      count++
+      if (prio === 'wrap_up') {
+        wrapUpRequested = true
+        wrapUpMessage = body
+      }
+    }
+    if (count > 0) {
+      flushLivePersist()
+    }
+    return { count, wrapUpRequested, wrapUpMessage }
+  }
+
+  const finalizeActiveTiming = status => {
+    const runMs = Math.max(0, Date.now() - startedAt)
+    session.totalActiveMs = (Number(session.totalActiveMs) || 0) + runMs
+    if (['completed', 'incomplete', 'error', 'cancelled'].includes(status)) {
+      try {
+        recordTaskOutcome(session.ref, {
+          status,
+          durationMs: runMs,
+          inputTokens: Number(session.metrics?.inputTokens) || 0,
+          outputTokens: Number(session.metrics?.outputTokens) || 0,
+          toolCalls: session.toolTrace.length,
+          modelTurns: Number(session.modelTurns) || turnsUsed,
+          role: session.role || '',
+        }, healthStore)
+      } catch {}
+    }
+    return runMs
+  }
+
   const cancelPollTimer = setInterval(() => {
     if (controller.signal.aborted) return
+    const ctrl = readControlFile(sessionsDir, session.id)
+    if (ctrl?.action === 'pause_summary') {
+      if (ctrl.runEpoch && Number(ctrl.runEpoch) !== currentRunEpoch) {
+        clearControlFile(sessionsDir, session.id)
+      } else {
+        triggerPauseSummary(ctrl)
+        return
+      }
+    }
     const flag = cancelFlagPath(sessionsDir, session.id)
     if (flag && existsSync(flag)) {
       clearCancelFlag(sessionsDir, session.id)
       controller.abort(new Error('用户在对话抽屉中取消了子任务'))
     }
-  }, 400)
+  }, 250)
   cancelPollTimer.unref?.()
 
   const runToolCall = async (tc, turn, activeSlot = null) => {
@@ -1602,6 +1889,18 @@ async function executeLoop(session, {
   try {
     const loopLimit = disableTools ? 1 : turnLimit
     for (let turn = 1; (!disableTools && isUnlimited()) || turn <= loopLimit; turn++) {
+      if (pausedByRequest) {
+        loopStopReason = '收到主代理暂停并总结请求，已停止工具循环并转入无工具汇总'
+        break
+      }
+      if (!disableTools) {
+        const inboxPre = drainInboxMessages(turn)
+        if (inboxPre.wrapUpRequested) {
+          stoppedByWrapUpMessage = true
+          loopStopReason = '收到主代理运行中收尾指令，已转入无工具最终汇总'
+          break
+        }
+      }
       if (turn > 1 && softDeadlineAt > 0 && Date.now() >= softDeadlineAt && !controller.signal.aborted) {
         stoppedBySoftTimeout = true
         loopStopReason = `已接近总运行时间上限（${Math.round(deadlineMs / 1000)} 秒），自动转入无工具最终汇总`
@@ -1609,6 +1908,7 @@ async function executeLoop(session, {
       }
       turnsUsed = turn
       session.currentTurn = turn
+      session.modelTurns = (Number(session.modelTurns) || 0) + 1
       session.live = {
         turn,
         phase: 'connecting',
@@ -1656,7 +1956,7 @@ async function executeLoop(session, {
             system: turnSystem,
             reasoning: effectiveReasoning,
             tools: disableTools ? [] : [...session.executor.definitions, ...buildAdvisorToolDefinitions(session)],
-            signal: controller.signal,
+            signal: loopController.signal,
             idleTimeoutMs: effectiveIdleMs > 0 ? Math.min(effectiveIdleMs, deadlineMs) : Math.min(240_000, deadlineMs),
             providers,
             onUsage: u => {
@@ -1698,6 +1998,10 @@ async function executeLoop(session, {
         } catch (turnErr) {
           endModelCall()
           if (hasUsage) session.metrics = buildMetrics()
+          if (pausedByRequest && !controller.signal.aborted) {
+            res = null
+            break
+          }
           const errMsg = redactText(turnErr?.message || turnErr || '', providers)
           if (
             turn === 1
@@ -1739,14 +2043,22 @@ async function executeLoop(session, {
             total: isUnlimited() ? turn : turnLimit,
             message: `第 ${turnLabel(turn)} 轮遇到可恢复流式中断，${Math.round(delayMs / 1000)}s 后第 ${autoContinueCount}/${retryLimit} 次自动续跑`,
           })
-          await sleepWithAbort(delayMs, controller.signal)
+          await sleepWithAbort(delayMs, loopController.signal)
+          if (pausedByRequest && !controller.signal.aborted) {
+            res = null
+            break
+          }
         }
+      }
+      if (!res && pausedByRequest && !controller.signal.aborted) {
+        loopStopReason = '收到主代理暂停并总结请求，已停止工具循环并转入无工具汇总'
+        break
       }
       recordSuccess(session.ref, Date.now() - turnStart, healthStore)
       if (!Array.isArray(session.turnReasonings)) session.turnReasonings = []
       session.turnReasonings.push(String(res.reasoning || '').slice(0, 16_000))
       if (res.reasoning) reasoningParts.push(res.reasoning)
-      if (res.text) lastText = res.text
+      if (res.text && res.toolCalls.length > 0) lastProgressText = res.text
 
       const isLengthTruncated = ['length', 'max_tokens', 'MAX_TOKENS', 'max_output_tokens'].includes(res.finishReason)
       if (isLengthTruncated && res.toolCalls.length > 0) {
@@ -1755,7 +2067,6 @@ async function executeLoop(session, {
 
       if (!res.toolCalls.length && isLengthTruncated && autoContinueCount < retryLimit && !controller.signal.aborted) {
         stitchedAnswer = stitchContinuationText(stitchedAnswer, res.text || '')
-        if (stitchedAnswer) lastText = stitchedAnswer
         appendAssistantFinal(session, res)
         appendUserMessageToProtocol(session.protocol, session.protocolMessages, buildLengthContinuePrompt(res.text || stitchedAnswer))
         autoContinueCount++
@@ -1773,13 +2084,101 @@ async function executeLoop(session, {
       }
 
       if (!res.toolCalls.length) {
-        const finalAnswer = stitchedAnswer ? stitchContinuationText(stitchedAnswer, res.text || '') : (res.text || '')
-        lastText = finalAnswer
+        let finalAnswer = stitchedAnswer ? stitchContinuationText(stitchedAnswer, res.text || '') : (res.text || '')
         appendAssistantFinal(session, res)
+        let answerCheck = detectMalformedFinalAnswer(finalAnswer)
+        if (answerCheck.malformed && !malformedAutoRetried && !disableTools && !controller.signal.aborted) {
+          malformedAutoRetried = true
+          session.status = 'summarizing'
+          session.live = {
+            turn: turn + 1,
+            phase: 'responding',
+            thinking: '',
+            text: '',
+            toolName: '',
+            toolArgsChars: 0,
+            activeTools: [],
+            startedAt,
+            updatedAt: Date.now(),
+          }
+          flushLivePersist()
+          appendUserMessageToProtocol(
+            session.protocol,
+            session.protocolMessages,
+            '[系统补交校验] 你上一条回复为空或包含未执行的原始工具调用标记（如 DSML / XML 标签），请勿输出任何原始工具标签，直接基于已完成的工作与已有证据输出清晰完整的最终交付报告。',
+          )
+          try {
+            beginModelCall()
+            const recoveryRes = await streamTurnWithTools({
+              ref: session.provider,
+              messages: session.protocolMessages,
+              system: `${session.system}\n\n[最终补交模式：严禁调用工具或输出原始工具标记，直接用纯正文给出完整交付报告。]`,
+              reasoning: pickSummaryReasoning(effectiveReasoning, session.provider?.reasoningEfforts),
+              tools: [],
+              signal: controller.signal,
+              idleTimeoutMs: effectiveIdleMs > 0 ? Math.min(effectiveIdleMs, deadlineMs) : Math.min(240_000, deadlineMs),
+              providers,
+              onDelta: chunk => {
+                if (chunk && session.live) {
+                  markFirstToken()
+                  session.live.phase = 'responding'
+                  if (session.live.text.length < 32_000) session.live.text += chunk
+                  scheduleLivePersist()
+                } else {
+                  emitActivity()
+                }
+              },
+              onReasoning: chunk => {
+                if (chunk && session.live) {
+                  markFirstToken()
+                  session.live.phase = 'thinking'
+                  if (session.live.thinking.length < 16_000) session.live.thinking += chunk
+                  scheduleLivePersist()
+                } else {
+                  emitActivity()
+                }
+              },
+              onKeepalive: () => emitActivity(),
+              onUsage: recordUsage,
+            })
+            endModelCall()
+            if (recoveryRes?.reasoning) {
+              session.turnReasonings.push(String(recoveryRes.reasoning).slice(0, 16_000))
+              reasoningParts.push(recoveryRes.reasoning)
+            }
+            if (recoveryRes?.text !== undefined) {
+              finalAnswer = recoveryRes.text || ''
+              appendAssistantFinal(session, recoveryRes)
+              answerCheck = detectMalformedFinalAnswer(finalAnswer)
+            }
+          } catch (recErr) {
+            endModelCall()
+            if (controller.signal.aborted) throw recErr
+          }
+        }
         await runWorkspaceAudit()
-        session.status = 'completed'
+        const verificationStatus = inferVerificationStatus(session.toolTrace)
+        session.verificationStatus = verificationStatus
+        if (answerCheck.malformed) {
+          const merged = Array.isArray(session.guardrailWarnings) ? [...session.guardrailWarnings] : []
+          const note = `交付报告校验未通过（${answerCheck.detail}），已标记为 incomplete 并保留完整上下文与工作树；请调用 continue({ disableTools: true }) 补交报告或核查已改文件。`
+          if (!merged.includes(note)) merged.push(note)
+          session.guardrailWarnings = merged
+          session.status = 'incomplete'
+          session.stopReason = answerCheck.reason
+          session.summaryStatus = 'malformed'
+          session.deliveryQuality = 'incomplete'
+          session.preserveContextForSummary = true
+        } else {
+          session.status = 'completed'
+          session.stopReason = summarizingMode ? 'paused_summary' : 'completed'
+          session.summaryStatus = 'ok'
+          session.deliveryQuality = 'complete'
+          session.preserveContextForSummary = false
+        }
         session.live = null
         session.lastAnswer = finalAnswer
+        const runMs = finalizeActiveTiming(session.status)
         flushLivePersist()
         const fullReasoning = reasoningParts.join('\n\n')
         return {
@@ -1787,11 +2186,17 @@ async function executeLoop(session, {
           ...(session.role ? { role: session.role } : {}),
           ref: session.ref,
           ...(session.fallbackFrom ? { fallbackFrom: session.fallbackFrom } : {}),
-          status: 'completed',
+          status: session.status,
+          stopReason: session.stopReason,
+          summaryStatus: session.summaryStatus,
+          deliveryQuality: session.deliveryQuality,
+          verificationStatus,
           answer: finalAnswer,
           ...(includeReasoning ? { reasoning: fullReasoning } : {}),
           reasoningChars: fullReasoning.length,
           turns: turnsUsed,
+          modelTurns: Number(session.modelTurns) || turnsUsed,
+          toolCallCount: session.toolTrace.length,
           filesModified: mergedFilesModified(session),
           fileDiffs: mergedFileDiffs(session),
           toolTrace: session.toolTrace,
@@ -1799,7 +2204,7 @@ async function executeLoop(session, {
           ...(session.guardrailWarnings?.length ? { guardrailWarnings: session.guardrailWarnings } : {}),
           ...(autoContinueCount > 0 ? { autoContinues: autoContinueCount } : {}),
           ...(session.worktree ? { isolated: true, worktreePath: session.worktree.worktreePath, worktreeStatus: session.worktree.status } : {}),
-          ms: Date.now() - startedAt,
+          ms: runMs,
         }
       }
       stitchedAnswer = ''
@@ -1866,6 +2271,7 @@ async function executeLoop(session, {
         session.advisorRequest = pendingMainAgentRequest
         session.live = null
         session.lastAnswer = banner
+        const runMs = finalizeActiveTiming('waiting_advisor')
         flushLivePersist()
         const fullReasoning = reasoningParts.join('\n\n')
         return {
@@ -1880,19 +2286,31 @@ async function executeLoop(session, {
           ...(includeReasoning ? { reasoning: fullReasoning } : {}),
           reasoningChars: fullReasoning.length,
           turns: turnsUsed,
+          modelTurns: Number(session.modelTurns) || turnsUsed,
+          toolCallCount: session.toolTrace.length,
           filesModified: mergedFilesModified(session),
           fileDiffs: mergedFileDiffs(session),
           toolTrace: session.toolTrace,
           ...(session.metrics ? { metrics: session.metrics } : {}),
           ...(session.guardrailWarnings?.length ? { guardrailWarnings: session.guardrailWarnings } : {}),
           ...(session.worktree ? { isolated: true, worktreePath: session.worktree.worktreePath, worktreeStatus: session.worktree.status } : {}),
-          ms: Date.now() - startedAt,
+          ms: runMs,
         }
       }
       const sig = JSON.stringify(toolResults.map((r, i) => [r.name, res.toolCalls[i]?.arguments || {}, r.ok, String(r.output || '').slice(0, 300)]))
       if (sig === lastToolSig) repeatToolCount++
       else { lastToolSig = sig; repeatToolCount = 1 }
       flushLivePersist()
+      if (pausedByRequest && !controller.signal.aborted) {
+        loopStopReason = '收到主代理暂停并总结请求，已停止工具循环并转入无工具汇总'
+        break
+      }
+      const inboxPost = drainInboxMessages(turn)
+      if (inboxPost.wrapUpRequested) {
+        stoppedByWrapUpMessage = true
+        loopStopReason = '收到主代理运行中收尾指令，已转入无工具最终汇总'
+        break
+      }
       if (repeatToolCount >= 6) {
         loopStopReason = '检测到连续重复工具调用，已进入最终汇总。'
         break
@@ -1904,32 +2322,42 @@ async function executeLoop(session, {
       }
     }
 
+    let wrapUpAnswer = ''
+    let wrapUpSucceeded = false
+    let wrapUpError = ''
     const cancelFlag = cancelFlagPath(sessionsDir, session.id)
     if (!controller.signal.aborted && !(cancelFlag && existsSync(cancelFlag))) {
+      session.status = 'summarizing'
+      session.live = {
+        turn: turnsUsed + 1,
+        phase: 'responding',
+        thinking: '',
+        text: '',
+        toolName: '',
+        toolArgsChars: 0,
+        activeTools: [],
+        startedAt,
+        updatedAt: Date.now(),
+      }
+      // Persist full uncompacted session with status='summarizing' so callers immediately see ack.
+      flushLivePersist()
       try {
         const ctxWin = inferContextWindow(session.provider, session.provider?.model, loadMixConfig().contextWindows)
         compactProtocolToolOutputs(session.protocol, session.protocolMessages, computeCompactionBudget(ctxWin))
-        session.live = {
-          turn: turnsUsed + 1,
-          phase: 'responding',
-          thinking: '',
-          text: '',
-          toolName: '',
-          toolArgsChars: 0,
-          activeTools: [],
-          startedAt,
-          updatedAt: Date.now(),
+        if (pausedByRequest?.prompt) {
+          appendUserMessageToProtocol(session.protocol, session.protocolMessages, pausedByRequest.prompt)
         }
-        flushLiveOverlay()
         const wrapLimitDesc = loopStopReason || `已达到最大工具轮次上限 (${turnLimit})`
+        const wrapReasoning = (stoppedBySoftTimeout || pausedByRequest || stoppedByWrapUpMessage) && reasoningOverride === undefined
+          ? pickSummaryReasoning(effectiveReasoning, session.provider?.reasoningEfforts)
+          : effectiveReasoning
+        session.modelTurns = (Number(session.modelTurns) || 0) + 1
         beginModelCall()
         const wrapRes = await streamTurnWithTools({
           ref: session.provider,
           messages: session.protocolMessages,
-          system: `${session.system}\n\n[${wrapLimitDesc}. Do NOT call any more tools. Synthesize and return all concrete findings, file paths, interfaces, completed work, and remaining items gathered from the tool outputs above.]`,
-          reasoning: stoppedBySoftTimeout && reasoningOverride === undefined
-            ? pickSummaryReasoning(effectiveReasoning, session.provider?.reasoningEfforts)
-            : effectiveReasoning,
+          system: `${session.system}\n\n[${wrapLimitDesc}. Do NOT call any more tools or output raw tool markup. Synthesize and return all concrete findings, file paths, interfaces, completed work, verification status, and remaining items gathered from the tool outputs above.]`,
+          reasoning: wrapReasoning,
           tools: [],
           signal: controller.signal,
           idleTimeoutMs: effectiveIdleMs > 0 ? Math.min(effectiveIdleMs, deadlineMs) : Math.min(240_000, deadlineMs),
@@ -1962,41 +2390,91 @@ async function executeLoop(session, {
           session.turnReasonings.push(String(wrapRes.reasoning).slice(0, 16_000))
           reasoningParts.push(wrapRes.reasoning)
         }
-        if (wrapRes?.text?.trim()) {
-          lastText = wrapRes.text
+        const check = detectMalformedFinalAnswer(wrapRes?.text || '')
+        if (!check.malformed) {
+          wrapUpAnswer = wrapRes.text
+          wrapUpSucceeded = true
           appendAssistantFinal(session, wrapRes)
+        } else {
+          wrapUpError = check.detail
         }
       } catch (wrapErr) {
         endModelCall()
         if (controller.signal.aborted) throw wrapErr
+        wrapUpError = redactText(wrapErr?.message || wrapErr || '总结请求失败', providers)
       }
     }
 
     await runWorkspaceAudit()
-    const softWrapSucceeded = stoppedBySoftTimeout && Boolean(lastText && lastText.trim())
+    const verificationStatus = inferVerificationStatus(session.toolTrace)
+    session.verificationStatus = verificationStatus
+    if (pausedByRequest?.requestId) {
+      if (!session.handledPauseRequestIds.includes(pausedByRequest.requestId)) {
+        session.handledPauseRequestIds.push(pausedByRequest.requestId)
+        if (session.handledPauseRequestIds.length > 16) session.handledPauseRequestIds = session.handledPauseRequestIds.slice(-16)
+      }
+      session.activePauseRequestId = ''
+    }
     if (stoppedBySoftTimeout) {
       const merged = Array.isArray(session.guardrailWarnings) ? [...session.guardrailWarnings] : []
-      const note = `已接近总运行时间上限（${Math.round(deadlineMs / 1000)} 秒），已触发优雅收尾汇总`
+      const note = wrapUpSucceeded
+        ? `已接近总运行时间上限（${Math.round(deadlineMs / 1000)} 秒），已触发优雅收尾汇总`
+        : `已接近总运行时间上限（${Math.round(deadlineMs / 1000)} 秒），但收尾汇总失败（${wrapUpError || '无有效正文'}）；已保留完整上下文与工作树，请调用 continue({ disableTools: true }) 补交报告`
+      if (!merged.includes(note)) merged.push(note)
+      session.guardrailWarnings = merged
+    } else if (!wrapUpSucceeded) {
+      const merged = Array.isArray(session.guardrailWarnings) ? [...session.guardrailWarnings] : []
+      const note = `收尾汇总未成功（${wrapUpError || '无有效正文'}），已标记为 incomplete 并保留完整上下文与工作树；请调用 continue({ disableTools: true }) 补交报告。`
       if (!merged.includes(note)) merged.push(note)
       session.guardrailWarnings = merged
     }
-    session.status = softWrapSucceeded ? 'completed' : 'max_turns'
+
+    if (wrapUpSucceeded) {
+      const isMaxTurnsCap = !pausedByRequest && !stoppedByWrapUpMessage && !stoppedBySoftTimeout
+      session.status = isMaxTurnsCap ? 'max_turns' : 'completed'
+      session.stopReason = pausedByRequest
+        ? 'paused_summary'
+        : (stoppedByWrapUpMessage ? 'wrap_up_message' : (stoppedBySoftTimeout ? 'soft_timeout_summary' : 'max_turns_summary'))
+      session.summaryStatus = 'ok'
+      session.deliveryQuality = isMaxTurnsCap ? 'partial_summary' : 'complete'
+      session.preserveContextForSummary = isMaxTurnsCap
+      session.lastAnswer = wrapUpAnswer
+    } else {
+      const isMaxTurnsCap = !pausedByRequest && !stoppedByWrapUpMessage && !stoppedBySoftTimeout
+      session.status = isMaxTurnsCap ? 'max_turns' : 'incomplete'
+      session.stopReason = pausedByRequest
+        ? 'paused_summary_failed'
+        : (stoppedBySoftTimeout ? 'soft_timeout_summary_failed' : (stoppedByWrapUpMessage ? 'wrap_up_summary_failed' : 'max_turns_summary_failed'))
+      session.summaryStatus = wrapUpError ? 'failed' : 'malformed'
+      session.deliveryQuality = 'incomplete'
+      session.preserveContextForSummary = true
+      session.lastAnswer = ''
+    }
     session.live = null
-    session.lastAnswer = lastText
+    const runMs = finalizeActiveTiming(session.status)
     flushLivePersist()
     const fullReasoning = reasoningParts.join('\n\n')
-    const fallbackMsg = loopStopReason || `已达到最大工具轮次上限 (${isUnlimited() ? 'repeat-guard' : turnLimit})，请基于 toolTrace 继续追问或缩小任务范围。`
+    const fallbackMsg = loopStopReason
+      ? `${loopStopReason}（汇总未成功：${wrapUpError || '无有效正文'}；已保留工作树与完整上下文，请调用 continue({ disableTools: true }) 补交报告）`
+      : `收尾汇总未成功（${wrapUpError || '无有效正文'}），请调用 continue({ disableTools: true }) 补交报告。`
     return {
       sessionId: session.id,
       ...(session.role ? { role: session.role } : {}),
       ref: session.ref,
       ...(session.fallbackFrom ? { fallbackFrom: session.fallbackFrom } : {}),
       status: session.status,
+      stopReason: session.stopReason,
+      summaryStatus: session.summaryStatus,
+      deliveryQuality: session.deliveryQuality,
+      verificationStatus,
       ...(stoppedBySoftTimeout ? { timedOutWrapUp: true } : {}),
-      answer: lastText || fallbackMsg,
+      ...(pausedByRequest ? { stoppedAndSummarized: wrapUpSucceeded, pauseRequestId: pausedByRequest.requestId } : {}),
+      answer: wrapUpSucceeded ? wrapUpAnswer : fallbackMsg,
       ...(includeReasoning ? { reasoning: fullReasoning } : {}),
       reasoningChars: fullReasoning.length,
       turns: turnsUsed,
+      modelTurns: Number(session.modelTurns) || turnsUsed,
+      toolCallCount: session.toolTrace.length,
       filesModified: mergedFilesModified(session),
       fileDiffs: mergedFileDiffs(session),
       toolTrace: session.toolTrace,
@@ -2004,21 +2482,25 @@ async function executeLoop(session, {
       ...(session.guardrailWarnings?.length ? { guardrailWarnings: session.guardrailWarnings } : {}),
       ...(autoContinueCount > 0 ? { autoContinues: autoContinueCount } : {}),
       ...(session.worktree ? { isolated: true, worktreePath: session.worktree.worktreePath, worktreeStatus: session.worktree.status } : {}),
-      ms: Date.now() - startedAt,
+      ms: runMs,
     }
   } catch (error) {
     const reasonText = String(controller.signal.reason?.message || error?.message || error || '')
     const isCancelled = controller.signal.aborted && (reasonText.includes('取消') || reasonText.includes('用户停止'))
     const isBudgetTimeout = controller.signal.aborted && isLocalBudgetTimeoutError(controller.signal.reason || error, reasonText)
     session.status = isCancelled ? 'cancelled' : 'error'
+    session.stopReason = isCancelled ? 'cancelled' : (isBudgetTimeout ? 'budget_timeout' : 'error')
+    session.deliveryQuality = 'incomplete'
+    session.preserveContextForSummary = Boolean(isCancelled || isBudgetTimeout)
     session.live = null
     session.lastError = redactText(reasonText, providers)
-    if (stitchedAnswer || lastText) {
-      session.lastAnswer = stitchedAnswer || lastText
+    if (stitchedAnswer || lastProgressText) {
+      session.lastAnswer = stitchedAnswer || lastProgressText
     }
     if (!isCancelled && !isBudgetTimeout) {
       recordFailure(session.ref, session.lastError, healthStore)
     }
+    const runMs = finalizeActiveTiming(session.status)
     flushLivePersist()
     if (isCancelled) {
       return {
@@ -2026,12 +2508,15 @@ async function executeLoop(session, {
         ...(session.role ? { role: session.role } : {}),
         ref: session.ref,
         status: 'cancelled',
-        answer: lastText || '',
+        stopReason: 'cancelled',
+        answer: lastProgressText || '',
         turns: turnsUsed,
+        modelTurns: Number(session.modelTurns) || turnsUsed,
+        toolCallCount: session.toolTrace.length,
         filesModified: mergedFilesModified(session),
         fileDiffs: mergedFileDiffs(session),
         toolTrace: session.toolTrace,
-        ms: Date.now() - startedAt,
+        ms: runMs,
       }
     }
     throw new Error(session.lastError)
@@ -2040,8 +2525,10 @@ async function executeLoop(session, {
     if (idleTimer) clearTimeout(idleTimer)
     clearInterval(cancelPollTimer)
     clearTimeout(timer)
+    controller.signal.removeEventListener('abort', onOuterAbortForLoop)
     unlinkExternalSignal?.()
     clearCancelFlag(sessionsDir, session.id)
+    clearControlFile(sessionsDir, session.id)
     if (runningTasks.get(session.id)?.controller === controller) {
       runningTasks.delete(session.id)
     }
@@ -2069,6 +2556,7 @@ export async function createAgentSession({
   mcpBridge,
   isolateWorktree = false,
   autoFallback = false,
+  queueOnQuota = false,
   reasoning = '',
   system = '',
   maxTurns,
@@ -2088,12 +2576,39 @@ export async function createAgentSession({
   let provider = resolveModelRef(ref, providers)
   let resolvedRef = `${provider.id}::${provider.model}`
   let fallbackFrom = ''
-  if (autoFallback && isCoolingDown(resolvedRef, healthStore).cooling) {
-    const fb = pickFallbackModel(resolvedRef, providers, { storePath: healthStore })
-    if (fb) {
-      fallbackFrom = resolvedRef
-      provider = fb
-      resolvedRef = fb.ref
+  let initialQuotaQueueInfo = null
+  const cd = isCoolingDown(resolvedRef, healthStore)
+  if (cd.cooling) {
+    if (autoFallback) {
+      const fb = pickFallbackModel(resolvedRef, providers, { storePath: healthStore })
+      if (fb) {
+        fallbackFrom = resolvedRef
+        provider = fb
+        resolvedRef = fb.ref
+      } else if (queueOnQuota) {
+        initialQuotaQueueInfo = {
+          reason: 'quota_cooldown',
+          quotaGroup: cd.quotaGroup || '',
+          sharedFromRef: cd.sharedFromRef || '',
+          estimatedStartAt: cd.until,
+          resetAtIso: cd.resetAtIso,
+          humanRemaining: cd.humanRemaining,
+          queuedAt: Date.now(),
+        }
+      }
+    } else if (queueOnQuota) {
+      initialQuotaQueueInfo = {
+        reason: 'quota_cooldown',
+        quotaGroup: cd.quotaGroup || '',
+        sharedFromRef: cd.sharedFromRef || '',
+        estimatedStartAt: cd.until,
+        resetAtIso: cd.resetAtIso,
+        humanRemaining: cd.humanRemaining,
+        queuedAt: Date.now(),
+      }
+    } else {
+      const sharedHint = cd.sharedFromRef ? `（同额度组 ${cd.quotaGroup} 由 ${cd.sharedFromRef} 触发）` : ''
+      throw new Error(`指定模型 ${resolvedRef} 当前处于额度/限流冷却中${sharedHint}，${cd.humanRemaining || '请稍后重试'}；因已锁定指定模型未自动切换，如需等待恢复请稍后重试或传 queueOnQuota: true。`)
     }
   }
 
@@ -2220,10 +2735,24 @@ export async function createAgentSession({
     guardrailWarnings: bindingWarnings,
     status: 'created',
     currentTurn: 0,
+    modelTurns: 0,
+    runEpoch: 0,
+    runStartedAt: 0,
+    totalActiveMs: 0,
     maxTurns: turnLimit,
     lastTool: '',
     live: null,
     metrics: null,
+    stopReason: '',
+    summaryStatus: '',
+    deliveryQuality: '',
+    verificationStatus: '',
+    preserveContextForSummary: false,
+    queueInfo: initialQuotaQueueInfo,
+    ackedMessageIds: [],
+    messageReceipts: [],
+    handledPauseRequestIds: [],
+    activePauseRequestId: '',
     worktree,
     lastAnswer: '',
     lastError: '',
@@ -2300,6 +2829,7 @@ export async function runSupplierAgent({
     auditLog,
   })
   const controller = new AbortController()
+  const pauseBridge = { requestPauseSummary: null }
   const promise = executeLoop(session, {
     maxTurns,
     timeoutMs,
@@ -2310,13 +2840,14 @@ export async function runSupplierAgent({
     onActivity,
     signal,
     controller,
+    pauseBridge,
     includeReasoning,
     healthStore,
     sessionsDir,
     retryBackoffsMs,
     maxAutoContinues,
   })
-  runningTasks.set(session.id, { promise: promise.catch(() => null), controller, startedAt: Date.now() })
+  runningTasks.set(session.id, { promise: promise.catch(() => null), controller, pauseBridge, startedAt: Date.now() })
   try {
     return await promise
   } finally {
@@ -2324,6 +2855,46 @@ export async function runSupplierAgent({
       runningTasks.delete(session.id)
     }
   }
+}
+
+function listActiveSessionsInQuotaGroup(quotaGroup, sessionsDir, excludeId = '', { healthStore } = {}) {
+  if (!quotaGroup) return []
+  const activeIds = new Set()
+  const check = (id, ref, status) => {
+    if (!id || id === excludeId) return
+    if (status !== 'running' && status !== 'summarizing') return
+    if (inferQuotaGroup(ref, { storePath: healthStore }) === quotaGroup) {
+      activeIds.add(id)
+    }
+  }
+  for (const s of sessions.values()) {
+    check(s.id, s.ref, s.status)
+  }
+  if (sessionsDir && existsSync(sessionsDir)) {
+    try {
+      for (const f of readdirSync(sessionsDir)) {
+        if (!f.endsWith('.json') || f.endsWith('.live.json') || f.endsWith('.control.json')) continue
+        const id = f.slice(0, -5)
+        if (id === excludeId || activeIds.has(id)) continue
+        const raw = loadRawPersistedSession(id, sessionsDir)
+        if (raw) check(raw.id || id, raw.ref, raw.status)
+      }
+    } catch {}
+  }
+  return [...activeIds]
+}
+
+function resolveQuotaGroupConcurrencyLimit(quotaGroup, maxGroupConcurrency) {
+  if (!quotaGroup) return 0
+  if (maxGroupConcurrency !== undefined && maxGroupConcurrency !== null) {
+    const n = Number(maxGroupConcurrency)
+    return Number.isFinite(n) && n > 0 ? Math.floor(n) : 0
+  }
+  const mixCfg = loadMixConfig()
+  const configured = Number(mixCfg?.quotaGroupConcurrency?.[quotaGroup])
+  if (Number.isFinite(configured) && configured > 0) return Math.floor(configured)
+  if (quotaGroup.endsWith('::codex')) return DEFAULT_QUOTA_GROUP_CONCURRENCY
+  return 0
 }
 
 export async function startSupplierAgent({
@@ -2339,6 +2910,8 @@ export async function startSupplierAgent({
   mcpBridge,
   isolateWorktree = false,
   autoFallback = true,
+  queueOnQuota = false,
+  maxGroupConcurrency,
   reasoning = '',
   system = '',
   maxTurns,
@@ -2359,6 +2932,7 @@ export async function startSupplierAgent({
   sessionsDir = defaultSessionsDir(),
   worktreesDir,
   auditLog,
+  queuePollMs = 400,
 }) {
   const session = await createAgentSession({
     ref,
@@ -2373,6 +2947,7 @@ export async function startSupplierAgent({
     mcpBridge,
     isolateWorktree,
     autoFallback,
+    queueOnQuota,
     reasoning,
     system,
     maxTurns,
@@ -2388,6 +2963,131 @@ export async function startSupplierAgent({
     auditLog,
   })
   const controller = new AbortController()
+  const pauseBridge = { requestPauseSummary: null }
+  const quotaGroup = inferQuotaGroup(session.ref, { storePath: healthStore })
+  const groupLimit = resolveQuotaGroupConcurrencyLimit(quotaGroup, maxGroupConcurrency)
+  const aheadIds = groupLimit > 0
+    ? listActiveSessionsInQuotaGroup(quotaGroup, sessionsDir, session.id, { healthStore })
+    : []
+  const mustQueueForConcurrency = groupLimit > 0 && aheadIds.length >= groupLimit
+  const mustQueueForCooldown = Boolean(session.queueInfo && session.queueInfo.reason === 'quota_cooldown')
+
+  if (mustQueueForConcurrency || mustQueueForCooldown) {
+    session.status = 'queued'
+    if (mustQueueForConcurrency && !mustQueueForCooldown) {
+      session.queueInfo = {
+        reason: 'quota_group_concurrency',
+        quotaGroup,
+        concurrencyLimit: groupLimit,
+        aheadSessionIds: aheadIds,
+        queuedAt: Date.now(),
+      }
+    }
+    session.updatedAt = Date.now()
+    persistSession(session, sessionsDir)
+    const pollStepMs = Math.max(50, Math.min(5000, Math.floor(Number(queuePollMs) || 400)))
+    const queuedPromise = (async () => {
+      try {
+        while (!controller.signal.aborted) {
+          const cancelFlag = cancelFlagPath(sessionsDir, session.id)
+          if (cancelFlag && existsSync(cancelFlag)) {
+            clearCancelFlag(sessionsDir, session.id)
+            controller.abort(new Error('编排主控取消了排队中的子任务'))
+            break
+          }
+          const cdNow = isCoolingDown(session.ref, healthStore)
+          const curAhead = groupLimit > 0
+            ? listActiveSessionsInQuotaGroup(quotaGroup, sessionsDir, session.id, { healthStore })
+            : []
+          if (!cdNow.cooling && (groupLimit <= 0 || curAhead.length < groupLimit)) {
+            break
+          }
+          if (cdNow.cooling) {
+            session.queueInfo = {
+              reason: 'quota_cooldown',
+              quotaGroup: cdNow.quotaGroup || quotaGroup,
+              sharedFromRef: cdNow.sharedFromRef || '',
+              estimatedStartAt: cdNow.until,
+              resetAtIso: cdNow.resetAtIso,
+              humanRemaining: cdNow.humanRemaining,
+              queuedAt: session.queueInfo?.queuedAt || Date.now(),
+            }
+          } else {
+            session.queueInfo = {
+              reason: 'quota_group_concurrency',
+              quotaGroup,
+              concurrencyLimit: groupLimit,
+              aheadSessionIds: curAhead,
+              queuedAt: session.queueInfo?.queuedAt || Date.now(),
+            }
+          }
+          session.updatedAt = Date.now()
+          persistSession(session, sessionsDir)
+          await sleepWithAbort(pollStepMs, controller.signal)
+        }
+        if (controller.signal.aborted) {
+          session.status = 'cancelled'
+          session.stopReason = 'cancelled_while_queued'
+          session.queueInfo = null
+          session.live = null
+          session.lastAnswer = ''
+          session.updatedAt = Date.now()
+          persistSession(session, sessionsDir)
+          return null
+        }
+        return await executeLoop(session, {
+          maxTurns,
+          timeoutMs,
+          idleTimeoutMs,
+          softWrapReserveMs,
+          providers,
+          onProgress,
+          onActivity,
+          includeReasoning,
+          healthStore,
+          sessionsDir,
+          controller,
+          pauseBridge,
+        })
+      } catch {
+        if (controller.signal.aborted && session.status === 'queued') {
+          session.status = 'cancelled'
+          session.stopReason = 'cancelled_while_queued'
+          session.queueInfo = null
+          session.live = null
+          session.updatedAt = Date.now()
+          persistSession(session, sessionsDir)
+        }
+        return null
+      } finally {
+        if (runningTasks.get(session.id)?.controller === controller) {
+          runningTasks.delete(session.id)
+        }
+      }
+    })()
+    runningTasks.set(session.id, { promise: queuedPromise, controller, pauseBridge, startedAt: Date.now() })
+    return {
+      sessionId: session.id,
+      ...(session.role ? { role: session.role } : {}),
+      ref: session.ref,
+      ...(session.fallbackFrom ? { fallbackFrom: session.fallbackFrom } : {}),
+      status: 'queued',
+      queueInfo: session.queueInfo,
+      cwd: session.cwd,
+      mode: session.mode,
+      allowExternalPaths: session.allowExternalPaths,
+      ...(session.advisorRef ? { advisorRef: session.advisorRef, advisorMaxUses: session.advisorMaxUses } : {}),
+      enableAskMain: session.enableAskMain !== false,
+      ...(session.mcpServers?.length ? { mcpServers: session.mcpServers } : {}),
+      isolated: Boolean(session.worktree),
+      ...(session.worktree ? {
+        worktreePath: session.worktree.worktreePath,
+        baseCommit: session.worktree.baseCommit,
+        hasDirtyMain: Boolean(session.worktree.hasDirtyMain),
+      } : {}),
+    }
+  }
+
   session.status = 'running'
   session.updatedAt = Date.now()
   persistSession(session, sessionsDir)
@@ -2404,8 +3104,9 @@ export async function startSupplierAgent({
     healthStore,
     sessionsDir,
     controller,
+    pauseBridge,
   }).catch(() => null)
-  runningTasks.set(session.id, { promise, controller, startedAt: Date.now() })
+  runningTasks.set(session.id, { promise, controller, pauseBridge, startedAt: Date.now() })
 
   return {
     sessionId: session.id,
@@ -2435,6 +3136,10 @@ export function summarizeWorkerDiagnostics(session, { recentLimit = 6 } = {}) {
   let totalReadCount = 0
   let unknownToolCount = 0
   let errorCount = 0
+  let webFetchCount = 0
+  let webSearchCount = 0
+  const fetchUrls = []
+  const fetchHosts = []
   for (const tr of trace) {
     const toolName = String(tr?.tool || 'unknown')
     counts[toolName] = (counts[toolName] || 0) + 1
@@ -2447,8 +3152,48 @@ export function summarizeWorkerDiagnostics(session, { recentLimit = 6 } = {}) {
       if (Number.isFinite(sLine) && Number.isFinite(eLine) && (eLine - sLine) <= 45) {
         smallReadCount++
       }
+    } else if (toolName === 'web_fetch') {
+      webFetchCount++
+      const rawUrl = String(tr?.args?.url || tr?.summary || '').trim()
+      if (rawUrl) {
+        const normUrl = rawUrl.replace(/#.*$/, '')
+        fetchUrls.push(normUrl)
+        try {
+          const u = new URL(normUrl)
+          fetchHosts.push(u.hostname.toLowerCase())
+        } catch {
+          const hostM = normUrl.match(/https?:\/\/([^/\s?#]+)/i)
+          if (hostM) fetchHosts.push(hostM[1].toLowerCase())
+        }
+      }
+    } else if (toolName === 'web_search') {
+      webSearchCount++
     }
   }
+  const uniqueUrls = new Set(fetchUrls).size
+  const uniqueHosts = new Set(fetchHosts).size
+  const duplicateUrlRate = fetchUrls.length > 0
+    ? Math.round(((fetchUrls.length - uniqueUrls) / fetchUrls.length) * 1000) / 1000
+    : 0
+  let recentNewHosts = 0
+  let recentNewUrls = 0
+  if (fetchUrls.length >= 16) {
+    const splitIdx = Math.max(1, fetchUrls.length - 12)
+    const earlierUrls = new Set(fetchUrls.slice(0, splitIdx))
+    const earlierHosts = new Set(fetchHosts.slice(0, Math.max(0, fetchHosts.length - 12)))
+    recentNewUrls = new Set(fetchUrls.slice(splitIdx).filter(u => !earlierUrls.has(u))).size
+    recentNewHosts = new Set(fetchHosts.slice(Math.max(0, fetchHosts.length - 12)).filter(h => !earlierHosts.has(h))).size
+  }
+  const researchMetrics = (webFetchCount > 0 || webSearchCount > 0)
+    ? {
+      webFetchCount,
+      webSearchCount,
+      uniqueUrls,
+      uniqueHosts,
+      duplicateUrlRate,
+      ...(fetchUrls.length >= 16 ? { recentNewUrls, recentNewHosts } : {}),
+    }
+    : null
   const toolBreakdown = Object.entries(counts)
     .sort((a, b) => b[1] - a[1])
     .slice(0, 6)
@@ -2467,9 +3212,16 @@ export function summarizeWorkerDiagnostics(session, { recentLimit = 6 } = {}) {
   if (totalReadCount >= 20 && smallReadCount / totalReadCount >= 0.6) {
     signals.push(`高频小段 read_file (${smallReadCount}/${totalReadCount} 次 ≤45 行)`)
   }
+  if (webFetchCount >= 16 && duplicateUrlRate >= 0.35) {
+    signals.push(`调研重复抓取偏高（web_fetch ${webFetchCount} 次，独立 URL ${uniqueUrls} 个，重复率 ${Math.round(duplicateUrlRate * 100)}%）`)
+  }
+  if (webFetchCount >= 25 && recentNewHosts <= 1 && (recentNewUrls <= 3 || uniqueHosts <= 3)) {
+    signals.push(`调研收益下降（累计 web_fetch ${webFetchCount} 次，独立来源 ${uniqueHosts} 个，近 12 次仅新增 ${recentNewHosts} 个来源；可用 supplier_agent_message({ priority: "wrap_up" }) 提醒收尾）`)
+  }
   const ctxPct = Number(session?.metrics?.contextPct) || 0
   if (ctxPct >= 60) signals.push(`上下文已占 ${ctxPct}%`)
-  const idleSec = session?.status === 'running' && session?.updatedAt
+  const activeSt = isActiveWorkerStatus(session?.status)
+  const idleSec = activeSt && session?.updatedAt
     ? Math.max(0, Math.round((Date.now() - Number(session.updatedAt)) / 1000))
     : 0
   if (session?.status === 'running' && idleSec >= 120) {
@@ -2489,6 +3241,7 @@ export function summarizeWorkerDiagnostics(session, { recentLimit = 6 } = {}) {
     contextWindow: Number(m.contextWindow) || 0,
     inputTokens: Number(m.inputTokens) || 0,
     outputTokens: Number(m.outputTokens) || 0,
+    ...(m.tokPerSec ? { tokPerSec: Number(m.tokPerSec) || 0 } : {}),
     ...(m.reasoningTokens ? { reasoningTokens: Number(m.reasoningTokens) || 0 } : {}),
   } : null
   return {
@@ -2496,6 +3249,7 @@ export function summarizeWorkerDiagnostics(session, { recentLimit = 6 } = {}) {
     errorCount,
     ...(Object.keys(toolBreakdown).length ? { toolBreakdown } : {}),
     ...(recentTools.length ? { recentTools } : {}),
+    ...(researchMetrics ? { researchMetrics } : {}),
     ...(metricsSummary ? { metricsSummary } : {}),
     ...(signals.length ? { signals } : {}),
   }
@@ -2505,6 +3259,8 @@ export async function waitSupplierAgents({
   sessionIds,
   waitAll = true,
   timeoutMs = 300_000,
+  detail = 'compact',
+  wakeOnAdvisor = true,
   sessionsDir = defaultSessionsDir(),
   signal = null,
   onActivity = null,
@@ -2520,6 +3276,7 @@ export async function waitSupplierAgents({
     throw signal.reason instanceof Error ? signal.reason : new Error(String(signal.reason || '用户停止生成'))
   }
 
+  const detailMode = detail === 'full' ? 'full' : (detail === 'minimal' ? 'minimal' : 'compact')
   const waitMs = Math.max(1000, Math.min(3_600_000, Math.floor(Number(timeoutMs) || 300_000)))
   const notifyActivity = typeof onActivity === 'function' ? () => { try { onActivity() } catch {} } : null
   const localRunningIds = new Set()
@@ -2532,23 +3289,44 @@ export async function waitSupplierAgents({
   }
   const activePromises = []
   const crossPollInterval = Math.max(50, Math.floor(Number(crossProcessPollMs) || 400))
+  let wokeByAdvisor = false
+  let resolveAdvisorWake = null
+  const advisorWakePromise = wakeOnAdvisor
+    ? new Promise(resolve => { resolveAdvisorWake = resolve })
+    : null
+  const triggerAdvisorWake = () => {
+    if (!wakeOnAdvisor || wokeByAdvisor) return
+    wokeByAdvisor = true
+    resolveAdvisorWake?.('advisor')
+  }
 
+  let hasWaitingAdvisorAtStart = false
   for (const id of ids) {
     const localTask = runningTasks.get(id)
     if (localTask?.promise) {
       localRunningIds.add(id)
-      activePromises.push(localTask.promise)
+      const wrapped = localTask.promise.then(v => {
+        const cur = getAgentSession(id, { sessionsDir })
+        if (cur?.status === 'waiting_advisor') triggerAdvisorWake()
+        return v
+      })
+      activePromises.push(wrapped)
       continue
     }
     const diskSnap = getAgentSession(id, { sessionsDir })
-    if (diskSnap?.status === 'running') {
+    if (diskSnap?.status === 'waiting_advisor') {
+      hasWaitingAdvisorAtStart = true
+      continue
+    }
+    if (diskSnap && isActiveWorkerStatus(diskSnap.status)) {
       crossRunningIds.add(id)
       let prevUpdatedAt = Number(diskSnap.updatedAt) || 0
       const cpPromise = new Promise(resolve => {
         const iv = setInterval(() => {
           const cur = getAgentSession(id, { sessionsDir })
-          if (!cur || cur.status !== 'running') {
+          if (!cur || !isActiveWorkerStatus(cur.status)) {
             clearInterval(iv)
+            if (cur?.status === 'waiting_advisor') triggerAdvisorWake()
             resolve(cur || null)
             return
           }
@@ -2564,10 +3342,21 @@ export async function waitSupplierAgents({
       activePromises.push(cpPromise)
     }
   }
-  const hasFinishedEarly = !waitAll && ids.some(id => !localRunningIds.has(id) && !crossRunningIds.has(id))
+  if (wakeOnAdvisor && hasWaitingAdvisorAtStart) {
+    wokeByAdvisor = true
+  }
+  const hasFinishedEarly = (!waitAll && ids.some(id => !localRunningIds.has(id) && !crossRunningIds.has(id)))
+    || (wakeOnAdvisor && hasWaitingAdvisorAtStart)
 
+  let hitTimeout = false
   if (activePromises.length && !hasFinishedEarly) {
-    const unsubs = notifyActivity ? ids.map(id => subscribeSessionActivity(id, notifyActivity)) : []
+    const unsubs = ids.map(id => subscribeSessionActivity(id, () => {
+      notifyActivity?.()
+      if (wakeOnAdvisor) {
+        const cur = getAgentSession(id, { sessionsDir })
+        if (cur?.status === 'waiting_advisor') triggerAdvisorWake()
+      }
+    }))
     const lastUpdatedAt = new Map()
     if (notifyActivity) {
       for (const id of ids) {
@@ -2580,7 +3369,7 @@ export async function waitSupplierAgents({
       pollTimer = setInterval(() => {
         for (const id of ids) {
           const s = getAgentSession(id, { sessionsDir })
-          if (s?.status === 'running') {
+          if (s && isActiveWorkerStatus(s.status)) {
             const u = Number(s.updatedAt) || 0
             if (u > (lastUpdatedAt.get(id) || 0)) {
               lastUpdatedAt.set(id, u)
@@ -2594,7 +3383,10 @@ export async function waitSupplierAgents({
 
     let sleepTimer = null
     const sleep = new Promise(resolve => {
-      sleepTimer = setTimeout(resolve, waitMs)
+      sleepTimer = setTimeout(() => {
+        hitTimeout = true
+        resolve('timeout')
+      }, waitMs)
       sleepTimer.unref?.()
     })
     let onAbort = null
@@ -2608,6 +3400,7 @@ export async function waitSupplierAgents({
       const racers = waitAll
         ? [Promise.allSettled(activePromises), sleep]
         : [...activePromises, sleep]
+      if (advisorWakePromise) racers.push(advisorWakePromise)
       if (abortPromise) racers.push(abortPromise)
       await Promise.race(racers)
     } finally {
@@ -2625,14 +3418,107 @@ export async function waitSupplierAgents({
   const results = ids.map(id => {
     const s = getAgentSession(id, { sessionsDir })
     if (!s) return { sessionId: id, status: 'not_found' }
-    const isRunning = s.status === 'running'
+    const isActive = isActiveWorkerStatus(s.status)
+    const isRunning = s.status === 'running' || s.status === 'summarizing'
     const elapsedSec = s.createdAt ? Math.max(0, Math.round((now - Number(s.createdAt)) / 1000)) : 0
+    const runElapsedSec = isActive && s.runStartedAt
+      ? Math.max(0, Math.round((now - Number(s.runStartedAt)) / 1000))
+      : elapsedSec
     const idleSec = s.updatedAt ? Math.max(0, Math.round((now - Number(s.updatedAt)) / 1000)) : 0
+    const modelTurns = Number(s.modelTurns) || Number(s.turnsCompleted) || Number(s.currentTurn) || 0
+    const toolCallCount = Number.isFinite(Number(s.toolCallCount))
+      ? Number(s.toolCallCount)
+      : (Array.isArray(s.toolTrace) ? s.toolTrace.length : 0)
+    const diag = summarizeWorkerDiagnostics(s, { recentLimit: 6 })
+    const phaseSummary = s.status === 'queued'
+      ? (s.queueInfo?.reason === 'quota_cooldown'
+        ? `额度冷却排队中（${s.queueInfo.humanRemaining || '等待恢复'}）`
+        : `同额度组排队中（等待 ${(s.queueInfo?.aheadSessionIds || []).join(', ') || '前序工人'} 完成）`)
+      : (s.status === 'summarizing'
+        ? (s.live ? summarizeLivePhase(s.live) || '正在整理阶段性报告…' : '正在整理阶段性报告…')
+        : (isRunning && s.live ? summarizeLivePhase(s.live) : ''))
+    const diffs = Array.isArray(s.fileDiffs) ? s.fileDiffs : []
+    const recentReceipts = Array.isArray(s.messageReceipts) && s.messageReceipts.length
+      ? s.messageReceipts.slice(-3)
+      : null
+
+    // Minimal / compact modes for still-active workers: drastically reduce orchestrator context bloat.
+    if (isActive && detailMode === 'minimal') {
+      return {
+        sessionId: s.sessionId,
+        ...(s.role ? { role: s.role } : {}),
+        ref: s.ref,
+        status: s.status,
+        modelTurns,
+        turnsCompleted: modelTurns,
+        currentTurn: s.currentTurn,
+        maxTurns: s.maxTurns,
+        toolCallCount,
+        ...(s.lastTool ? { lastTool: s.lastTool } : {}),
+        elapsedSec,
+        runElapsedSec,
+        idleSec,
+        ...(phaseSummary ? { phaseSummary } : {}),
+        ...(s.queueInfo ? { queueInfo: s.queueInfo } : {}),
+        filesModified: s.filesModified || [],
+        fileDiffCount: diffs.length,
+        hasPendingDiffs: diffs.length > 0,
+        ...(diag.signals?.length ? { signals: diag.signals } : {}),
+        ...(recentReceipts ? { ackedMessages: recentReceipts } : {}),
+        isolated: Boolean(s.worktree),
+        ...(s.worktree ? { worktreeStatus: s.worktree.status || '' } : {}),
+      }
+    }
+
+    if (isActive && detailMode === 'compact') {
+      const thinkingStr = typeof s.live?.thinking === 'string' ? s.live.thinking : ''
+      const compactLive = isRunning && s.live && typeof s.live === 'object'
+        ? {
+          phase: s.live.phase || '',
+          phaseSummary,
+          turn: Number(s.live.turn) || s.currentTurn || 0,
+          ...(s.live.toolName ? { toolName: s.live.toolName } : {}),
+          ...(thinkingStr ? { thinkingChars: thinkingStr.length, recentThinking: thinkingStr.slice(-240) } : {}),
+        }
+        : null
+      return {
+        sessionId: s.sessionId,
+        ...(s.role ? { role: s.role } : {}),
+        ref: s.ref,
+        status: s.status,
+        modelTurns,
+        turnsCompleted: modelTurns,
+        currentTurn: s.currentTurn,
+        maxTurns: s.maxTurns,
+        toolCallCount,
+        ...(s.lastTool ? { lastTool: s.lastTool } : {}),
+        elapsedSec,
+        runElapsedSec,
+        idleSec,
+        updatedAt: s.updatedAt || 0,
+        ...(phaseSummary ? { phaseSummary } : {}),
+        ...(compactLive ? { live: compactLive } : {}),
+        ...(isRunning && diag.recentTools?.length ? { recentTools: diag.recentTools.slice(-3) } : {}),
+        ...(s.queueInfo ? { queueInfo: s.queueInfo } : {}),
+        ...(diag.toolBreakdown ? { toolBreakdown: diag.toolBreakdown } : {}),
+        filesModified: s.filesModified || [],
+        fileDiffCount: diffs.length,
+        hasPendingDiffs: diffs.length > 0,
+        ...(diag.signals?.length ? { signals: diag.signals } : {}),
+        ...(diag.researchMetrics && diag.researchMetrics.webFetchCount >= 12 ? { researchMetrics: diag.researchMetrics } : {}),
+        ...(diag.metricsSummary ? { metricsSummary: diag.metricsSummary } : {}),
+        ...(recentReceipts ? { ackedMessages: recentReceipts } : {}),
+        ...(s.guardrailWarnings?.length ? { guardrailWarnings: s.guardrailWarnings } : {}),
+        isolated: Boolean(s.worktree),
+        ...(s.worktree ? { worktreeStatus: s.worktree.status || '' } : {}),
+      }
+    }
+
     const thinkingStr = typeof s.live?.thinking === 'string' ? s.live.thinking : ''
     const liveSummary = isRunning && s.live && typeof s.live === 'object'
       ? {
         phase: s.live.phase || '',
-        phaseSummary: summarizeLivePhase(s.live),
+        phaseSummary,
         turn: Number(s.live.turn) || s.currentTurn || 0,
         ...(s.live.toolName ? { toolName: s.live.toolName } : {}),
         ...(s.live.toolArgsChars ? { toolArgsChars: Number(s.live.toolArgsChars) || 0 } : {}),
@@ -2647,26 +3533,35 @@ export async function waitSupplierAgents({
         ...(s.live.text ? { recentText: String(s.live.text).slice(-300) } : {}),
       }
       : null
-    const diag = summarizeWorkerDiagnostics(s, { recentLimit: 6 })
     const recentTools = isRunning && diag.recentTools?.length ? diag.recentTools : null
     return {
       sessionId: s.sessionId,
       ...(s.role ? { role: s.role } : {}),
       ref: s.ref,
       status: s.status,
+      ...(s.stopReason ? { stopReason: s.stopReason } : {}),
+      ...(s.summaryStatus ? { summaryStatus: s.summaryStatus } : {}),
+      ...(s.deliveryQuality ? { deliveryQuality: s.deliveryQuality } : {}),
+      ...(s.verificationStatus ? { verificationStatus: s.verificationStatus } : {}),
       answer: s.lastAnswer,
-      turnsCompleted: s.turnsCompleted,
+      modelTurns,
+      turnsCompleted: modelTurns,
       currentTurn: s.currentTurn,
       maxTurns: s.maxTurns,
+      toolCallCount,
       ...(s.lastTool ? { lastTool: s.lastTool } : {}),
       elapsedSec,
-      ...(isRunning ? { idleSec, updatedAt: s.updatedAt || 0 } : {}),
+      runElapsedSec,
+      ...(isActive ? { idleSec, updatedAt: s.updatedAt || 0 } : {}),
+      ...(s.queueInfo ? { queueInfo: s.queueInfo } : {}),
       ...(liveSummary ? { live: liveSummary } : {}),
       ...(recentTools ? { recentTools } : {}),
       ...(diag.toolBreakdown ? { toolBreakdown: diag.toolBreakdown } : {}),
+      ...(diag.researchMetrics ? { researchMetrics: diag.researchMetrics } : {}),
       ...(diag.signals?.length ? { signals: diag.signals } : {}),
+      ...(recentReceipts ? { ackedMessages: recentReceipts } : {}),
       filesModified: s.filesModified,
-      fileDiffs: s.fileDiffs,
+      fileDiffs: diffs,
       ...(s.metrics ? { metrics: s.metrics } : {}),
       ...(s.guardrailWarnings?.length ? { guardrailWarnings: s.guardrailWarnings } : {}),
       ...(s.advisorRef ? { advisorRef: s.advisorRef, advisorUses: s.advisorUses || 0, advisorMaxUses: s.advisorMaxUses ?? DEFAULT_ADVISOR_MAX_USES } : {}),
@@ -2677,15 +3572,357 @@ export async function waitSupplierAgents({
     }
   })
 
-  const stillRunningIds = results.filter(r => r.status === 'running').map(r => r.sessionId)
+  const stillRunningIds = results.filter(r => isActiveWorkerStatus(r.status)).map(r => r.sessionId)
+  const queuedIds = results.filter(r => r.status === 'queued').map(r => r.sessionId)
+  const summarizingIds = results.filter(r => r.status === 'summarizing').map(r => r.sessionId)
   const waitingAdvisorIds = results.filter(r => r.status === 'waiting_advisor').map(r => r.sessionId)
-  const settledCount = results.filter(r => r.status !== 'running').length
+  const incompleteIds = results.filter(r => r.status === 'incomplete').map(r => r.sessionId)
+  const settledCount = results.filter(r => !isActiveWorkerStatus(r.status)).length
+  const needsInput = waitingAdvisorIds.length > 0
+  const completedAll = stillRunningIds.length === 0
+  const allSucceeded = completedAll && results.length > 0 && results.every(r => r.status === 'completed')
+  const timedOut = (wokeByAdvisor && needsInput)
+    ? false
+    : (waitAll ? (stillRunningIds.length > 0 && hitTimeout) : (stillRunningIds.length > 0 && settledCount === 0))
   return {
-    completedAll: stillRunningIds.length === 0,
-    timedOut: waitAll ? stillRunningIds.length > 0 : (stillRunningIds.length > 0 && settledCount === 0),
+    completedAll,
+    allSucceeded,
+    needsInput,
+    timedOut,
+    detailMode,
     stillRunningIds,
+    ...(queuedIds.length ? { queuedIds } : {}),
+    ...(summarizingIds.length ? { summarizingIds } : {}),
     ...(waitingAdvisorIds.length ? { waitingAdvisorIds } : {}),
+    ...(incompleteIds.length ? { incompleteIds } : {}),
     results,
+  }
+}
+
+export function sendSupplierAgentMessage(sessionId, {
+  message,
+  priority = 'normal',
+  sessionsDir = defaultSessionsDir(),
+} = {}) {
+  const id = String(sessionId || '').trim()
+  if (!id) throw new Error('sessionId 不能为空')
+  const body = String(message || '').trim()
+  if (!body) throw new Error('message 不能为空')
+  const prio = ['normal', 'high', 'wrap_up'].includes(String(priority || '').trim().toLowerCase())
+    ? String(priority).trim().toLowerCase()
+    : 'normal'
+  const cur = getAgentSession(id, { sessionsDir })
+  if (!cur) throw new Error(`subagent session not found: ${id}`)
+  if (!isActiveWorkerStatus(cur.status) && cur.status !== 'waiting_advisor') {
+    return {
+      ok: false,
+      sessionId: id,
+      status: cur.status,
+      error: `子 Agent 当前状态为 ${cur.status}（非运行中），请改用 supplier_agent_continue 续接会话。`,
+    }
+  }
+  const messageId = `msg_${randomUUID().slice(0, 8)}`
+  const queuedAt = Date.now()
+  const inboxFile = inboxFilePath(sessionsDir, id)
+  mkdirSync(sessionsDir, { recursive: true })
+  appendFileSync(inboxFile, `${JSON.stringify({ messageId, message: body.slice(0, 8000), priority: prio, createdAt: queuedAt })}\n`, 'utf8')
+  notifySessionActivity(id)
+  return {
+    ok: true,
+    sessionId: id,
+    messageId,
+    priority: prio,
+    status: cur.status,
+    queuedAt,
+    note: prio === 'wrap_up'
+      ? '已投递运行中收尾指令，工人将在当前步骤结束后直接转入无工具最终汇总。'
+      : '已投递运行中指令，工人将在下一轮模型调用前读取并写入 ackedMessages 回执。',
+  }
+}
+
+export async function pauseAndSummarizeSupplierAgent(sessionId, {
+  prompt = '',
+  requestId = '',
+  async: runAsync = false,
+  timeoutMs = 180_000,
+  waitForAckMs = 5_000,
+  providers = loadCatalog(),
+  onProgress,
+  onActivity,
+  signal,
+  healthStore = defaultHealthStore(),
+  sessionsDir = defaultSessionsDir(),
+  auditLog,
+} = {}) {
+  const id = String(sessionId || '').trim()
+  if (!id) throw new Error('sessionId 不能为空')
+  const reqId = String(requestId || '').trim() || `ps_${randomUUID().slice(0, 8)}`
+  const summaryPrompt = String(prompt || '').trim() || DEFAULT_AGENT_PAUSE_SUMMARY_PROMPT
+
+  const snap = getAgentSession(id, { sessionsDir })
+  if (!snap) {
+    return { sessionId: id, ok: false, status: 'not_found' }
+  }
+  if (snap.status === 'completed' && !runningTasks.has(id)) {
+    return {
+      sessionId: id,
+      ok: true,
+      alreadyCompleted: true,
+      stoppedAndSummarized: true,
+      status: 'completed',
+      answer: snap.lastAnswer,
+      filesModified: snap.filesModified,
+      fileDiffs: snap.fileDiffs,
+      ...(snap.metrics ? { metrics: snap.metrics } : {}),
+    }
+  }
+
+  const localTask = runningTasks.get(id)
+  if (localTask) {
+    if (snap.status === 'queued') {
+      await cancelSupplierAgent(id, { cleanupWorktree: false, sessionsDir })
+      return {
+        sessionId: id,
+        ok: true,
+        stoppedAndSummarized: false,
+        status: 'cancelled',
+        answer: '任务仍在排队等待额度/并发槽位，尚未开始执行，已安全取消排队。',
+        filesModified: [],
+        fileDiffs: [],
+      }
+    }
+    if (snap.status === 'summarizing') {
+      if (runAsync) {
+        return {
+          sessionId: id,
+          ok: true,
+          alreadySummarizing: true,
+          stoppedAndSummarizing: true,
+          async: true,
+          status: 'summarizing',
+          ref: snap.ref,
+          requestId: snap.activePauseRequestId || reqId,
+        }
+      }
+      await Promise.race([
+        localTask.promise,
+        new Promise(resolve => { const t = setTimeout(resolve, Math.max(5000, Math.floor(Number(timeoutMs) || 180_000))); t.unref?.() }),
+      ])
+      const done = getAgentSession(id, { sessionsDir })
+      return {
+        sessionId: id,
+        ok: done?.status === 'completed',
+        stoppedAndSummarized: done?.status === 'completed',
+        status: done?.status || 'summarizing',
+        answer: done?.lastAnswer || '',
+        filesModified: done?.filesModified || [],
+        fileDiffs: done?.fileDiffs || [],
+        ...(done?.metrics ? { metrics: done.metrics } : {}),
+      }
+    }
+    if (typeof localTask.pauseBridge?.requestPauseSummary === 'function') {
+      localTask.pauseBridge.requestPauseSummary({ requestId: reqId, prompt: summaryPrompt, requestedAt: Date.now() })
+      const ackDeadline = Date.now() + Math.max(200, Math.min(10_000, Math.floor(Number(waitForAckMs) || 5000)))
+      while (Date.now() < ackDeadline) {
+        const cur = getAgentSession(id, { sessionsDir })
+        if (!cur || cur.status !== 'running') break
+        await new Promise(resolve => { const t = setTimeout(resolve, 60); t.unref?.() })
+      }
+      const afterAck = getAgentSession(id, { sessionsDir })
+      if (runAsync) {
+        if (afterAck?.status === 'summarizing' || afterAck?.status === 'completed' || afterAck?.status === 'incomplete') {
+          return {
+            sessionId: id,
+            ok: afterAck.status !== 'incomplete',
+            stoppedAndSummarizing: afterAck.status === 'summarizing' || afterAck.status === 'completed',
+            stoppedAndSummarized: afterAck.status === 'completed',
+            async: true,
+            status: afterAck.status,
+            ref: afterAck.ref,
+            requestId: reqId,
+            ...(afterAck.status === 'completed' ? { answer: afterAck.lastAnswer } : {}),
+          }
+        }
+        return {
+          sessionId: id,
+          ok: false,
+          pending: true,
+          async: true,
+          status: afterAck?.status || 'running',
+          ref: afterAck?.ref || snap.ref,
+          requestId: reqId,
+          blocker: 'in_flight_step_pending',
+          message: '已投递暂停并总结请求，当前工具/步骤仍在收尾中；请稍后调用 wait 或 status 确认，勿重复取消。',
+        }
+      }
+      await Promise.race([
+        localTask.promise,
+        new Promise(resolve => { const t = setTimeout(resolve, Math.max(5000, Math.floor(Number(timeoutMs) || 180_000))); t.unref?.() }),
+      ])
+      const settled = getAgentSession(id, { sessionsDir })
+      return {
+        sessionId: id,
+        ok: settled?.status === 'completed',
+        stoppedAndSummarized: settled?.status === 'completed',
+        status: settled?.status || 'summarizing',
+        ...(settled?.stopReason ? { stopReason: settled.stopReason } : {}),
+        ...(settled?.summaryStatus ? { summaryStatus: settled.summaryStatus } : {}),
+        requestId: reqId,
+        answer: settled?.lastAnswer || '',
+        filesModified: settled?.filesModified || [],
+        fileDiffs: settled?.fileDiffs || [],
+        ...(settled?.metrics ? { metrics: settled.metrics } : {}),
+      }
+    }
+  }
+
+  // Cross-process running/summarizing/queued session
+  if (snap.status === 'summarizing') {
+    if (runAsync) {
+      return {
+        sessionId: id,
+        ok: true,
+        alreadySummarizing: true,
+        stoppedAndSummarizing: true,
+        async: true,
+        status: 'summarizing',
+        ref: snap.ref,
+        requestId: snap.activePauseRequestId || reqId,
+      }
+    }
+    const w = await waitSupplierAgents({ sessionIds: [id], waitAll: true, timeoutMs, detail: 'full', sessionsDir, signal })
+    const r = w.results?.[0]
+    return {
+      sessionId: id,
+      ok: r?.status === 'completed',
+      stoppedAndSummarized: r?.status === 'completed',
+      status: r?.status || 'summarizing',
+      answer: r?.answer || '',
+      filesModified: r?.filesModified || [],
+      fileDiffs: r?.fileDiffs || [],
+      ...(r?.metrics ? { metrics: r.metrics } : {}),
+    }
+  }
+
+  if (snap.status === 'running' || snap.status === 'queued') {
+    const ctrlPath = controlFilePath(sessionsDir, id)
+    if (ctrlPath) {
+      mkdirSync(sessionsDir, { recursive: true })
+      const payload = JSON.stringify({
+        requestId: reqId,
+        action: 'pause_summary',
+        prompt: summaryPrompt,
+        runEpoch: Number(snap.runEpoch) || 0,
+        requestedAt: Date.now(),
+      })
+      const tmp = `${ctrlPath}.${process.pid}.${Date.now()}.tmp`
+      try { writeFileSync(tmp, payload, 'utf8'); renameSync(tmp, ctrlPath) }
+      catch { try { unlinkSync(tmp) } catch {}; writeFileSync(ctrlPath, payload, 'utf8') }
+    }
+    const ackDeadline = Date.now() + Math.max(200, Math.min(10_000, Math.floor(Number(waitForAckMs) || 5000)))
+    let latest = snap
+    while (Date.now() < ackDeadline) {
+      await new Promise(resolve => { const t = setTimeout(resolve, 100); t.unref?.() })
+      const fresh = getAgentSession(id, { sessionsDir })
+      if (!fresh) { latest = null; break }
+      latest = fresh
+      if (fresh.status !== 'running' && fresh.status !== 'queued') break
+    }
+    if (!latest) return { sessionId: id, ok: false, status: 'not_found' }
+    if (latest.status === 'completed') {
+      return {
+        sessionId: id,
+        ok: true,
+        alreadyCompleted: true,
+        stoppedAndSummarized: true,
+        status: 'completed',
+        answer: latest.lastAnswer,
+        filesModified: latest.filesModified,
+        fileDiffs: latest.fileDiffs,
+        ...(latest.metrics ? { metrics: latest.metrics } : {}),
+      }
+    }
+    if (latest.status === 'summarizing') {
+      if (runAsync) {
+        return {
+          sessionId: id,
+          ok: true,
+          stoppedAndSummarizing: true,
+          async: true,
+          status: 'summarizing',
+          ref: latest.ref,
+          requestId: reqId,
+        }
+      }
+      const w = await waitSupplierAgents({ sessionIds: [id], waitAll: true, timeoutMs, detail: 'full', sessionsDir, signal })
+      const r = w.results?.[0]
+      return {
+        sessionId: id,
+        ok: r?.status === 'completed',
+        stoppedAndSummarized: r?.status === 'completed',
+        status: r?.status || 'summarizing',
+        requestId: reqId,
+        answer: r?.answer || '',
+        filesModified: r?.filesModified || [],
+        fileDiffs: r?.fileDiffs || [],
+        ...(r?.metrics ? { metrics: r.metrics } : {}),
+      }
+    }
+    if (latest.status === 'running' || latest.status === 'queued') {
+      return {
+        sessionId: id,
+        ok: false,
+        pending: true,
+        async: runAsync,
+        status: latest.status,
+        ref: latest.ref,
+        requestId: reqId,
+        blocker: 'owning_process_busy',
+        message: '已向持有进程投递暂停并总结请求，但对方尚未确认停止（可能正在执行耗时工具或跨进程未及时轮询）；已保留上下文与工作树，请稍后调用 wait 或 status 确认，切勿重复取消。',
+      }
+    }
+    // Owner stopped/interrupted/cancelled — safe to run summary locally now!
+  }
+
+  const sumRes = await continueSupplierAgent({
+    sessionId: id,
+    prompt: summaryPrompt,
+    disableTools: true,
+    summarizingMode: true,
+    preferLowReasoning: true,
+    async: runAsync,
+    timeoutMs: runAsync ? undefined : timeoutMs,
+    providers,
+    onProgress,
+    onActivity,
+    signal,
+    healthStore,
+    sessionsDir,
+    auditLog,
+  })
+  if (runAsync) {
+    return {
+      sessionId: id,
+      ok: true,
+      stoppedAndSummarizing: true,
+      async: true,
+      status: sumRes.status,
+      ref: sumRes.ref,
+      requestId: reqId,
+    }
+  }
+  return {
+    sessionId: id,
+    ok: sumRes.status === 'completed',
+    stoppedAndSummarized: sumRes.status === 'completed',
+    status: sumRes.status,
+    ...(sumRes.stopReason ? { stopReason: sumRes.stopReason } : {}),
+    ...(sumRes.summaryStatus ? { summaryStatus: sumRes.summaryStatus } : {}),
+    requestId: reqId,
+    answer: sumRes.answer,
+    filesModified: sumRes.filesModified,
+    fileDiffs: sumRes.fileDiffs,
+    ...(sumRes.metrics ? { metrics: sumRes.metrics } : {}),
   }
 }
 
@@ -2720,7 +3957,7 @@ export async function cancelSupplierAgent(sessionId, {
   }
 
   if (!task) {
-    if (target.status === 'running') {
+    if (isActiveWorkerStatus(target.status)) {
       const flag = cancelFlagPath(sessionsDir, id)
       if (flag) {
         try {
@@ -2734,7 +3971,7 @@ export async function cancelSupplierAgent(sessionId, {
         while (Date.now() < deadline) {
           await new Promise(resolve => { const t = setTimeout(resolve, 100); t.unref?.() })
           const fresh = loadRawPersistedSession(id, sessionsDir)
-          if (!fresh || fresh.status !== 'running') {
+          if (!fresh || !isActiveWorkerStatus(fresh.status)) {
             if (fresh) {
               raw = fresh
               target = fresh
@@ -2792,7 +4029,7 @@ export async function mergeSupplierAgentWorktree(sessionId, {
 
   const mem = sessions.get(id)
   const raw = loadRawPersistedSession(id, sessionsDir)
-  if ((mem && mem.status === 'running') || (raw && raw.status === 'running')) {
+  if ((mem && isActiveWorkerStatus(mem.status)) || (raw && isActiveWorkerStatus(raw.status))) {
     throw new Error('子 Agent 仍在运行中，请先等待完成或取消后再合并/丢弃')
   }
   const wt = mem?.worktree || raw?.worktree
@@ -2846,6 +4083,7 @@ export async function continueSupplierAgent({
   prompt,
   maxTurns,
   disableTools = false,
+  summarizingMode = false,
   reasoning,
   preferLowReasoning = false,
   timeoutMs = DEFAULT_AGENT_TIMEOUT_MS,
@@ -2863,7 +4101,7 @@ export async function continueSupplierAgent({
 }) {
   const session = hydrateSession(sessionId, { sessionsDir, providers, auditLog })
   if (!session) throw new Error(`subagent session not found: ${sessionId}`)
-  if (runningTasks.has(session.id) || session.status === 'running') {
+  if (runningTasks.has(session.id) || isActiveWorkerStatus(session.status)) {
     throw new Error(`子 Agent ${session.id} 仍在运行中，请先等待完成或取消后再续接`)
   }
   const text = String(prompt || '').trim()
@@ -2875,9 +4113,11 @@ export async function continueSupplierAgent({
     ? String(reasoning || '')
     : (preferLowReasoning ? pickSummaryReasoning(session.reasoning, session.provider?.reasoningEfforts) : undefined)
   const controller = new AbortController()
+  const pauseBridge = { requestPauseSummary: null }
   const promise = executeLoop(session, {
     maxTurns,
     disableTools,
+    summarizingMode: Boolean(summarizingMode),
     ...(turnReasoning !== undefined ? { reasoning: turnReasoning } : {}),
     timeoutMs,
     idleTimeoutMs,
@@ -2887,21 +4127,22 @@ export async function continueSupplierAgent({
     onActivity,
     signal,
     controller,
+    pauseBridge,
     includeReasoning,
     healthStore,
     sessionsDir,
   })
   if (runAsync) {
-    session.status = 'running'
+    session.status = summarizingMode ? 'summarizing' : 'running'
     session.updatedAt = Date.now()
     persistSession(session, sessionsDir)
-    runningTasks.set(session.id, { promise: promise.catch(() => null), controller, startedAt: Date.now() })
+    runningTasks.set(session.id, { promise: promise.catch(() => null), controller, pauseBridge, startedAt: Date.now() })
     return {
       sessionId: session.id,
       ...(session.role ? { role: session.role } : {}),
       ref: session.ref,
       ...(session.fallbackFrom ? { fallbackFrom: session.fallbackFrom } : {}),
-      status: 'running',
+      status: session.status,
       cwd: session.cwd,
       mode: session.mode,
       allowExternalPaths: session.allowExternalPaths,
@@ -2914,7 +4155,7 @@ export async function continueSupplierAgent({
       } : {}),
     }
   }
-  runningTasks.set(session.id, { promise: promise.catch(() => null), controller, startedAt: Date.now() })
+  runningTasks.set(session.id, { promise: promise.catch(() => null), controller, pauseBridge, startedAt: Date.now() })
   try {
     return await promise
   } finally {
@@ -3110,11 +4351,23 @@ export function getAgentSession(sessionId, { sessionsDir = defaultSessionsDir(),
       reasoningEffort: String(mem.reasoning || ''),
       status: mem.status,
       currentTurn: mem.currentTurn || 0,
+      modelTurns: Number(mem.modelTurns) || Number(mem.currentTurn) || 0,
+      runEpoch: Number(mem.runEpoch) || 0,
+      runStartedAt: Number(mem.runStartedAt) || 0,
+      totalActiveMs: Number(mem.totalActiveMs) || 0,
       maxTurns: mem.maxTurns || 30,
       lastTool: mem.lastTool || '',
-      live: mem.status === 'running' ? (mem.live || null) : null,
+      live: isActiveWorkerStatus(mem.status) ? (mem.live || null) : null,
       metrics: mem.metrics || null,
-      turnsCompleted: mem.toolTrace.length,
+      turnsCompleted: Number(mem.modelTurns) || Number(mem.currentTurn) || 0,
+      toolCallCount: mem.toolTrace.length,
+      ...(mem.stopReason ? { stopReason: mem.stopReason } : {}),
+      ...(mem.summaryStatus ? { summaryStatus: mem.summaryStatus } : {}),
+      ...(mem.deliveryQuality ? { deliveryQuality: mem.deliveryQuality } : {}),
+      ...(mem.verificationStatus ? { verificationStatus: mem.verificationStatus } : {}),
+      ...(mem.queueInfo ? { queueInfo: mem.queueInfo } : {}),
+      ...(mem.activePauseRequestId ? { activePauseRequestId: mem.activePauseRequestId } : {}),
+      ...(Array.isArray(mem.messageReceipts) && mem.messageReceipts.length ? { messageReceipts: mem.messageReceipts } : {}),
       filesModified: mergedFilesModified(mem),
       fileDiffs: mergedFileDiffs(mem),
       ...(mem.guardrailWarnings?.length ? { guardrailWarnings: mem.guardrailWarnings } : {}),
@@ -3145,7 +4398,7 @@ export function getAgentSession(sessionId, { sessionsDir = defaultSessionsDir(),
       const cacheKey = `${file}|${includeConversation ? 1 : 0}|${maxConversationItems || 0}`
       const cached = sessionDetailCache.get(cacheKey)
       if (cached && cached.mtimeMs === fileStat.mtimeMs && cached.size === fileStat.size) {
-        if (cached.value?.status !== 'running') {
+        if (!isActiveWorkerStatus(cached.value?.status)) {
           return cached.value
         }
         if (cached.liveMtimeMs === liveMtimeMs && cached.liveSize === liveSize && (Date.now() - cached.checkedAt) < 1200) {
@@ -3160,14 +4413,20 @@ export function getAgentSession(sessionId, { sessionsDir = defaultSessionsDir(),
               || (overlay.updatedAt > 0 && (Date.now() - overlay.updatedAt) > ZOMBIE_RUNNING_STALE_MS)
             )
             if (!isZombie) {
+              const nextModelTurns = Number.isFinite(Number(overlay.modelTurns))
+                ? Number(overlay.modelTurns)
+                : (Number(overlay.currentTurn) || cached.value.modelTurns || 0)
               const patched = {
                 ...cached.value,
+                ...(overlay.status && isActiveWorkerStatus(overlay.status) ? { status: overlay.status } : {}),
                 currentTurn: overlay.currentTurn ?? cached.value.currentTurn,
+                modelTurns: nextModelTurns,
                 maxTurns: overlay.maxTurns ?? cached.value.maxTurns,
                 lastTool: typeof overlay.lastTool === 'string' ? overlay.lastTool : cached.value.lastTool,
                 live: overlay.live && typeof overlay.live === 'object' ? overlay.live : cached.value.live,
                 ...(overlay.metrics && typeof overlay.metrics === 'object' ? { metrics: overlay.metrics } : {}),
-                turnsCompleted: Number.isFinite(Number(overlay.toolCalls)) ? Number(overlay.toolCalls) : cached.value.turnsCompleted,
+                turnsCompleted: nextModelTurns,
+                toolCallCount: Number.isFinite(Number(overlay.toolCalls)) ? Number(overlay.toolCalls) : cached.value.toolCallCount,
                 updatedAt: overlay.updatedAt,
               }
               sessionDetailCache.set(cacheKey, {
@@ -3204,11 +4463,23 @@ export function getAgentSession(sessionId, { sessionsDir = defaultSessionsDir(),
     reasoningEffort: String(raw.reasoning || ''),
     status: raw.status,
     currentTurn: Number(raw.currentTurn) || 0,
+    modelTurns: Number(raw.modelTurns) || Number(raw.currentTurn) || 0,
+    runEpoch: Number(raw.runEpoch) || 0,
+    runStartedAt: Number(raw.runStartedAt) || 0,
+    totalActiveMs: Number(raw.totalActiveMs) || 0,
     maxTurns: Number(raw.maxTurns) || 30,
     lastTool: String(raw.lastTool || ''),
-    live: raw.status === 'running' && raw.live && typeof raw.live === 'object' ? raw.live : null,
+    live: isActiveWorkerStatus(raw.status) && raw.live && typeof raw.live === 'object' ? raw.live : null,
     metrics: raw.metrics && typeof raw.metrics === 'object' ? raw.metrics : null,
-    turnsCompleted: Array.isArray(raw.toolTrace) ? raw.toolTrace.length : 0,
+    turnsCompleted: Number(raw.modelTurns) || Number(raw.currentTurn) || 0,
+    toolCallCount: Array.isArray(raw.toolTrace) ? raw.toolTrace.length : 0,
+    ...(raw.stopReason ? { stopReason: String(raw.stopReason) } : {}),
+    ...(raw.summaryStatus ? { summaryStatus: String(raw.summaryStatus) } : {}),
+    ...(raw.deliveryQuality ? { deliveryQuality: String(raw.deliveryQuality) } : {}),
+    ...(raw.verificationStatus ? { verificationStatus: String(raw.verificationStatus) } : {}),
+    ...(raw.queueInfo && typeof raw.queueInfo === 'object' ? { queueInfo: raw.queueInfo } : {}),
+    ...(raw.activePauseRequestId ? { activePauseRequestId: String(raw.activePauseRequestId) } : {}),
+    ...(Array.isArray(raw.messageReceipts) && raw.messageReceipts.length ? { messageReceipts: raw.messageReceipts } : {}),
     filesModified: Array.isArray(raw.filesModified) ? raw.filesModified : [],
     fileDiffs: Array.isArray(raw.fileDiffs) ? raw.fileDiffs : [],
     ...(Array.isArray(raw.guardrailWarnings) && raw.guardrailWarnings.length ? { guardrailWarnings: raw.guardrailWarnings } : {}),
@@ -3253,7 +4524,7 @@ function summarizeLivePhase(live) {
 }
 
 function compareWorkerSessions(a, b) {
-  const rank = s => (s?.status === 'running' ? 2 : (s?.status === 'waiting_advisor' ? 1 : 0))
+  const rank = s => (isActiveWorkerStatus(s?.status) ? 2 : ((s?.status === 'waiting_advisor' || s?.status === 'incomplete') ? 1 : 0))
   const ra = rank(a)
   const rb = rank(b)
   if (ra !== rb) return rb - ra
@@ -3286,7 +4557,7 @@ export function listAgentSessions({ limit = 20, sessionsDir = defaultSessionsDir
   const activeFiles = new Set()
   if (existsSync(sessionsDir)) {
     for (const f of readdirSync(sessionsDir)) {
-      if (!f.endsWith('.json') || f.endsWith('.live.json')) continue
+      if (!f.endsWith('.json') || f.endsWith('.live.json') || f.endsWith('.control.json')) continue
       const full = path.join(sessionsDir, f)
       activeFiles.add(full)
       try {
@@ -3301,7 +4572,7 @@ export function listAgentSessions({ limit = 20, sessionsDir = defaultSessionsDir
         const liveSize = liveStat?.size || 0
         const cached = sessionSummaryCache.get(full)
         if (cached && cached.mtimeMs === st.mtimeMs && cached.size === st.size) {
-          if (cached.summary.status !== 'running') {
+          if (!isActiveWorkerStatus(cached.summary.status)) {
             map.set(cached.summary.sessionId, cached.summary)
             continue
           }
@@ -3320,7 +4591,9 @@ export function listAgentSessions({ limit = 20, sessionsDir = defaultSessionsDir
               if (!isZombie) {
                 const nextSummary = {
                   ...cached.summary,
+                  ...(overlay.status && isActiveWorkerStatus(overlay.status) ? { status: overlay.status } : {}),
                   currentTurn: overlay.currentTurn ?? cached.summary.currentTurn,
+                  modelTurns: Number.isFinite(Number(overlay.modelTurns)) ? Number(overlay.modelTurns) : cached.summary.modelTurns,
                   maxTurns: overlay.maxTurns ?? cached.summary.maxTurns,
                   lastTool: typeof overlay.lastTool === 'string' ? overlay.lastTool : cached.summary.lastTool,
                   livePhase: summarizeLivePhase(overlay.live),
@@ -3344,7 +4617,7 @@ export function listAgentSessions({ limit = 20, sessionsDir = defaultSessionsDir
           }
         }
         const parsed = JSON.parse(readFileSync(full, 'utf8'))
-        const merged = parsed?.status === 'running'
+        const merged = isActiveWorkerStatus(parsed?.status)
           ? mergeLiveStateOverlay(parsed, liveStat ? readLiveStateOverlay(parsed.id || idFromName, sessionsDir) : null)
           : parsed
         const raw = reconcileZombieRecord(merged, full)
@@ -3360,10 +4633,26 @@ export function listAgentSessions({ limit = 20, sessionsDir = defaultSessionsDir
             reasoning: String(raw.reasoning || ''),
             reasoningEffort: String(raw.reasoning || ''),
             status: raw.status,
+            ...(raw.stopReason ? { stopReason: String(raw.stopReason) } : {}),
+            ...(raw.summaryStatus ? { summaryStatus: String(raw.summaryStatus) } : {}),
+            ...(raw.deliveryQuality ? { deliveryQuality: String(raw.deliveryQuality) } : {}),
+            ...(raw.verificationStatus ? { verificationStatus: String(raw.verificationStatus) } : {}),
+            ...(raw.queueInfo && typeof raw.queueInfo === 'object' ? { queueInfo: raw.queueInfo } : {}),
             currentTurn: Number(raw.currentTurn) || 0,
+            modelTurns: Number(raw.modelTurns) || Number(raw.currentTurn) || 0,
+            runStartedAt: Number(raw.runStartedAt) || 0,
+            totalActiveMs: Number(raw.totalActiveMs) || 0,
             maxTurns: Number(raw.maxTurns) || 30,
             lastTool: String(raw.lastTool || ''),
-            livePhase: raw.status === 'running' ? summarizeLivePhase(raw.live) : (raw.status === 'waiting_advisor' ? (raw.advisorRequest?.urgency === 'delegate' ? '等待主代理审批拆分' : '等待主代理答复') : ''),
+            livePhase: raw.status === 'running'
+              ? summarizeLivePhase(raw.live)
+              : (raw.status === 'summarizing'
+                ? (summarizeLivePhase(raw.live) || '正在整理阶段报告…')
+                : (raw.status === 'queued'
+                  ? (raw.queueInfo?.humanRemaining ? `排队中（${raw.queueInfo.humanRemaining}）` : '排队等待同额度组槽位')
+                  : (raw.status === 'waiting_advisor'
+                    ? (raw.advisorRequest?.urgency === 'delegate' ? '等待主代理审批拆分' : '等待主代理答复')
+                    : (raw.status === 'incomplete' ? '报告缺失待补交' : '')))),
             ...(raw.advisorRef ? { advisorRef: String(raw.advisorRef), advisorUses: Number(raw.advisorUses) || 0, advisorMaxUses: Number.isFinite(Number(raw.advisorMaxUses)) ? Number(raw.advisorMaxUses) : DEFAULT_ADVISOR_MAX_USES } : {}),
             ...(raw.status === 'waiting_advisor' && raw.advisorRequest ? {
               advisorRequest: {
@@ -3414,10 +4703,26 @@ export function listAgentSessions({ limit = 20, sessionsDir = defaultSessionsDir
       reasoning: String(s.reasoning || ''),
       reasoningEffort: String(s.reasoning || ''),
       status: s.status,
+      ...(s.stopReason ? { stopReason: s.stopReason } : {}),
+      ...(s.summaryStatus ? { summaryStatus: s.summaryStatus } : {}),
+      ...(s.deliveryQuality ? { deliveryQuality: s.deliveryQuality } : {}),
+      ...(s.verificationStatus ? { verificationStatus: s.verificationStatus } : {}),
+      ...(s.queueInfo ? { queueInfo: s.queueInfo } : {}),
       currentTurn: s.currentTurn || 0,
+      modelTurns: Number(s.modelTurns) || Number(s.currentTurn) || 0,
+      runStartedAt: Number(s.runStartedAt) || 0,
+      totalActiveMs: Number(s.totalActiveMs) || 0,
       maxTurns: s.maxTurns || 30,
       lastTool: s.lastTool || '',
-      livePhase: s.status === 'running' ? summarizeLivePhase(s.live) : (s.status === 'waiting_advisor' ? (s.advisorRequest?.urgency === 'delegate' ? '等待主代理审批拆分' : '等待主代理答复') : ''),
+      livePhase: s.status === 'running'
+        ? summarizeLivePhase(s.live)
+        : (s.status === 'summarizing'
+          ? (summarizeLivePhase(s.live) || '正在整理阶段报告…')
+          : (s.status === 'queued'
+            ? (s.queueInfo?.humanRemaining ? `排队中（${s.queueInfo.humanRemaining}）` : '排队等待同额度组槽位')
+            : (s.status === 'waiting_advisor'
+              ? (s.advisorRequest?.urgency === 'delegate' ? '等待主代理审批拆分' : '等待主代理答复')
+              : (s.status === 'incomplete' ? '报告缺失待补交' : '')))),
       ...(s.advisorRef ? { advisorRef: s.advisorRef, advisorUses: s.advisorUses || 0, advisorMaxUses: s.advisorMaxUses ?? DEFAULT_ADVISOR_MAX_USES } : {}),
       ...(s.status === 'waiting_advisor' && s.advisorRequest ? {
         advisorRequest: {

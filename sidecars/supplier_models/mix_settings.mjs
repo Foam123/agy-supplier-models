@@ -3,7 +3,7 @@ import { existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileS
 import { homedir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { loadHealthStore } from './health.mjs'
+import { getEffectiveHealthEntry, loadHealthStore } from './health.mjs'
 import { loadCatalog, publicCatalog } from './provider.mjs'
 
 export function defaultExecutorRulePath() {
@@ -593,9 +593,10 @@ export function buildMixPolicyMessage(mixConfig, catalog = loadCatalog(), health
 
   const formatModel = m => {
     const h = healthData?.[m.ref]
-    if (h?.cooldownUntil > now) {
-      const mins = Math.max(1, Math.ceil((h.cooldownUntil - now) / 60_000))
-      return `${m.model} (${m.ref}) [冷却中，约${mins}分钟后恢复，优先避开]`
+    const eff = getEffectiveHealthEntry(m.ref, healthData, { now })
+    if (eff.cooling) {
+      const desc = eff.humanRemaining || `约${Math.max(1, Math.ceil(eff.remainingMs / 60_000))}分钟后恢复`
+      return `${m.model} (${m.ref}) [冷却中，${desc}，优先避开]`
     }
     if (h?.ewmaMs > 0) {
       return `${m.model} (${m.ref}) [~${Math.round(h.ewmaMs / 100) / 10}s]`
@@ -662,7 +663,7 @@ export function buildMixPolicyMessage(mixConfig, catalog = loadCatalog(), health
       lines.push(`  - 【直连默认团队总管】${cfg.teamworkLead}（聊天框直连 /teamwork 时默认使用，可被 \`[lead=...]\` 覆盖）。`)
     }
   }
-  lines.push('MCP 调用护栏：调用 `supplier_*` 工具必须通过 `call_mcp_tool`（ServerName=`"agy-supplier-models_supplier_models"`）；多文件审查/开发请用 `supplier_agent_start` 并省略 `timeoutMs` 与 `maxTurns`（默认 30 分钟+180s 活跃滑动超时+软收尾，切勿传 180000 短超时）；纯代码只读审计或无需外部 MCP 时务必显式传 `mcpServers: []` 以减轻上下文负担；同一时间最多运行 1 个 `codex/*` 重型工人，避免双 `codex/*` 并发打穿 5 小时额度上限（HTTP 429）；子代理默认自带双层顾问（`ask_advisor` 自动连接「顾问」角色强模型、`ask_main_agent` 可主动挂起向你求助或提交 `urgency="delegate"` 拆分/接力申请）；`supplier_agent_wait` 单次最长 150s，若返回 `waitingAdvisorIds` / `status: "waiting_advisor"` 请立即查看 `advisorRequest`（若是 `delegate` 拆单申请由你统一审核并按需用 `supplier_agent_start` 拉起平级新工人，再调 `supplier_agent_continue` 调整原工人范围或传 `disableTools: true` 收尾交接；常规求助则直接 `supplier_agent_continue` 指导恢复）；若 `timedOut=true` 仅代表 150s 分片心跳、不代表卡死——只要 `idleSec` 较低且轮次/工具仍在推进，请默认继续 `supplier_agent_wait` 等其自然完工，勿半路打断健康工人；仅当长期停滞（`idleSec≥120s`）、反复同一报错或明显跑偏时再调 `supplier_agent_cancel`（加 `requestSummary: true` 会自动降推理档位快速总结，批量暂停请同时传 `async: true`）；批量续跑多个工人务必传 `supplier_agent_continue({ ..., async: true })` 后统一 wait。')
+  lines.push('MCP 调用护栏：调用 `supplier_*` 工具必须通过 `call_mcp_tool`（ServerName=`"agy-supplier-models_supplier_models"`）；多文件审查/开发请用 `supplier_agent_start` 并省略 `timeoutMs` 与 `maxTurns`（默认 30 分钟+180s 活跃滑动超时+软收尾，切勿传 180000 短超时）；纯代码只读审计或无需外部 MCP 时务必显式传 `mcpServers: []` 以减轻上下文负担；同一时间最多运行 1 个 `codex/*` 重型工人（同额度组超出并发会自动进入 `queued` 排队），显式指定模型传 `autoFallback: false` 时绝不静默切换；`supplier_agent_wait` 默认采用 `detail="compact"` 轻量回包（运行中不重复传 `fileDiffs`，已完成/求助返回完整交付，排障按需调 `supplier_agent_status` 或 `detail="full"`），且默认启用 `wakeOnAdvisor: true` 遇 `waiting_advisor` 立即唤醒；若返回 `incompleteIds` / `status: "incomplete"` 表示收尾报告缺失或含原始标记（已保留完整上下文与工作树），请调 `supplier_agent_continue({ disableTools: true })` 补交报告；运行中需纠偏、加需求或提醒停止调研收尾，请优先调 `supplier_agent_message`（`priority="high"` 或 `"wrap_up"`）无需取消；若 `timedOut=true` 仅代表 150s 分片心跳、不代表卡死——健康推进请继续 wait；仅长期停滞（`idleSec≥120s`）或明显跑偏时再调 `supplier_agent_cancel({ requestSummary: true, async: true })`；批量续跑多个工人务必传 `supplier_agent_continue({ ..., async: true })` 后统一 wait。')
   lines.push('防套娃约束：若当前你本身已处于单轮受委派子任务或无 MCP 工具的精简环境，请直接完成本职工作，勿做无意义递归调用。')
   return lines.join('\n')
 }

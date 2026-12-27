@@ -8,8 +8,10 @@ import {
   getAgentSession,
   listAgentSessions,
   mergeSupplierAgentWorktree,
+  pauseAndSummarizeSupplierAgent,
   runSupplierAgent,
   saveLiveAskRecord,
+  sendSupplierAgentMessage,
   startSupplierAgent,
   summarizeWorkerDiagnostics,
   waitSupplierAgents,
@@ -17,7 +19,7 @@ import {
 import { DEFAULT_PAUSE_SUMMARY_PROMPT } from './teamwork.mjs'
 import { CONSOLE_APP_URI, renderConsoleAppHtml } from './console_app.mjs'
 import { pruneOrphanUiState } from './history_store.mjs'
-import { defaultHealthStore, isCoolingDown, loadHealthStore, pickFallbackModel, pruneOrphanHealthEntries, recordFailure, recordSuccess, resetHealth } from './health.mjs'
+import { defaultHealthStore, getEffectiveHealthEntry, isCoolingDown, loadHealthStore, pickFallbackModel, pruneOrphanHealthEntries, recordFailure, recordSuccess, resetHealth, summarizeHealthTelemetry } from './health.mjs'
 import { defaultMcpBridge, discoverMcpServers, publicMcpCatalog } from './mcp_bridge.mjs'
 import { loadActiveConversation, loadActiveWorkspace, loadMixConfig, normalizeConversationId, pickMixConfigPatch, pruneOrphanMixSettings, resolveEffectivePermissions, resolveImplicitConversation, saveMixConfig } from './mix_settings.mjs'
 import { inferContextWindow, loadCatalog, probeModel, publicCatalog, redactText, resolveModelRef, streamCompletion } from './provider.mjs'
@@ -168,7 +170,8 @@ const TOOLS = [
         allowExternalPaths: { type: 'boolean', description: '是否允许跨工作区读写全盘文件（省略时自动跟随主会话 Turbo/跨目录权限；开启 isolateWorktree 时自动关闭以保证隔离）。' },
         mcpServers: { type: 'array', items: { type: 'string' }, description: '可选：挂载给该子 Agent 的外部 MCP 服务名或别名列表（如 ["labview"]、["*"]；纯代码只读审计/开发无需外部 MCP 时建议显式传 [] 以降低上下文负担；省略时继承控制台默认配置）。' },
         isolateWorktree: { type: 'boolean', description: '是否为该工人创建独立 git worktree 隔离写操作（多工人并发改代码时建议开启，默认 false）。' },
-        autoFallback: { type: 'boolean', description: '所选模型处于冷却期时是否自动降级到健康备选模型（默认 true）。' },
+        autoFallback: { type: 'boolean', description: '所选模型处于冷却期时是否自动降级到健康备选模型（默认 true；显式点名固定模型时传 false 绝不静默切换）。' },
+        queueOnQuota: { type: 'boolean', description: '模型或共享额度组处于冷却中时，是否进入 queued 排队等待恢复而非报错（默认 false；同组重型 Codex 超并发上限时自动排队）。' },
         reasoning: { type: 'string', enum: ['', 'off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'], description: '可选推理强度。' },
         system: { type: 'string', description: '可选覆盖默认系统提示词。' },
         maxTurns: { type: 'integer', description: '最大工具调用轮次（-1 表示不限，1-200；省略则继承控制台「工具轮次上限」设置）。' },
@@ -184,15 +187,30 @@ const TOOLS = [
   },
   {
     name: 'supplier_agent_wait',
-    description: '批量等待一个或多个异步启动的第三方子 Agent 完成并返回结果、修改文件与 fileDiffs（支持 waitAll 全部等待或任一完成即返回）。单次等待自动钳位 ≤150 秒以避开 Antigravity MCP 客户端 3 分钟硬超时；若返回 timedOut=true 且仍有 stillRunningIds，直接再次调用本工具继续等待即可。',
+    description: '批量等待一个或多个异步启动的第三方子 Agent 完成并返回结果（默认 detail="compact" 轻量模式：运行中工人不重复返回 fileDiffs 等大字段以大幅节省主上下文，已完成/求助工人返回完整交付）。支持新求助（waiting_advisor）立即唤醒（wakeOnAdvisor 默认 true），单次等待自动钳位 ≤150 秒以避开 MCP 3 分钟硬超时。',
     inputSchema: {
       type: 'object',
       properties: {
         sessionIds: { type: 'array', items: { type: 'string' }, description: '要等待的 sessionId 列表（1-12 个）。' },
         waitAll: { type: 'boolean', description: 'true 等待全部完成（默认），false 任一完成即返回。' },
+        detail: { type: 'string', enum: ['compact', 'minimal', 'full'], description: '运行中工人回包粒度：compact（默认，省略 fileDiffs/旧答复，保留精简进度与异常信号）、minimal（极简心跳）、full（完整实时详情）；已结束/求助工人始终返回完整交付。' },
+        wakeOnAdvisor: { type: 'boolean', description: 'true（默认）时只要任一工人处于或新进入 waiting_advisor 求助状态即立刻唤醒返回，无需等完 150s 窗口。' },
         timeoutMs: { type: 'integer', description: '单次最长等待毫秒数（1000-150000，默认 120000；超过 150000 会自动钳位为 150000 防 MCP 客户端超时）。' },
       },
       required: ['sessionIds'],
+    },
+  },
+  {
+    name: 'supplier_agent_message',
+    description: '向正在运行（running / queued）的异步子 Agent 投递运行中指令，无需取消或打断当前上下文。工人会在下一轮模型调用前读取并在 wait/status 中返回 ackedMessages 回执；传 priority="wrap_up" 可通知工人完成当前工具后平滑转入无工具最终汇总。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        sessionId: { type: 'string', description: '目标运行中子 Agent 的 sessionId。' },
+        message: { type: 'string', description: '要传递给工人的纠偏、补充需求或收尾指令。' },
+        priority: { type: 'string', enum: ['normal', 'high', 'wrap_up'], description: '消息优先级：normal（默认）、high（高优纠偏）、wrap_up（通知工人平滑停止新增调研/改动并直接整理最终报告）。' },
+      },
+      required: ['sessionId', 'message'],
     },
   },
   {
@@ -514,6 +532,7 @@ async function probeAllCatalog(providers) {
 
 function buildConsoleSnapshot(providers, healthStore) {
   const health = loadHealthStore(healthStore)
+  const telemetry = summarizeHealthTelemetry(healthStore)
   const mixConfig = loadMixConfig()
   const pub = publicCatalog(providers, mixConfig.contextWindows)
   const effectivePermissions = resolveEffectivePermissions(mixConfig)
@@ -527,7 +546,8 @@ function buildConsoleSnapshot(providers, healthStore) {
     availableMcpServers: publicMcpCatalog(discoverMcpServers()),
     catalog: pub,
     health,
-    sessions: listAgentSessions({ limit: 10 }),
+    telemetry,
+    sessions: listAgentSessions({ limit: 12 }),
   }
 }
 
@@ -582,13 +602,33 @@ async function callTool(name, args = {}, { onProgress, conversationId: metaConve
       ...p,
       models: p.models.map(m => {
         const h = healthMap[m.ref]
+        const eff = getEffectiveHealthEntry(m.ref, healthMap, { storePath: healthStore, now })
+        const ts = h?.taskStats && Number(h.taskStats.total) > 0
+          ? {
+            tasks: Number(h.taskStats.total) || 0,
+            completed: Number(h.taskStats.completed) || 0,
+            incomplete: Number(h.taskStats.incomplete) || 0,
+            completionRatePct: Math.round(((Number(h.taskStats.completed) || 0) / Math.max(1, Number(h.taskStats.total) || 1)) * 1000) / 10,
+            avgDurationMs: Number(h.taskStats.avgDurationMs) || 0,
+            totalInputTokens: Number(h.taskStats.totalInputTokens) || 0,
+            totalOutputTokens: Number(h.taskStats.totalOutputTokens) || 0,
+          }
+          : null
         return {
           ...m,
-          health: h ? {
-            status: h.cooldownUntil > now ? 'cooldown' : (h.status || 'ok'),
-            ewmaMs: h.ewmaMs || 0,
-            cooldownRemainingMs: Math.max(0, (h.cooldownUntil || 0) - now),
-            lastError: h.lastError || '',
+          health: (h || eff.cooling) ? {
+            status: eff.cooling ? 'cooldown' : (h?.status || 'ok'),
+            ewmaMs: h?.ewmaMs || 0,
+            cooldownRemainingMs: eff.remainingMs,
+            ...(eff.cooling ? {
+              cooldownKind: eff.cooldownKind,
+              resetAtIso: eff.resetAtIso,
+              humanRemaining: eff.humanRemaining,
+              ...(eff.quotaGroup ? { quotaGroup: eff.quotaGroup } : {}),
+              ...(eff.sharedFromRef ? { sharedFromRef: eff.sharedFromRef } : {}),
+            } : (eff.quotaGroup ? { quotaGroup: eff.quotaGroup } : {})),
+            ...(ts ? { taskStats: ts } : {}),
+            lastError: eff.lastError || h?.lastError || '',
           } : { status: 'untested', ewmaMs: 0, cooldownRemainingMs: 0 },
         }
       }),
@@ -601,6 +641,7 @@ async function callTool(name, args = {}, { onProgress, conversationId: metaConve
       mixConfig,
       effectivePermissions,
       availableMcpServers: publicMcpCatalog(discoverMcpServers()),
+      telemetry: summarizeHealthTelemetry(healthStore, now),
       catalog,
     }
   }
@@ -768,84 +809,81 @@ async function callTool(name, args = {}, { onProgress, conversationId: metaConve
     const res = await waitSupplierAgents({
       sessionIds: args.sessionIds,
       waitAll: args.waitAll !== false,
+      detail: typeof args.detail === 'string' ? args.detail : 'compact',
+      wakeOnAdvisor: args.wakeOnAdvisor !== false,
       timeoutMs: safeWaitMs,
     })
+    const actionHints = []
     if (res.waitingAdvisorIds?.length) {
       const delegateIds = (res.results || [])
         .filter(r => r.status === 'waiting_advisor' && (r.advisorRequest?.urgency === 'delegate' || (Array.isArray(r.advisorRequest?.proposedSubtasks) && r.advisorRequest.proposedSubtasks.length > 0)))
         .map(r => r.sessionId)
       const normalIds = res.waitingAdvisorIds.filter(id => !delegateIds.includes(id))
-      const parts = []
       if (delegateIds.length) {
-        parts.push(`有 ${delegateIds.length} 个子 Agent（${delegateIds.join(', ')}）发起了「拆分/接力子代理申请」（waiting_advisor · urgency=delegate）。请核查 advisorRequest.proposedSubtasks 的文件边界、独占资源（如 LabVIEW 须串行）与用户模型约束后统一裁决：① 批准并行拆分：由你调用 supplier_agent_start 拉起平级新工人，再调 supplier_agent_continue 缩小原工人范围；② 批准串行接力（换干净上下文）：先调 supplier_agent_continue({ disableTools: true }) 让原工人收尾交接，再拉起新工人接手剩余项；③ 部分批准或驳回：直接调 supplier_agent_continue 指示原工人继续完成。`)
+        actionHints.push(`有 ${delegateIds.length} 个子 Agent（${delegateIds.join(', ')}）发起了「拆分/接力子代理申请」（waiting_advisor · urgency=delegate）。请核查 advisorRequest.proposedSubtasks 的文件边界、独占资源（如 LabVIEW 须串行）与用户模型约束后统一裁决：① 批准并行拆分：由你调用 supplier_agent_start 拉起平级新工人，再调 supplier_agent_continue 缩小原工人范围；② 批准串行接力（换干净上下文）：先调 supplier_agent_continue({ disableTools: true }) 让原工人收尾交接，再拉起新工人接手剩余项；③ 部分批准或驳回：直接调 supplier_agent_continue 指示原工人继续完成。`)
       }
       if (normalIds.length) {
-        parts.push(`有 ${normalIds.length} 个子 Agent（${normalIds.join(', ')}）主动发起求助进入 waiting_advisor 状态；请查看结果中的 advisorRequest，然后调用 supplier_agent_continue（传入你的指导意见，批量可用 async: true）恢复其执行。`)
+        actionHints.push(`有 ${normalIds.length} 个子 Agent（${normalIds.join(', ')}）主动发起求助进入 waiting_advisor 状态；请查看结果中的 advisorRequest，然后调用 supplier_agent_continue（传入你的指导意见，批量可用 async: true）恢复其执行。`)
       }
       return {
         ...res,
         ...(delegateIds.length ? { delegateRequestIds: delegateIds } : {}),
         waitedMsCap: safeWaitMs,
-        nextAction: parts.join(' '),
+        nextAction: actionHints.join(' '),
       }
     }
+    if (res.incompleteIds?.length) {
+      actionHints.push(`有 ${res.incompleteIds.length} 个子 Agent（${res.incompleteIds.join(', ')}）状态为 incomplete（收尾汇总失败或返回空白/原始工具标记，已自动保留完整上下文与工作树）。请调用 supplier_agent_continue({ sessionId, prompt: "请基于已完成工作输出结构化最终报告", disableTools: true }) 补交报告，切勿直接视为验收通过。`)
+    }
     if (res.timedOut && res.stillRunningIds?.length) {
+      actionHints.push('部分子 Agent 仍在后台运行/排队/总结中（timedOut=true 仅表示单次 150s 等待分片到期，不代表卡死）。请检查 idleSec、modelTurns/toolCallCount 与 signals：只要健康推进请继续 wait，勿半路打断健康工人；需纠偏或提醒收尾可直接调 supplier_agent_message（priority="high" 或 "wrap_up"）而无需取消；仅长期停滞（idleSec≥120s）或明显跑偏时再调 supplier_agent_cancel({ requestSummary: true, async: true })。')
+    }
+    if (actionHints.length) {
       return {
         ...res,
         waitedMsCap: safeWaitMs,
-        nextAction: '部分子 Agent 仍在后台正常运行（未中止；timedOut=true 仅表示单次 150s 等待分片到期，不代表卡死）。请先检查 idleSec、currentTurn/recentTools 与 signals：只要 idleSec 较低且轮次/工具仍在推进，优先继续调用 supplier_agent_wait 等待其自然完工，勿半路打断健康工人；仅当长期停滞（idleSec≥120s）、反复同一报错或明显跑偏时，再调用 supplier_agent_cancel（加 requestSummary: true 可自动降档快速总结，批量暂停请同时传 async: true）。',
+        nextAction: actionHints.join(' '),
       }
     }
     return res
   }
-  if (name === 'supplier_agent_merge') {
-    return mergeSupplierAgentWorktree(args.sessionId, {
-      dryRun: Boolean(args.dryRun),
-      cleanup: args.cleanup !== false,
-      discard: Boolean(args.discard),
+  if (name === 'supplier_agent_message') {
+    return sendSupplierAgentMessage(args.sessionId, {
+      message: args.message,
+      priority: args.priority,
     })
+  }
+  if (name === 'supplier_agent_merge') {
+    const dryRun = Boolean(args.dryRun)
+    const discard = Boolean(args.discard)
+    const mergeRes = await mergeSupplierAgentWorktree(args.sessionId, {
+      dryRun,
+      cleanup: args.cleanup !== false,
+      discard,
+    })
+    if (!dryRun && !discard && mergeRes?.ok && typeof mergeRes.patch === 'string' && mergeRes.patch.length > 2000) {
+      const { patch, ...rest } = mergeRes
+      return { ...rest, patchChars: patch.length, patchOmittedOnApply: true }
+    }
+    return mergeRes
   }
   if (name === 'supplier_agent_cancel') {
     const requestSummary = Boolean(args.requestSummary)
     const runAsyncSummary = requestSummary && Boolean(args.async)
-    const cancelRes = await cancelSupplierAgent(args.sessionId, {
-      cleanupWorktree: requestSummary ? false : Boolean(args.cleanupWorktree),
-    })
-    if (!requestSummary || cancelRes.status === 'not_found') {
-      return cancelRes
+    if (!requestSummary) {
+      return cancelSupplierAgent(args.sessionId, {
+        cleanupWorktree: Boolean(args.cleanupWorktree),
+      })
     }
     const summaryPrompt = String(args.summaryPrompt || '').trim() || DEFAULT_PAUSE_SUMMARY_PROMPT
-    const sumRes = await continueSupplierAgent({
-      sessionId: args.sessionId,
+    return pauseAndSummarizeSupplierAgent(args.sessionId, {
       prompt: summaryPrompt,
-      disableTools: true,
-      preferLowReasoning: true,
       async: runAsyncSummary,
       timeoutMs: runAsyncSummary ? undefined : MAX_MCP_SYNC_AGENT_TIMEOUT_MS,
       providers,
       onProgress,
       healthStore,
     })
-    if (runAsyncSummary) {
-      return {
-        sessionId: args.sessionId,
-        ok: true,
-        stoppedAndSummarizing: true,
-        async: true,
-        status: sumRes.status,
-        ref: sumRes.ref,
-      }
-    }
-    return {
-      sessionId: args.sessionId,
-      ok: true,
-      stoppedAndSummarized: true,
-      status: sumRes.status,
-      answer: sumRes.answer,
-      filesModified: sumRes.filesModified,
-      fileDiffs: sumRes.fileDiffs,
-      ...(sumRes.metrics ? { metrics: sumRes.metrics } : {}),
-    }
   }
   throw new Error(`Unknown tool: ${name}`)
 }

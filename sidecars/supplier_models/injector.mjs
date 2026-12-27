@@ -3,7 +3,7 @@ import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { dirname, extname, join } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
-import { appendToolRoundToProtocol, cancelSupplierAgent, clearFinishedAgentSessions, compactProtocolToolOutputs, continueSupplierAgent, defaultSessionsDir, getAnyWorkerSession, isRecoverableStreamDrop, listAllWorkerSessions, mergeSupplierAgentWorktree } from './agent.mjs'
+import { appendToolRoundToProtocol, cancelSupplierAgent, clearFinishedAgentSessions, compactProtocolToolOutputs, continueSupplierAgent, defaultSessionsDir, getAnyWorkerSession, isRecoverableStreamDrop, listAllWorkerSessions, mergeSupplierAgentWorktree, pauseAndSummarizeSupplierAgent } from './agent.mjs'
 import { createToolExecutor } from './agent_tools.mjs'
 import { defaultHealthStore, loadHealthStore, recordFailure, recordSuccess } from './health.mjs'
 import { defaultAgyConfigDir, defaultMcpBridge } from './mcp_bridge.mjs'
@@ -1174,28 +1174,27 @@ export function createSupplierInjector({
       const prompt = String(payload.prompt || '').trim().slice(0, 4000) || DEFAULT_PAUSE_SUMMARY_PROMPT
       void (async () => {
         try {
-          await evaluate(entry, `globalThis.__agySupplierHost?.notify?.(${JSON.stringify('已暂停工具循环，正在生成阶段性总结…')}, false)`).catch(() => {})
-          const cancelRes = await cancelSupplierAgent(sid, { cleanupWorktree: false, sessionsDir })
-          if (cancelRes.status === 'not_found') {
-            await evaluate(entry, `globalThis.__agySupplierHost?.notify?.(${JSON.stringify('未找到该内部工人会话')}, true)`).catch(() => {})
-            return
-          }
-          for (const targetEntry of sockets.values()) {
-            if (!targetEntry.injected) continue
-            await pushWorkerSessions(targetEntry, true).catch(() => {})
-            if (targetEntry.subscribedWorkerId === sid) await pushWorkerDetail(targetEntry, true).catch(() => {})
-          }
-          await continueSupplierAgent({
-            sessionId: sid,
+          await evaluate(entry, `globalThis.__agySupplierHost?.notify?.(${JSON.stringify('已请求暂停工具循环，正在生成阶段性总结…')}, false)`).catch(() => {})
+          const res = await pauseAndSummarizeSupplierAgent(sid, {
             prompt,
-            disableTools: true,
+            async: false,
             timeoutMs: 180_000,
             providers: getCatalog(),
             sessionsDir,
             healthStore,
             auditLog,
           })
-          await evaluate(entry, `globalThis.__agySupplierHost?.notify?.(${JSON.stringify('阶段性总结已生成，可查看结果或继续追问')}, false)`).catch(() => {})
+          if (res.status === 'not_found') {
+            await evaluate(entry, `globalThis.__agySupplierHost?.notify?.(${JSON.stringify('未找到该内部工人会话')}, true)`).catch(() => {})
+            return
+          }
+          if (res.pending) {
+            await evaluate(entry, `globalThis.__agySupplierHost?.notify?.(${JSON.stringify(res.message || '暂停请求已投递，等待当前步骤确认')}, false)`).catch(() => {})
+          } else if (res.ok) {
+            await evaluate(entry, `globalThis.__agySupplierHost?.notify?.(${JSON.stringify('阶段性总结已生成，可查看结果或继续追问')}, false)`).catch(() => {})
+          } else {
+            await evaluate(entry, `globalThis.__agySupplierHost?.notify?.(${JSON.stringify('阶段性总结未完整生成（状态：' + (res.status || 'incomplete') + '），上下文已保留')}, true)`).catch(() => {})
+          }
         } catch (err) {
           const msg = redact(err?.message || err)
           await evaluate(entry, `globalThis.__agySupplierHost?.notify?.(${JSON.stringify('暂停并总结失败：' + msg)}, true)`).catch(() => {})
