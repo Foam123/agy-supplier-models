@@ -119,6 +119,8 @@ const TOOLS = [
         advisorRef: { type: 'string', description: '可选：子代理内置 ask_advisor 工具咨询的强顾问模型（默认自动继承控制台「顾问」角色；传 "none" 可禁用）。' },
         advisorReasoning: { type: 'string', enum: ['', 'off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'], description: '可选：顾问模型的推理强度（默认 high）。' },
         advisorMaxUses: { type: 'integer', description: '可选：单任务允许子代理调用 ask_advisor 的最大次数（0-10，默认 3）。' },
+        advisorFallbackPolicy: { type: 'string', enum: ['strict', 'same_provider', 'allowlist', 'auto'], description: '可选：顾问不可用时的切换策略；显式指定 advisorRef 或 autoFallback=false 时默认 strict（绝不静默切换）。' },
+        advisorFallbackAllowlist: { type: 'array', items: { type: 'string' }, description: '可选：advisorFallbackPolicy="allowlist" 时允许降级到的顾问模型列表。' },
         enableAskMain: { type: 'boolean', description: '是否允许子代理在遇硬阻塞/需求歧义或需要申请拆分/接力新子代理时调用 ask_main_agent 挂起（status=waiting_advisor）求助主代理（默认 true）。' },
         timeoutMs: { type: 'integer', description: '同步总超时毫秒数（5000-155000，默认 150000；长任务请改用 supplier_agent_start）。' },
         includeReasoning: { type: 'boolean', description: '是否返回完整思考流（默认 false）。' },
@@ -178,6 +180,8 @@ const TOOLS = [
         advisorRef: { type: 'string', description: '可选：子代理内置 ask_advisor 工具咨询的强顾问模型（默认自动继承控制台「顾问」角色；传 "none" 可禁用）。' },
         advisorReasoning: { type: 'string', enum: ['', 'off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'], description: '可选：顾问模型的推理强度（默认 high）。' },
         advisorMaxUses: { type: 'integer', description: '可选：单任务允许子代理调用 ask_advisor 的最大次数（0-10，默认 3）。' },
+        advisorFallbackPolicy: { type: 'string', enum: ['strict', 'same_provider', 'allowlist', 'auto'], description: '可选：顾问不可用时的切换策略；显式指定 advisorRef 或 autoFallback=false 时默认 strict（绝不静默切换）。' },
+        advisorFallbackAllowlist: { type: 'array', items: { type: 'string' }, description: '可选：advisorFallbackPolicy="allowlist" 时允许降级到的顾问模型列表。' },
         enableAskMain: { type: 'boolean', description: '是否允许子代理在遇硬阻塞/需求歧义或需要申请拆分/接力新子代理时调用 ask_main_agent 挂起（status=waiting_advisor）求助主代理（默认 true）。' },
         timeoutMs: { type: 'integer', description: '后台总运行时间上限毫秒数（5000-3600000，默认 1800000 即 30 分钟；内置 180s 活跃度空闲检测与软超时收尾，普通多文件任务请省略此项，切勿传 180000 等短超时）。' },
         includeReasoning: { type: 'boolean', description: '是否返回完整思考流（默认 false）。' },
@@ -223,6 +227,7 @@ const TOOLS = [
         dryRun: { type: 'boolean', description: 'true 时仅执行 git apply --check 预检与补丁预览，不改动主工作区（默认 false）。' },
         cleanup: { type: 'boolean', description: '合入成功后是否自动清理该隔离 worktree 目录（默认 true）。' },
         discard: { type: 'boolean', description: 'true 时直接放弃改动并清理隔离 worktree（默认 false）。' },
+        includePatch: { type: 'boolean', description: '合入成功时是否内联 patchPreview（默认 false，返回精简结构化回执避免宿主日志截断；查看补丁预览请传 true 或先用 dryRun=true）。' },
       },
       required: ['sessionId'],
     },
@@ -856,14 +861,22 @@ async function callTool(name, args = {}, { onProgress, conversationId: metaConve
   if (name === 'supplier_agent_merge') {
     const dryRun = Boolean(args.dryRun)
     const discard = Boolean(args.discard)
+    const includePatch = Boolean(args.includePatch)
     const mergeRes = await mergeSupplierAgentWorktree(args.sessionId, {
       dryRun,
       cleanup: args.cleanup !== false,
       discard,
+      includePatch,
     })
-    if (!dryRun && !discard && mergeRes?.ok && typeof mergeRes.patch === 'string' && mergeRes.patch.length > 2000) {
-      const { patch, ...rest } = mergeRes
-      return { ...rest, patchChars: patch.length, patchOmittedOnApply: true }
+    if (!dryRun && !discard && !includePatch && mergeRes?.ok) {
+      const { patch, patchPreview, ...rest } = mergeRes
+      const patchLen = typeof patch === 'string'
+        ? patch.length
+        : (typeof patchPreview === 'string' ? patchPreview.length : 0)
+      if (patchLen > 0) {
+        return { ...rest, patchPreviewChars: patchLen, patchOmittedOnApply: true }
+      }
+      return rest
     }
     return mergeRes
   }

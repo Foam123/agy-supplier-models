@@ -170,7 +170,8 @@ process.stdin.on('data', chunk => {
 
 test('mcp.mjs exposes global + aux_pane MCP App console resource and app-only tools', async () => {
   const { spawn } = await import('node:child_process')
-  const mcpPath = path.resolve(path.dirname(new URL(import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, '$1')), '..', 'mcp.mjs')
+  const { fileURLToPath } = await import('node:url')
+  const mcpPath = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', 'mcp.mjs')
   const child = spawn(process.execPath, [mcpPath], { stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true })
   let buf = ''
   const pending = new Map()

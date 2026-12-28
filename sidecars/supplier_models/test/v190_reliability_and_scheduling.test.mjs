@@ -5,11 +5,14 @@ import os from 'node:os'
 import path from 'node:path'
 import { afterEach, describe, it } from 'node:test'
 import {
+  buildVerificationId,
   clearMemorySessionsForTest,
   continueSupplierAgent,
   detectMalformedFinalAnswer,
   getAgentSession,
+  inferVerificationDetails,
   inferVerificationStatus,
+  mergeSupplierAgentWorktree,
   pauseAndSummarizeSupplierAgent,
   runSupplierAgent,
   sendSupplierAgentMessage,
@@ -726,5 +729,278 @@ describe('v1.9.0 reliability, token optimization, in-flight messaging, and quota
     assert.ok(tele.activeQuotaGroups.some(g => g.quotaGroup === 'provA::codex'))
     const eff = getEffectiveHealthEntry('provA::codex/gpt-6.2-sol', undefined, { storePath: env.healthStore })
     assert.equal(eff.cooling, false) // undefined store returns non-cooling safely
+  })
+
+  it('v1.9.1: does not count empty reasoning-only ask_advisor reply as success, respects advisorFallbackPolicy (strict/same_provider/allowlist), and emits handoff receipts', async () => {
+    const env = makeTempEnv('agy-v191-adv-')
+    fs.mkdirSync(env.workDir, { recursive: true })
+    cleanups.push(() => fs.rmSync(env.dir, { recursive: true, force: true }))
+
+    let scenario = 'empty_advisor'
+    let workerTurn = 0
+    const modelCalls = []
+    let receivedByWorker = ''
+    const server = http.createServer((req, res) => {
+      const chunks = []
+      req.on('data', c => chunks.push(c))
+      req.on('end', () => {
+        const body = JSON.parse(Buffer.concat(chunks).toString('utf8'))
+        modelCalls.push(body.model)
+        if (body.model === 'preferred') {
+          if (scenario === 'empty_advisor') {
+            sseReply(res, { reasoning_content: 'only reasoning, no final content' })
+            return
+          }
+          res.writeHead(429, { 'content-type': 'application/json' })
+          res.end(JSON.stringify({ error: { message: 'rate limit on preferred' } }))
+          return
+        }
+        if (body.model === 'same-prov-alt' || body.model === 'other-prov-alt') {
+          sseReply(res, { content: `fallback advice from ${body.model}` })
+          return
+        }
+        // worker model
+        workerTurn++
+        if (workerTurn === 1) {
+          if (scenario === 'workspace_handoff') {
+            sseReply(res, {
+              tool_calls: [{ index: 0, id: 'w1', type: 'function', function: { name: 'write_file', arguments: '{"path":"out.txt","content":"v191"}' } }],
+            }, 'tool_calls')
+            return
+          }
+          sseReply(res, {
+            tool_calls: [{ index: 0, id: 'a1', type: 'function', function: { name: 'ask_advisor', arguments: '{"question":"Review design","category":"review"}' } }],
+          }, 'tool_calls')
+          return
+        }
+        receivedByWorker = String(body.messages.at(-1)?.content || '')
+        sseReply(res, { content: 'Worker finished cleanly.' })
+      })
+    })
+    await new Promise(r => server.listen(0, '127.0.0.1', r))
+    cleanups.push(() => new Promise(r => server.close(r)))
+    const baseUrl = `http://127.0.0.1:${server.address().port}/v1`
+    const providers = [
+      { id: 'pA', name: 'A', protocol: 'openai', baseUrl, apiKey: 'kA', models: ['worker', 'preferred', 'same-prov-alt'] },
+      { id: 'pB', name: 'B', protocol: 'openai', baseUrl, apiKey: 'kB', models: ['other-prov-alt'] },
+    ]
+
+    // 1. Reasoning-only empty advisor response MUST NOT increment advisorUses or record ok=true
+    const rEmpty = await runSupplierAgent({
+      ref: 'pA::worker',
+      advisorRef: 'pA::preferred',
+      advisorMaxUses: 1,
+      autoFallback: false,
+      task: 'Test empty advisor',
+      cwd: env.workDir,
+      mode: 'read_only',
+      allowWeb: false,
+      mcpServers: [],
+      providers,
+      sessionsDir: env.sessionsDir,
+      healthStore: env.healthStore,
+      auditLog: env.auditLog,
+      retryBackoffsMs: [],
+      maxAutoContinues: 0,
+    })
+    const sEmpty = getAgentSession(rEmpty.sessionId, { sessionsDir: env.sessionsDir })
+    assert.deepEqual(modelCalls, ['worker', 'preferred', 'worker'])
+    assert.match(receivedByWorker, /未返回有效正文建议/)
+    assert.equal(sEmpty.advisorUses, 0, 'empty reply must not burn effective advisorUses')
+    assert.equal(sEmpty.advisorAttempts, 1)
+    assert.equal(sEmpty.advisorFailedUses, 1)
+    assert.equal(sEmpty.advisorHistory[0].ok, false)
+    assert.equal(sEmpty.advisorHistory[0].emptyReply, true)
+
+    // 2. Explicit pinned advisor + autoFallback=false -> default strict MUST NOT fall back to alternate
+    scenario = 'rate_limit'
+    workerTurn = 0
+    modelCalls.length = 0
+    const rStrict = await runSupplierAgent({
+      ref: 'pA::worker',
+      advisorRef: 'pA::preferred',
+      advisorMaxUses: 1,
+      autoFallback: false,
+      task: 'Test strict advisor',
+      cwd: env.workDir,
+      mode: 'read_only',
+      allowWeb: false,
+      mcpServers: [],
+      providers,
+      sessionsDir: env.sessionsDir,
+      healthStore: env.healthStore,
+      auditLog: env.auditLog,
+      retryBackoffsMs: [],
+      maxAutoContinues: 0,
+    })
+    const sStrict = getAgentSession(rStrict.sessionId, { sessionsDir: env.sessionsDir })
+    assert.deepEqual(modelCalls, ['worker', 'preferred', 'worker'], 'strict policy must NEVER route to alternate model')
+    assert.equal(sStrict.advisorUses, 0)
+    assert.equal(sStrict.advisorFailedUses, 1)
+    assert.equal(sStrict.advisorHistory[0].ok, false)
+
+    // 3. advisorFallbackPolicy='same_provider' falls back ONLY within pA
+    workerTurn = 0
+    modelCalls.length = 0
+    const rSameProv = await runSupplierAgent({
+      ref: 'pA::worker',
+      advisorRef: 'pA::preferred',
+      advisorFallbackPolicy: 'same_provider',
+      advisorMaxUses: 1,
+      autoFallback: false,
+      task: 'Test same_provider fallback',
+      cwd: env.workDir,
+      mode: 'read_only',
+      allowWeb: false,
+      mcpServers: [],
+      providers,
+      sessionsDir: env.sessionsDir,
+      healthStore: env.healthStore,
+      auditLog: env.auditLog,
+      retryBackoffsMs: [],
+      maxAutoContinues: 0,
+    })
+    const sSameProv = getAgentSession(rSameProv.sessionId, { sessionsDir: env.sessionsDir })
+    assert.deepEqual(modelCalls, ['worker', 'preferred', 'same-prov-alt', 'worker'])
+    assert.equal(sSameProv.advisorUses, 1)
+    assert.equal(sSameProv.advisorHistory[0].advisorRef, 'pA::same-prov-alt')
+    assert.equal(sSameProv.advisorHistory[0].fallbackUsed, true)
+
+    // 4. advisorFallbackPolicy='allowlist' falls back ONLY to allowlisted ref
+    workerTurn = 0
+    modelCalls.length = 0
+    const rAllow = await runSupplierAgent({
+      ref: 'pA::worker',
+      advisorRef: 'pA::preferred',
+      advisorFallbackPolicy: 'allowlist',
+      advisorFallbackAllowlist: ['pB::other-prov-alt'],
+      advisorMaxUses: 1,
+      autoFallback: false,
+      task: 'Test allowlist fallback',
+      cwd: env.workDir,
+      mode: 'read_only',
+      allowWeb: false,
+      mcpServers: [],
+      providers,
+      sessionsDir: env.sessionsDir,
+      healthStore: env.healthStore,
+      auditLog: env.auditLog,
+      retryBackoffsMs: [],
+      maxAutoContinues: 0,
+    })
+    const sAllow = getAgentSession(rAllow.sessionId, { sessionsDir: env.sessionsDir })
+    assert.deepEqual(modelCalls, ['worker', 'preferred', 'other-prov-alt', 'worker'])
+    assert.equal(sAllow.advisorUses, 1)
+    assert.equal(sAllow.advisorHistory[0].advisorRef, 'pB::other-prov-alt')
+
+    // 5. Non-isolated workspace_write delivery emits structured handoff receipt on wait
+    scenario = 'workspace_handoff'
+    workerTurn = 0
+    const startedWs = await startSupplierAgent({
+      ref: 'pA::worker',
+      advisorRef: 'none',
+      task: 'Write out.txt',
+      cwd: env.workDir,
+      mode: 'workspace_write',
+      allowWeb: false,
+      mcpServers: [],
+      providers,
+      sessionsDir: env.sessionsDir,
+      healthStore: env.healthStore,
+      auditLog: env.auditLog,
+    })
+    const waitedWs = await waitSupplierAgents({
+      sessionIds: [startedWs.sessionId],
+      waitAll: true,
+      timeoutMs: 5000,
+      sessionsDir: env.sessionsDir,
+    })
+    const wsItem = waitedWs.results[0]
+    assert.equal(wsItem.status, 'completed')
+    assert.equal(wsItem.handoff?.event, 'worker_workspace_delivered')
+    assert.ok(wsItem.handoff.filesChanged.includes('out.txt'))
+    assert.equal(wsItem.handoff.workspaceId, env.workDir)
+  })
+
+  it('v1.9.2: per-check verification details, stale-after-edit, echo filter, and compact merge receipt', async () => {
+    const run = (command, ok) => ({ tool: 'run_command', args: { command }, ok })
+    const edit = file => ({ tool: 'write_file', args: { path: file }, ok: true })
+
+    // 1. Same check retry supersedes prior failure
+    const dRetry = inferVerificationDetails([run('node --test', false), run('node --test', true)])
+    assert.equal(dRetry.overall, 'passed')
+    assert.equal(dRetry.checks.test, 'passed')
+
+    // 2. Passing build does NOT clear failing test suite
+    const dMixed = inferVerificationDetails([run('node --test', false), run('npm run build', true)])
+    assert.equal(dMixed.overall, 'failed')
+    assert.equal(dMixed.checks.test, 'failed')
+    assert.equal(dMixed.checks.build, 'passed')
+
+    // 3. Subsequent source edit invalidates earlier passed test
+    const dStale = inferVerificationDetails([run('pytest', true), edit('src/main.py')])
+    assert.equal(dStale.overall, 'stale')
+    assert.equal(dStale.stale, true)
+    assert.equal(dStale.checks.test, 'stale')
+    assert.notEqual(inferVerificationStatus([run('pytest', true), edit('src/main.py')]), 'passed')
+
+    // 4. Echoing a test command does NOT count as running tests
+    const dEcho = inferVerificationDetails([run('echo npm test', true), run('printf "pytest"', true)])
+    assert.equal(dEcho.overall, 'not_run')
+    assert.equal(inferVerificationStatus([run('echo npm test', true)]), 'not_run')
+
+    // 5. Stable verificationId matches across wait and merge
+    const vid = buildVerificationId('sa_v192', dRetry)
+    assert.equal(vid, 'ver:sa_v192:r0:passed')
+
+    // 6. mergeSupplierAgentWorktree omits heavy patchPreview by default and keeps compact structured handoff
+    const { execFileSync } = await import('node:child_process')
+    const env = makeTempEnv('v192-merge-')
+    cleanups.push(() => fs.rmSync(env.dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }))
+    fs.mkdirSync(env.sessionsDir, { recursive: true })
+    const repo = path.join(env.dir, 'repo')
+    const wt = path.join(env.dir, 'wt')
+    fs.mkdirSync(repo, { recursive: true })
+    execFileSync('git', ['init'], { cwd: repo, windowsHide: true })
+    execFileSync('git', ['config', 'user.email', 't@example.com'], { cwd: repo, windowsHide: true })
+    execFileSync('git', ['config', 'user.name', 'Test'], { cwd: repo, windowsHide: true })
+    fs.writeFileSync(path.join(repo, 'big.txt'), 'line0\n', 'utf8')
+    execFileSync('git', ['add', '-A'], { cwd: repo, windowsHide: true })
+    execFileSync('git', ['commit', '-m', 'init'], { cwd: repo, windowsHide: true })
+    const baseCommit = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: repo, encoding: 'utf8', windowsHide: true }).trim()
+    execFileSync('git', ['worktree', 'add', '--detach', wt, baseCommit], { cwd: repo, windowsHide: true })
+    fs.writeFileSync(path.join(wt, 'big.txt'), `${'long-content-line\n'.repeat(300)}`, 'utf8')
+
+    const sid = 'sa_compact_merge'
+    fs.writeFileSync(path.join(env.sessionsDir, `${sid}.json`), JSON.stringify({
+      id: sid,
+      ref: 'pA::worker',
+      role: 'dev',
+      cwd: repo,
+      mode: 'workspace_write',
+      status: 'completed',
+      verificationStatus: 'passed',
+      verificationId: 'ver:sa_compact_merge:r1:passed',
+      verificationDetails: { revision: 1, checks: { test: 'passed', build: 'not_run', lint: 'not_run', typecheck: 'not_run' }, stale: false, overall: 'passed' },
+      worktree: { repoRoot: repo, worktreePath: wt, baseCommit, status: 'active' },
+      filesModified: ['big.txt'],
+      createdAt: Date.now() - 1000,
+      updatedAt: Date.now(),
+    }))
+
+    const dry = await mergeSupplierAgentWorktree(sid, { dryRun: true, sessionsDir: env.sessionsDir })
+    assert.equal(dry.ok, true)
+    assert.ok(typeof dry.patchPreview === 'string' && dry.patchPreview.length > 1000, 'dryRun keeps patchPreview')
+
+    const applied = await mergeSupplierAgentWorktree(sid, { dryRun: false, cleanup: true, sessionsDir: env.sessionsDir })
+    assert.equal(applied.ok, true)
+    assert.equal(applied.applied, true)
+    assert.equal('patchPreview' in applied, false, 'applied merge omits heavy patchPreview by default')
+    assert.equal(applied.patchOmittedOnApply, true)
+    assert.ok(applied.patchPreviewChars > 1000)
+    assert.equal(applied.handoff?.event, 'worker_merge_applied')
+    assert.equal(applied.handoff?.verificationId, 'ver:sa_compact_merge:r1:passed')
+    assert.equal(applied.handoff?.workspaceId, repo)
+    assert.ok(Buffer.byteLength(JSON.stringify(applied)) < 1500, 'compact merge receipt stays well below host truncation threshold')
   })
 })

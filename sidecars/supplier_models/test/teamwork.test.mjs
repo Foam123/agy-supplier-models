@@ -4,6 +4,7 @@ import fs from 'node:fs'
 import http from 'node:http'
 import os from 'node:os'
 import path from 'node:path'
+import { fileURLToPath } from 'node:url'
 import { describe, it } from 'node:test'
 import { clearMemorySessionsForTest, listAllWorkerSessions, resolveWorkerTurnLimit, runSupplierAgent } from '../agent.mjs'
 import { buildMixPolicyMessage, loadMixConfig, saveMixConfig } from '../mix_settings.mjs'
@@ -17,7 +18,7 @@ import {
   resolveTeamModelRef,
 } from '../teamwork.mjs'
 
-const HOOK_SCRIPT = new URL('../../../hooks/mix_policy_hook.mjs', import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, '$1')
+const HOOK_SCRIPT = fileURLToPath(new URL('../../../hooks/mix_policy_hook.mjs', import.meta.url))
 
 function runHook(payload, env = {}) {
   return new Promise((resolve, reject) => {

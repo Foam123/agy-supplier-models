@@ -173,6 +173,78 @@ describe('health.mjs circuit breaker, EWMA latency, fallback, and console UI', (
     assert.doesNotThrow(() => new Function(appScript))
     assert.equal(/\/\^codex\/\/i/.test(appScript), false, 'escaped regex in template literal must not collapse into division by i')
 
+    // Execute console_app render() against a lightweight mock DOM with codex quota groups & telemetry to prove zero runtime ReferenceError/TypeError.
+    const mockEls = new Map()
+    const makeMockEl = (tag = 'div', id = '') => {
+      const el = {
+        tagName: tag.toUpperCase(),
+        id,
+        className: '',
+        textContent: '',
+        value: '',
+        disabled: false,
+        checked: false,
+        title: '',
+        type: '',
+        style: {},
+        dataset: {},
+        children: [],
+        append(...items) { this.children.push(...items) },
+        appendChild(item) { this.children.push(item); return item },
+        replaceChildren(...items) { this.children = [...items] },
+        addEventListener() {},
+        setAttribute() {},
+        getAttribute() { return null },
+        querySelectorAll() { return [] },
+        classList: { add() {}, remove() {}, toggle() {} },
+      }
+      if (id) mockEls.set(id, el)
+      return el
+    }
+    for (const m of consoleHtml.matchAll(/\bid="([^"]+)"/g)) makeMockEl('div', m[1])
+    const renderFn = new Function('window', 'document', 'setTimeout', 'clearTimeout', 'setInterval', 'clearInterval', 'requestAnimationFrame', 'ResizeObserver', `${appScript}\n;return renderAll;`)
+    const runRender = renderFn(
+      { parent: { postMessage() {} }, addEventListener() {} },
+      {
+        documentElement: { setAttribute() {}, style: { setProperty() {} }, scrollHeight: 800, scrollWidth: 600 },
+        body: { scrollHeight: 800, scrollWidth: 600 },
+        getElementById: id => mockEls.get(id) || makeMockEl('div', id),
+        createElement: tag => makeMockEl(tag),
+        createTextNode: s => ({ textContent: String(s) }),
+      },
+      () => 1,
+      () => {},
+      () => 1,
+      () => {},
+      fn => { fn(); return 1 },
+      class { observe() {} },
+    )
+    assert.doesNotThrow(() => runRender({
+      version: '1.9.1',
+      providers: 1,
+      models: 2,
+      activeWorkspace: 'H:\\Study\\2026\\AI Test',
+      mixConfig: { teamworkMix: true, contextWindows: {} },
+      effectivePermissions: { allowExternalPaths: true },
+      availableMcpServers: [],
+      catalog: [{
+        id: 'provA',
+        name: 'Magpie',
+        protocol: 'openai',
+        models: [
+          { ref: 'provA::codex/gpt-6.3-astra', model: 'codex/gpt-6.3-astra', contextWindow: 400000 },
+          { ref: 'provA::codex/gpt-6.2-sol', model: 'codex/gpt-6.2-sol', contextWindow: 400000 },
+        ],
+      }],
+      health: {
+        'provA::codex/gpt-6.3-astra': { status: 'cooldown', cooldownUntil: Date.now() + 15_000_000, ewmaMs: 1200, taskStats: { total: 4, completed: 3 } },
+        __quotaGroups: { 'provA::codex': { cooldownUntil: Date.now() + 15_000_000, sourceRef: 'provA::codex/gpt-6.3-astra' } },
+      },
+      telemetry: { totals: { tasks: 4, completed: 3, completionRatePct: 75, inputTokens: 120000, outputTokens: 15000, durationMs: 60000 } },
+      sessions: [{ sessionId: 'sa_1', ref: 'provA::codex/gpt-6.2-sol', status: 'queued', modelTurns: 0, toolCalls: 0, filesModified: [], createdAt: Date.now() }],
+    }))
+    assert.ok(mockEls.get('healthList').children.length >= 3, 'render() must populate healthList including telemetry and shared quota cooldown rows')
+
     const tmpMix = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-adv-mix-'))
     const mixFile = path.join(tmpMix, 'mix.json')
     try {

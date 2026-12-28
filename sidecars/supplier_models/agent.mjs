@@ -229,18 +229,133 @@ export function detectMalformedFinalAnswer(text) {
   return { malformed: false, reason: '', detail: '' }
 }
 
-export function inferVerificationStatus(toolTrace = []) {
-  const trace = Array.isArray(toolTrace) ? toolTrace : []
-  const verifyRe = /(?:^|\s|&&|;|\|)(?:node\s+--test|npm\s+(?:test|run\s+(?:test|build|check|lint|typecheck))|pnpm\s+(?:test|build|lint)|yarn\s+(?:test|build)|pytest|python(?:\d+(?:\.\d+)?)?\s+-m\s+(?:unittest|pytest)|cargo\s+(?:test|check|clippy|build)|go\s+test|mvn\s+test|gradle\s+test|tsc\b|vitest|jest|check_config\.py)/i
-  let lastVerify = null
-  for (const tr of trace) {
-    if (!tr || tr.tool !== 'run_command') continue
-    const cmd = String(tr.args?.command || tr.args?.cmd || tr.summary || '')
-    if (!verifyRe.test(cmd)) continue
-    lastVerify = tr
+const VERIFY_NON_EXEC_PREFIX_RE = /^(?:echo|printf|write-output|write-host|cat|type|head|tail|more|less|rg|grep|egrep|fgrep|findstr|select-string|rem|#|::)\b/i
+const SOURCE_EDIT_TOOL_SET = new Set(['write_file', 'edit_file', 'delete_file', 'apply_patch', 'multi_edit', 'replace_file_content'])
+
+function stripQuotedText(text) {
+  return String(text || '')
+    .replace(/"(?:\\.|[^"\\])*"/g, '""')
+    .replace(/'(?:\\.|[^'\\])*'/g, "''")
+}
+
+function classifyVerifySegment(segment) {
+  const trimmed = String(segment || '').trim()
+  if (!trimmed) return null
+  if (VERIFY_NON_EXEC_PREFIX_RE.test(trimmed)) return null
+  const unquoted = stripQuotedText(trimmed)
+  // Strip harmless leading env assignments or cd prefixes inside a segment (already split on &&/;/||)
+  const core = unquoted.replace(/^(?:(?:[A-Za-z_][A-Za-z0-9_]*=\S+|set\s+\S+|env)\s+)+/i, '').trim()
+  if (!core || VERIFY_NON_EXEC_PREFIX_RE.test(core)) return null
+  if (/(?:^|\s)(?:node\s+--test|npm\s+(?:test|run\s+test(?::\S*)?)|pnpm\s+(?:test|run\s+test(?::\S*)?)|yarn\s+(?:test|run\s+test(?::\S*)?)|pytest|python(?:\d+(?:\.\d+)?)?\s+-m\s+(?:unittest|pytest)|cargo\s+test|go\s+test|mvn\s+test|gradle\s+test|vitest|jest|check_config\.py)\b/i.test(core)) {
+    return 'test'
   }
-  if (!lastVerify) return 'not_run'
-  return lastVerify.ok === false ? 'failed' : 'passed'
+  if (/(?:^|\s)(?:npm\s+run\s+build(?::\S*)?|pnpm\s+(?:build|run\s+build(?::\S*)?)|yarn\s+(?:build|run\s+build(?::\S*)?)|cargo\s+build|vite\s+build|webpack\b|mvn\s+(?:compile|package)|gradle\s+build)\b/i.test(core)) {
+    return 'build'
+  }
+  if (/(?:^|\s)(?:npm\s+run\s+lint(?::\S*)?|pnpm\s+(?:lint|run\s+lint(?::\S*)?)|yarn\s+(?:lint|run\s+lint(?::\S*)?)|eslint\b|ruff\b|flake8\b|cargo\s+clippy|biome\s+check)\b/i.test(core)) {
+    return 'lint'
+  }
+  if (/(?:^|\s)(?:npm\s+run\s+(?:typecheck|check)(?::\S*)?|pnpm\s+(?:typecheck|check|run\s+(?:typecheck|check)(?::\S*)?)|yarn\s+(?:typecheck|check)|tsc\b|mypy\b|pyright\b|cargo\s+check)\b/i.test(core)) {
+    return 'typecheck'
+  }
+  return null
+}
+
+export function inferVerificationDetails(toolTrace = []) {
+  const trace = Array.isArray(toolTrace) ? toolTrace : []
+  let revision = 0
+  const stateByKind = {
+    test: null,
+    build: null,
+    lint: null,
+    typecheck: null,
+  }
+  for (const tr of trace) {
+    if (!tr || typeof tr !== 'object') continue
+    const tool = String(tr.tool || '')
+    if (SOURCE_EDIT_TOOL_SET.has(tool) && tr.ok !== false) {
+      revision += 1
+      continue
+    }
+    if (tool !== 'run_command') continue
+    const cmd = String(tr.args?.command || tr.args?.cmd || tr.summary || '')
+    if (!cmd.trim()) continue
+    const segments = cmd.split(/&&|\|\||;|\r?\n/)
+    const matchedKinds = []
+    for (const seg of segments) {
+      const kind = classifyVerifySegment(seg)
+      if (kind && !matchedKinds.includes(kind)) matchedKinds.push(kind)
+    }
+    if (!matchedKinds.length) continue
+    const status = tr.ok === false ? 'failed' : 'passed'
+    for (const kind of matchedKinds) {
+      stateByKind[kind] = { status, revision }
+    }
+  }
+
+  const checks = {}
+  let anyRun = false
+  let anyFailed = false
+  let anyStale = false
+  for (const kind of ['test', 'build', 'lint', 'typecheck']) {
+    const rec = stateByKind[kind]
+    if (!rec) {
+      checks[kind] = 'not_run'
+      continue
+    }
+    anyRun = true
+    if (rec.status === 'failed') {
+      checks[kind] = 'failed'
+      anyFailed = true
+    } else if (rec.revision < revision) {
+      checks[kind] = 'stale'
+      anyStale = true
+    } else {
+      checks[kind] = 'passed'
+    }
+  }
+
+  const overall = anyFailed
+    ? 'failed'
+    : (!anyRun ? 'not_run' : (anyStale ? 'stale' : 'passed'))
+
+  return {
+    revision,
+    checks,
+    stale: anyStale,
+    overall,
+  }
+}
+
+export function buildVerificationId(sessionId, details) {
+  const sid = String(sessionId || '').trim()
+  const overall = String(details?.overall || '')
+  if (!sid || !overall || overall === 'not_run') return ''
+  const rev = Number.isFinite(Number(details?.revision)) ? Number(details.revision) : 0
+  return `ver:${sid}:r${rev}:${overall}`
+}
+
+export function inferVerificationStatus(toolTrace = []) {
+  return inferVerificationDetails(toolTrace).overall
+}
+
+function summarizeAdvisorReviewScope(src) {
+  const history = Array.isArray(src?.advisorHistory) ? src.advisorHistory : []
+  const covered = new Set()
+  const categories = new Set()
+  for (const entry of history) {
+    if (!entry || entry.ok !== true) continue
+    if (entry.category) categories.add(String(entry.category))
+    if (Array.isArray(entry.coveredFiles)) {
+      for (const f of entry.coveredFiles) {
+        if (typeof f === 'string' && f.trim()) covered.add(f.trim())
+      }
+    }
+  }
+  return {
+    coveredFiles: [...covered].slice(0, 60),
+    categories: [...categories].slice(0, 10),
+  }
 }
 
 function liveStateFilePath(sessionsDir, sessionId) {
@@ -795,7 +910,11 @@ function persistSession(session, sessionsDir = defaultSessionsDir()) {
       ...(session.advisorRef ? { advisorRef: session.advisorRef } : {}),
       ...(session.advisorReasoning ? { advisorReasoning: session.advisorReasoning } : {}),
       ...(typeof session.advisorMaxUses === 'number' ? { advisorMaxUses: session.advisorMaxUses } : {}),
+      ...(session.advisorFallbackPolicy ? { advisorFallbackPolicy: session.advisorFallbackPolicy } : {}),
+      ...(Array.isArray(session.advisorFallbackAllowlist) && session.advisorFallbackAllowlist.length ? { advisorFallbackAllowlist: session.advisorFallbackAllowlist } : {}),
       ...(session.advisorUses > 0 ? { advisorUses: session.advisorUses } : {}),
+      ...(session.advisorAttempts > 0 ? { advisorAttempts: session.advisorAttempts } : {}),
+      ...(session.advisorFailedUses > 0 ? { advisorFailedUses: session.advisorFailedUses } : {}),
       ...(session.enableAskMain === false ? { enableAskMain: false } : {}),
       ...(session.advisorRequest ? { advisorRequest: session.advisorRequest } : {}),
       ...(Array.isArray(session.advisorHistory) && session.advisorHistory.length ? { advisorHistory: session.advisorHistory.slice(-12) } : {}),
@@ -814,6 +933,8 @@ function persistSession(session, sessionsDir = defaultSessionsDir()) {
       ...(session.summaryStatus ? { summaryStatus: session.summaryStatus } : {}),
       ...(session.deliveryQuality ? { deliveryQuality: session.deliveryQuality } : {}),
       ...(session.verificationStatus ? { verificationStatus: session.verificationStatus } : {}),
+      ...(session.verificationId ? { verificationId: session.verificationId } : {}),
+      ...(session.verificationDetails ? { verificationDetails: session.verificationDetails } : {}),
       ...(session.preserveContextForSummary ? { preserveContextForSummary: true } : {}),
       ...(session.queueInfo ? { queueInfo: session.queueInfo } : {}),
       ...(Array.isArray(session.ackedMessageIds) && session.ackedMessageIds.length ? { ackedMessageIds: session.ackedMessageIds.slice(-64) } : {}),
@@ -941,7 +1062,11 @@ function hydrateSession(sessionId, { sessionsDir = defaultSessionsDir(), provide
     advisorRef: String(raw.advisorRef || ''),
     advisorReasoning: String(raw.advisorReasoning || ''),
     advisorMaxUses: Number.isFinite(Number(raw.advisorMaxUses)) ? Math.max(0, Math.min(10, Math.floor(Number(raw.advisorMaxUses)))) : DEFAULT_ADVISOR_MAX_USES,
+    advisorFallbackPolicy: ['strict', 'same_provider', 'allowlist', 'auto'].includes(String(raw.advisorFallbackPolicy || '')) ? String(raw.advisorFallbackPolicy) : 'strict',
+    advisorFallbackAllowlist: Array.isArray(raw.advisorFallbackAllowlist) ? raw.advisorFallbackAllowlist.map(String).filter(Boolean) : [],
     advisorUses: Math.max(0, Math.floor(Number(raw.advisorUses) || 0)),
+    advisorAttempts: Math.max(0, Math.floor(Number(raw.advisorAttempts) || 0)),
+    advisorFailedUses: Math.max(0, Math.floor(Number(raw.advisorFailedUses) || 0)),
     enableAskMain: raw.enableAskMain !== false,
     advisorRequest: raw.advisorRequest && typeof raw.advisorRequest === 'object' ? raw.advisorRequest : null,
     advisorHistory: Array.isArray(raw.advisorHistory) ? raw.advisorHistory.slice(-12) : [],
@@ -959,6 +1084,8 @@ function hydrateSession(sessionId, { sessionsDir = defaultSessionsDir(), provide
     summaryStatus: String(raw.summaryStatus || ''),
     deliveryQuality: String(raw.deliveryQuality || ''),
     verificationStatus: String(raw.verificationStatus || ''),
+    verificationId: String(raw.verificationId || ''),
+    verificationDetails: raw.verificationDetails && typeof raw.verificationDetails === 'object' ? raw.verificationDetails : null,
     preserveContextForSummary: Boolean(raw.preserveContextForSummary),
     queueInfo: raw.queueInfo && typeof raw.queueInfo === 'object' ? raw.queueInfo : null,
     ackedMessageIds: Array.isArray(raw.ackedMessageIds) ? raw.ackedMessageIds.slice(-64) : [],
@@ -979,6 +1106,8 @@ function resolveAdvisorConfig({
   advisorRef,
   advisorReasoning = '',
   advisorMaxUses,
+  advisorFallbackPolicy,
+  advisorFallbackAllowlist,
   enableAskMain,
   selfRef = '',
   mixCfg = {},
@@ -1776,18 +1905,34 @@ async function executeLoop(session, {
           return { advice: String(advice || '').trim(), usedRef: targetRef, ms: Date.now() - startedAdv }
         }
         try {
+          session.advisorAttempts = (Number(session.advisorAttempts) || 0) + 1
           let advOut
+          let fallbackUsed = false
+          const advPolicy = ['strict', 'same_provider', 'allowlist', 'auto'].includes(session.advisorFallbackPolicy)
+            ? session.advisorFallbackPolicy
+            : 'strict'
           try {
             advOut = await runAdvisorOnce(session.advisorRef)
           } catch (advErr) {
             const errMsg = redactText(advErr?.message || advErr, providers)
             recordFailure(session.advisorRef, errMsg, healthStore)
-            if (!controller.signal.aborted && isAgentFallbackEligible(errMsg)) {
-              const fb = pickFallbackModel(session.advisorRef, providers, {
+            if (!controller.signal.aborted && isAgentFallbackEligible(errMsg) && advPolicy !== 'strict') {
+              let candidateProviders = providers
+              if (advPolicy === 'same_provider') {
+                const reqPid = String(session.advisorRef || '').split('::')[0]
+                candidateProviders = (providers || []).filter(p => p.id === reqPid)
+              } else if (advPolicy === 'allowlist') {
+                const allowSet = new Set((session.advisorFallbackAllowlist || []).map(String))
+                candidateProviders = (providers || [])
+                  .map(p => ({ ...p, models: (p.models || []).filter(m => allowSet.has(`${p.id}::${m}`) || allowSet.has(m)) }))
+                  .filter(p => p.models.length > 0)
+              }
+              const fb = pickFallbackModel(session.advisorRef, candidateProviders, {
                 excludeRefs: new Set([session.ref, session.advisorRef]),
                 storePath: healthStore,
               })
               if (fb?.ref) {
+                fallbackUsed = true
                 advOut = await runAdvisorOnce(fb.ref)
               } else {
                 throw advErr
@@ -1796,30 +1941,74 @@ async function executeLoop(session, {
               throw advErr
             }
           }
-          session.advisorUses = used + 1
           const shortAdv = String(advOut.usedRef).split('::').pop()
+          if (!Array.isArray(session.advisorHistory)) session.advisorHistory = []
+          if (!advOut.advice) {
+            session.advisorFailedUses = (Number(session.advisorFailedUses) || 0) + 1
+            session.advisorHistory.push({
+              turn,
+              requestedRef: session.advisorRef,
+              advisorRef: advOut.usedRef,
+              fallbackUsed,
+              fallbackPolicy: advPolicy,
+              category: category || 'general',
+              question: question.slice(0, 600),
+              advice: '',
+              emptyReply: true,
+              error: '顾问模型未返回正文建议（可能仅输出思考过程）',
+              ms: advOut.ms,
+              ok: false,
+            })
+            if (session.advisorHistory.length > 12) session.advisorHistory = session.advisorHistory.slice(-12)
+            result = {
+              ok: false,
+              summary: `顾问未返回正文 (${shortAdv} · 未扣有效额度)`,
+              output: `Error: 顾问模型 ${shortAdv} 未返回有效正文建议（可能仅输出思考过程），本次不计入有效咨询次数（已用有效 ${used}/${maxUses}）。请精简问题重试，或在硬阻塞时调用 ask_main_agent。`,
+            }
+          } else {
+            session.advisorUses = used + 1
+            session.advisorHistory.push({
+              turn,
+              requestedRef: session.advisorRef,
+              advisorRef: advOut.usedRef,
+              fallbackUsed,
+              fallbackPolicy: advPolicy,
+              category: category || 'general',
+              question: question.slice(0, 600),
+              advice: advOut.advice.slice(0, 2000),
+              coveredFiles: mergedFilesModified(session).slice(0, 40),
+              ms: advOut.ms,
+              ok: true,
+            })
+            if (session.advisorHistory.length > 12) session.advisorHistory = session.advisorHistory.slice(-12)
+            result = {
+              ok: true,
+              summary: `顾问已答复 (${session.advisorUses}/${maxUses} · ${shortAdv}${fallbackUsed ? ' · 已降级' : ''})`,
+              output: `[顾问建议 · ${shortAdv} · 第 ${session.advisorUses}/${maxUses} 次]\n${advOut.advice}`,
+            }
+          }
+        } catch (advFatal) {
+          session.advisorFailedUses = (Number(session.advisorFailedUses) || 0) + 1
+          const msg = redactText(advFatal?.message || advFatal, providers)
           if (!Array.isArray(session.advisorHistory)) session.advisorHistory = []
           session.advisorHistory.push({
             turn,
-            advisorRef: advOut.usedRef,
+            requestedRef: session.advisorRef,
+            advisorRef: session.advisorRef,
+            fallbackUsed: false,
+            fallbackPolicy: session.advisorFallbackPolicy || 'strict',
             category: category || 'general',
             question: question.slice(0, 600),
-            advice: advOut.advice.slice(0, 2000),
-            ms: advOut.ms,
-            ok: true,
+            advice: '',
+            error: msg.slice(0, 300),
+            ms: Date.now() - t0,
+            ok: false,
           })
           if (session.advisorHistory.length > 12) session.advisorHistory = session.advisorHistory.slice(-12)
           result = {
-            ok: true,
-            summary: `顾问已答复 (${session.advisorUses}/${maxUses} · ${shortAdv})`,
-            output: `[顾问建议 · ${shortAdv} · 第 ${session.advisorUses}/${maxUses} 次]\n${advOut.advice || '（顾问未返回正文）'}`,
-          }
-        } catch (advFatal) {
-          const msg = redactText(advFatal?.message || advFatal, providers)
-          result = {
             ok: false,
             summary: `顾问调用失败`,
-            output: `Error: 顾问模型调用失败（${msg}）。请自行继续排查，或如遇硬阻塞可调用 ask_main_agent 求助主代理。`,
+            output: `Error: 顾问模型调用失败（${msg}；切换策略=${session.advisorFallbackPolicy || 'strict'}，未扣有效额度）。请自行继续排查，或如遇硬阻塞可调用 ask_main_agent 求助主代理。`,
           }
         }
       }
@@ -2157,8 +2346,12 @@ async function executeLoop(session, {
           }
         }
         await runWorkspaceAudit()
-        const verificationStatus = inferVerificationStatus(session.toolTrace)
+        const verificationDetails = inferVerificationDetails(session.toolTrace)
+        const verificationStatus = verificationDetails.overall
+        const verificationId = buildVerificationId(session.id, verificationDetails)
+        session.verificationDetails = verificationDetails
         session.verificationStatus = verificationStatus
+        session.verificationId = verificationId
         if (answerCheck.malformed) {
           const merged = Array.isArray(session.guardrailWarnings) ? [...session.guardrailWarnings] : []
           const note = `交付报告校验未通过（${answerCheck.detail}），已标记为 incomplete 并保留完整上下文与工作树；请调用 continue({ disableTools: true }) 补交报告或核查已改文件。`
@@ -2191,6 +2384,8 @@ async function executeLoop(session, {
           summaryStatus: session.summaryStatus,
           deliveryQuality: session.deliveryQuality,
           verificationStatus,
+          ...(verificationId ? { verificationId } : {}),
+          verification: verificationDetails,
           answer: finalAnswer,
           ...(includeReasoning ? { reasoning: fullReasoning } : {}),
           reasoningChars: fullReasoning.length,
@@ -2406,8 +2601,12 @@ async function executeLoop(session, {
     }
 
     await runWorkspaceAudit()
-    const verificationStatus = inferVerificationStatus(session.toolTrace)
+    const verificationDetails = inferVerificationDetails(session.toolTrace)
+    const verificationStatus = verificationDetails.overall
+    const verificationId = buildVerificationId(session.id, verificationDetails)
+    session.verificationDetails = verificationDetails
     session.verificationStatus = verificationStatus
+    session.verificationId = verificationId
     if (pausedByRequest?.requestId) {
       if (!session.handledPauseRequestIds.includes(pausedByRequest.requestId)) {
         session.handledPauseRequestIds.push(pausedByRequest.requestId)
@@ -2467,6 +2666,8 @@ async function executeLoop(session, {
       summaryStatus: session.summaryStatus,
       deliveryQuality: session.deliveryQuality,
       verificationStatus,
+      ...(verificationId ? { verificationId } : {}),
+      verification: verificationDetails,
       ...(stoppedBySoftTimeout ? { timedOutWrapUp: true } : {}),
       ...(pausedByRequest ? { stoppedAndSummarized: wrapUpSucceeded, pauseRequestId: pausedByRequest.requestId } : {}),
       answer: wrapUpSucceeded ? wrapUpAnswer : fallbackMsg,
@@ -2563,6 +2764,8 @@ export async function createAgentSession({
   advisorRef,
   advisorReasoning = '',
   advisorMaxUses,
+  advisorFallbackPolicy,
+  advisorFallbackAllowlist,
   enableAskMain,
   sessionId,
   conversationId,
@@ -2689,11 +2892,20 @@ export async function createAgentSession({
     advisorRef,
     advisorReasoning,
     advisorMaxUses,
+    advisorFallbackPolicy,
+    advisorFallbackAllowlist,
     enableAskMain,
     selfRef: resolvedRef,
     mixCfg,
     providers,
   })
+  const explicitAdvisorPinned = Boolean(String(advisorRef || '').trim() && String(advisorRef || '').trim().toLowerCase() !== 'none')
+  const effectiveAdvisorFallbackPolicy = ['strict', 'same_provider', 'allowlist', 'auto'].includes(String(advisorFallbackPolicy || '').trim().toLowerCase())
+    ? String(advisorFallbackPolicy).trim().toLowerCase()
+    : ((explicitAdvisorPinned || !autoFallback) ? 'strict' : 'auto')
+  const cleanAdvisorAllowlist = Array.isArray(advisorFallbackAllowlist)
+    ? advisorFallbackAllowlist.map(x => String(x || '').trim()).filter(Boolean)
+    : []
   const session = {
     id,
     ref: resolvedRef,
@@ -2714,7 +2926,11 @@ export async function createAgentSession({
     advisorRef: advisorCfg.advisorRef,
     advisorReasoning: advisorCfg.advisorReasoning,
     advisorMaxUses: advisorCfg.advisorMaxUses,
+    advisorFallbackPolicy: effectiveAdvisorFallbackPolicy,
+    advisorFallbackAllowlist: cleanAdvisorAllowlist,
     advisorUses: 0,
+    advisorAttempts: 0,
+    advisorFailedUses: 0,
     enableAskMain: advisorCfg.enableAskMain,
     advisorRequest: null,
     advisorHistory: [],
@@ -2747,6 +2963,8 @@ export async function createAgentSession({
     summaryStatus: '',
     deliveryQuality: '',
     verificationStatus: '',
+    verificationId: '',
+    verificationDetails: null,
     preserveContextForSummary: false,
     queueInfo: initialQuotaQueueInfo,
     ackedMessageIds: [],
@@ -2783,6 +3001,8 @@ export async function runSupplierAgent({
   advisorRef,
   advisorReasoning = '',
   advisorMaxUses,
+  advisorFallbackPolicy,
+  advisorFallbackAllowlist,
   enableAskMain,
   timeoutMs = DEFAULT_AGENT_TIMEOUT_MS,
   idleTimeoutMs = DEFAULT_AGENT_IDLE_TIMEOUT_MS,
@@ -2820,6 +3040,8 @@ export async function runSupplierAgent({
     advisorRef,
     advisorReasoning,
     advisorMaxUses,
+    advisorFallbackPolicy,
+    advisorFallbackAllowlist,
     enableAskMain,
     sessionId,
     conversationId,
@@ -2918,6 +3140,8 @@ export async function startSupplierAgent({
   advisorRef,
   advisorReasoning = '',
   advisorMaxUses,
+  advisorFallbackPolicy,
+  advisorFallbackAllowlist,
   enableAskMain,
   timeoutMs = DEFAULT_AGENT_TIMEOUT_MS,
   idleTimeoutMs = DEFAULT_AGENT_IDLE_TIMEOUT_MS,
@@ -2954,6 +3178,8 @@ export async function startSupplierAgent({
     advisorRef,
     advisorReasoning,
     advisorMaxUses,
+    advisorFallbackPolicy,
+    advisorFallbackAllowlist,
     enableAskMain,
     sessionId,
     conversationId,
@@ -3534,15 +3760,48 @@ export async function waitSupplierAgents({
       }
       : null
     const recentTools = isRunning && diag.recentTools?.length ? diag.recentTools : null
+    const advisorScope = summarizeAdvisorReviewScope(s)
+    const verDetails = s.verificationDetails && typeof s.verificationDetails === 'object' ? s.verificationDetails : null
+    const verId = s.verificationId || buildVerificationId(s.sessionId, verDetails || { overall: s.verificationStatus, revision: 0 })
+    const sharedHandoff = (!isActive && !s.worktree && s.mode === 'workspace_write' && Array.isArray(s.filesModified) && s.filesModified.length > 0)
+      ? {
+        event: 'worker_workspace_delivered',
+        eventId: `ws_${s.sessionId}_${Number(s.updatedAt) || 0}`,
+        sessionId: s.sessionId,
+        workspaceId: String(s.cwd || ''),
+        role: s.role || '',
+        ref: s.ref || '',
+        isolated: false,
+        filesChanged: s.filesModified,
+        verificationStatus: s.verificationStatus || 'not_run',
+        ...(verId ? { verificationId: verId } : {}),
+        ...(verDetails ? { verification: verDetails } : {}),
+        review: {
+          supplierAdviceAttempts: s.advisorAttempts || s.advisorUses || 0,
+          supplierAdviceEffective: s.advisorUses || 0,
+          supplierAdviceReceived: (s.advisorUses || 0) > 0,
+          ...(advisorScope.coveredFiles.length ? { coveredFiles: advisorScope.coveredFiles } : {}),
+          ...(advisorScope.categories.length ? { categories: advisorScope.categories } : {}),
+          nativeReviewed: false,
+        },
+      }
+      : null
+    const serializedDiffsLen = detailMode === 'compact' && diffs.length > 0
+      ? Buffer.byteLength(JSON.stringify(diffs))
+      : 0
+    const omitHeavyDiffs = detailMode === 'compact' && !isActive && serializedDiffsLen > 1600
     return {
       sessionId: s.sessionId,
       ...(s.role ? { role: s.role } : {}),
       ref: s.ref,
       status: s.status,
+      ...(sharedHandoff ? { handoff: sharedHandoff } : {}),
       ...(s.stopReason ? { stopReason: s.stopReason } : {}),
       ...(s.summaryStatus ? { summaryStatus: s.summaryStatus } : {}),
       ...(s.deliveryQuality ? { deliveryQuality: s.deliveryQuality } : {}),
       ...(s.verificationStatus ? { verificationStatus: s.verificationStatus } : {}),
+      ...(verId ? { verificationId: verId } : {}),
+      ...(verDetails ? { verification: verDetails } : {}),
       answer: s.lastAnswer,
       modelTurns,
       turnsCompleted: modelTurns,
@@ -3561,10 +3820,20 @@ export async function waitSupplierAgents({
       ...(diag.signals?.length ? { signals: diag.signals } : {}),
       ...(recentReceipts ? { ackedMessages: recentReceipts } : {}),
       filesModified: s.filesModified,
-      fileDiffs: diffs,
+      ...(omitHeavyDiffs
+        ? { fileDiffCount: diffs.length, fileDiffsOmitted: true, fileDiffsBytes: serializedDiffsLen }
+        : { fileDiffs: diffs }),
       ...(s.metrics ? { metrics: s.metrics } : {}),
       ...(s.guardrailWarnings?.length ? { guardrailWarnings: s.guardrailWarnings } : {}),
-      ...(s.advisorRef ? { advisorRef: s.advisorRef, advisorUses: s.advisorUses || 0, advisorMaxUses: s.advisorMaxUses ?? DEFAULT_ADVISOR_MAX_USES } : {}),
+      ...(s.advisorRef ? {
+        advisorRef: s.advisorRef,
+        advisorUses: s.advisorUses || 0,
+        advisorEffectiveUses: s.advisorUses || 0,
+        advisorAttempts: s.advisorAttempts || s.advisorUses || 0,
+        ...(s.advisorFailedUses > 0 ? { advisorFailedUses: s.advisorFailedUses } : {}),
+        advisorMaxUses: s.advisorMaxUses ?? DEFAULT_ADVISOR_MAX_USES,
+        ...(s.advisorFallbackPolicy ? { advisorFallbackPolicy: s.advisorFallbackPolicy } : {}),
+      } : {}),
       ...(s.advisorRequest ? { advisorRequest: s.advisorRequest } : {}),
       ...(s.lastError ? { lastError: s.lastError } : {}),
       isolated: Boolean(s.worktree),
@@ -4019,6 +4288,7 @@ export async function mergeSupplierAgentWorktree(sessionId, {
   dryRun = false,
   cleanup = true,
   discard = false,
+  includePatch = false,
   sessionsDir = defaultSessionsDir(),
 } = {}) {
   const id = String(sessionId || '').trim()
@@ -4075,7 +4345,59 @@ export async function mergeSupplierAgentWorktree(sessionId, {
     ? (res.ok ? 'checked' : 'conflict')
     : (res.ok ? (res.cleaned ? 'merged_cleaned' : 'merged') : 'conflict')
   updateWorktreeState(nextStatus)
-  return { sessionId: id, ...res, worktreeStatus: nextStatus }
+  const src = mem || raw || {}
+  const verDetails = src.verificationDetails && typeof src.verificationDetails === 'object' ? src.verificationDetails : null
+  const verStatus = String(src.verificationStatus || verDetails?.overall || 'not_run')
+  const verId = String(src.verificationId || buildVerificationId(id, verDetails || { overall: verStatus, revision: 0 }))
+  const advisorScope = summarizeAdvisorReviewScope(src)
+  const handoff = (!dryRun && !discard && res.ok)
+    ? {
+      event: 'worker_merge_applied',
+      eventId: `merge_${id}_${Date.now().toString(36)}`,
+      sessionId: id,
+      workspaceId: String(wt.repoRoot || src.cwd || ''),
+      repoRoot: String(wt.repoRoot || ''),
+      role: String(src.role || ''),
+      ref: String(src.ref || ''),
+      baseCommit: String(wt.baseCommit || ''),
+      filesChanged: Array.isArray(res.filesChanged) ? res.filesChanged : [],
+      verificationStatus: verStatus,
+      ...(verId ? { verificationId: verId } : {}),
+      ...(verDetails ? { verification: verDetails } : {}),
+      review: {
+        supplierAdviceAttempts: Number(src.advisorAttempts ?? src.advisorUses) || 0,
+        supplierAdviceEffective: Number(src.advisorUses) || 0,
+        supplierAdviceReceived: (Number(src.advisorUses) || 0) > 0,
+        ...(advisorScope.coveredFiles.length ? { coveredFiles: advisorScope.coveredFiles } : {}),
+        ...(advisorScope.categories.length ? { categories: advisorScope.categories } : {}),
+        nativeReviewed: false,
+      },
+      appliedAt: Date.now(),
+    }
+    : null
+  const compactApply = Boolean(!dryRun && !discard && res.ok && !includePatch)
+  const resPayload = compactApply
+    ? (() => {
+      const { patch, patchPreview, stat, ...rest } = res
+      const patchLen = typeof patch === 'string'
+        ? patch.length
+        : (typeof patchPreview === 'string' ? patchPreview.length : 0)
+      const shortStat = typeof stat === 'string' && stat.length > 320
+        ? `${stat.slice(0, 320)}…`
+        : stat
+      return {
+        ...rest,
+        ...(shortStat ? { stat: shortStat } : {}),
+        ...(patchLen > 0 ? { patchPreviewChars: patchLen, patchOmittedOnApply: true } : {}),
+      }
+    })()
+    : res
+  return {
+    sessionId: id,
+    ...(handoff ? { handoff } : {}),
+    ...resPayload,
+    worktreeStatus: nextStatus,
+  }
 }
 
 export async function continueSupplierAgent({
@@ -4365,13 +4687,22 @@ export function getAgentSession(sessionId, { sessionsDir = defaultSessionsDir(),
       ...(mem.summaryStatus ? { summaryStatus: mem.summaryStatus } : {}),
       ...(mem.deliveryQuality ? { deliveryQuality: mem.deliveryQuality } : {}),
       ...(mem.verificationStatus ? { verificationStatus: mem.verificationStatus } : {}),
+      ...(mem.verificationId ? { verificationId: mem.verificationId } : {}),
+      ...(mem.verificationDetails ? { verificationDetails: mem.verificationDetails } : {}),
       ...(mem.queueInfo ? { queueInfo: mem.queueInfo } : {}),
       ...(mem.activePauseRequestId ? { activePauseRequestId: mem.activePauseRequestId } : {}),
       ...(Array.isArray(mem.messageReceipts) && mem.messageReceipts.length ? { messageReceipts: mem.messageReceipts } : {}),
       filesModified: mergedFilesModified(mem),
       fileDiffs: mergedFileDiffs(mem),
       ...(mem.guardrailWarnings?.length ? { guardrailWarnings: mem.guardrailWarnings } : {}),
-      ...(mem.advisorRef ? { advisorRef: mem.advisorRef, advisorUses: mem.advisorUses || 0, advisorMaxUses: mem.advisorMaxUses ?? DEFAULT_ADVISOR_MAX_USES } : {}),
+      ...(mem.advisorRef ? {
+        advisorRef: mem.advisorRef,
+        advisorUses: mem.advisorUses || 0,
+        advisorAttempts: mem.advisorAttempts || mem.advisorUses || 0,
+        advisorFailedUses: mem.advisorFailedUses || 0,
+        advisorMaxUses: mem.advisorMaxUses ?? DEFAULT_ADVISOR_MAX_USES,
+        advisorFallbackPolicy: mem.advisorFallbackPolicy || 'strict',
+      } : {}),
       ...(mem.advisorRequest ? { advisorRequest: mem.advisorRequest } : {}),
       ...(Array.isArray(mem.advisorHistory) && mem.advisorHistory.length ? { advisorHistory: mem.advisorHistory } : {}),
       toolTrace: mem.toolTrace,
@@ -4477,13 +4808,22 @@ export function getAgentSession(sessionId, { sessionsDir = defaultSessionsDir(),
     ...(raw.summaryStatus ? { summaryStatus: String(raw.summaryStatus) } : {}),
     ...(raw.deliveryQuality ? { deliveryQuality: String(raw.deliveryQuality) } : {}),
     ...(raw.verificationStatus ? { verificationStatus: String(raw.verificationStatus) } : {}),
+    ...(raw.verificationId ? { verificationId: String(raw.verificationId) } : {}),
+    ...(raw.verificationDetails && typeof raw.verificationDetails === 'object' ? { verificationDetails: raw.verificationDetails } : {}),
     ...(raw.queueInfo && typeof raw.queueInfo === 'object' ? { queueInfo: raw.queueInfo } : {}),
     ...(raw.activePauseRequestId ? { activePauseRequestId: String(raw.activePauseRequestId) } : {}),
     ...(Array.isArray(raw.messageReceipts) && raw.messageReceipts.length ? { messageReceipts: raw.messageReceipts } : {}),
     filesModified: Array.isArray(raw.filesModified) ? raw.filesModified : [],
     fileDiffs: Array.isArray(raw.fileDiffs) ? raw.fileDiffs : [],
     ...(Array.isArray(raw.guardrailWarnings) && raw.guardrailWarnings.length ? { guardrailWarnings: raw.guardrailWarnings } : {}),
-    ...(raw.advisorRef ? { advisorRef: String(raw.advisorRef), advisorUses: Number(raw.advisorUses) || 0, advisorMaxUses: Number.isFinite(Number(raw.advisorMaxUses)) ? Number(raw.advisorMaxUses) : DEFAULT_ADVISOR_MAX_USES } : {}),
+    ...(raw.advisorRef ? {
+      advisorRef: String(raw.advisorRef),
+      advisorUses: Number(raw.advisorUses) || 0,
+      advisorAttempts: Number(raw.advisorAttempts ?? raw.advisorUses) || 0,
+      advisorFailedUses: Number(raw.advisorFailedUses) || 0,
+      advisorMaxUses: Number.isFinite(Number(raw.advisorMaxUses)) ? Number(raw.advisorMaxUses) : DEFAULT_ADVISOR_MAX_USES,
+      advisorFallbackPolicy: String(raw.advisorFallbackPolicy || 'strict'),
+    } : {}),
     ...(raw.advisorRequest && typeof raw.advisorRequest === 'object' ? { advisorRequest: raw.advisorRequest } : {}),
     ...(Array.isArray(raw.advisorHistory) && raw.advisorHistory.length ? { advisorHistory: raw.advisorHistory } : {}),
     toolTrace: Array.isArray(raw.toolTrace) ? raw.toolTrace : [],
@@ -4637,6 +4977,8 @@ export function listAgentSessions({ limit = 20, sessionsDir = defaultSessionsDir
             ...(raw.summaryStatus ? { summaryStatus: String(raw.summaryStatus) } : {}),
             ...(raw.deliveryQuality ? { deliveryQuality: String(raw.deliveryQuality) } : {}),
             ...(raw.verificationStatus ? { verificationStatus: String(raw.verificationStatus) } : {}),
+    ...(raw.verificationId ? { verificationId: String(raw.verificationId) } : {}),
+    ...(raw.verificationDetails && typeof raw.verificationDetails === 'object' ? { verificationDetails: raw.verificationDetails } : {}),
             ...(raw.queueInfo && typeof raw.queueInfo === 'object' ? { queueInfo: raw.queueInfo } : {}),
             currentTurn: Number(raw.currentTurn) || 0,
             modelTurns: Number(raw.modelTurns) || Number(raw.currentTurn) || 0,
@@ -4653,7 +4995,14 @@ export function listAgentSessions({ limit = 20, sessionsDir = defaultSessionsDir
                   : (raw.status === 'waiting_advisor'
                     ? (raw.advisorRequest?.urgency === 'delegate' ? '等待主代理审批拆分' : '等待主代理答复')
                     : (raw.status === 'incomplete' ? '报告缺失待补交' : '')))),
-            ...(raw.advisorRef ? { advisorRef: String(raw.advisorRef), advisorUses: Number(raw.advisorUses) || 0, advisorMaxUses: Number.isFinite(Number(raw.advisorMaxUses)) ? Number(raw.advisorMaxUses) : DEFAULT_ADVISOR_MAX_USES } : {}),
+            ...(raw.advisorRef ? {
+      advisorRef: String(raw.advisorRef),
+      advisorUses: Number(raw.advisorUses) || 0,
+      advisorAttempts: Number(raw.advisorAttempts ?? raw.advisorUses) || 0,
+      advisorFailedUses: Number(raw.advisorFailedUses) || 0,
+      advisorMaxUses: Number.isFinite(Number(raw.advisorMaxUses)) ? Number(raw.advisorMaxUses) : DEFAULT_ADVISOR_MAX_USES,
+      advisorFallbackPolicy: String(raw.advisorFallbackPolicy || 'strict'),
+    } : {}),
             ...(raw.status === 'waiting_advisor' && raw.advisorRequest ? {
               advisorRequest: {
                 question: String(raw.advisorRequest.question || '').slice(0, 200),
@@ -4723,7 +5072,15 @@ export function listAgentSessions({ limit = 20, sessionsDir = defaultSessionsDir
             : (s.status === 'waiting_advisor'
               ? (s.advisorRequest?.urgency === 'delegate' ? '等待主代理审批拆分' : '等待主代理答复')
               : (s.status === 'incomplete' ? '报告缺失待补交' : '')))),
-      ...(s.advisorRef ? { advisorRef: s.advisorRef, advisorUses: s.advisorUses || 0, advisorMaxUses: s.advisorMaxUses ?? DEFAULT_ADVISOR_MAX_USES } : {}),
+      ...(s.advisorRef ? {
+        advisorRef: s.advisorRef,
+        advisorUses: s.advisorUses || 0,
+        advisorEffectiveUses: s.advisorUses || 0,
+        advisorAttempts: s.advisorAttempts || s.advisorUses || 0,
+        ...(s.advisorFailedUses > 0 ? { advisorFailedUses: s.advisorFailedUses } : {}),
+        advisorMaxUses: s.advisorMaxUses ?? DEFAULT_ADVISOR_MAX_USES,
+        ...(s.advisorFallbackPolicy ? { advisorFallbackPolicy: s.advisorFallbackPolicy } : {}),
+      } : {}),
       ...(s.status === 'waiting_advisor' && s.advisorRequest ? {
         advisorRequest: {
           question: String(s.advisorRequest.question || '').slice(0, 200),

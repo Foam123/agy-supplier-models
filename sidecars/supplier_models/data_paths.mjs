@@ -18,7 +18,8 @@ export function isTestRun() {
 }
 
 export function testDataRoot() {
-  return join(tmpdir(), `${PLUGIN_ID}-test-data`)
+  if (process.env.AGY_SUPPLIER_TEST_DATA_DIR) return process.env.AGY_SUPPLIER_TEST_DATA_DIR
+  return join(tmpdir(), `${PLUGIN_ID}-test-data-${process.pid}`)
 }
 
 // Root of this plugin's writable data. AGY_SUPPLIER_DATA_DIR overrides everything;
