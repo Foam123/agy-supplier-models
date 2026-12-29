@@ -230,7 +230,10 @@ export function detectMalformedFinalAnswer(text) {
 }
 
 const VERIFY_NON_EXEC_PREFIX_RE = /^(?:echo|printf|write-output|write-host|cat|type|head|tail|more|less|rg|grep|egrep|fgrep|findstr|select-string|rem|#|::)\b/i
+const VERIFY_HARMLESS_PREAMBLE_RE = /^(?:cd|chdir|pushd|popd|set-location|sl|export|set|\$env:[A-Za-z_][A-Za-z0-9_]*\s*=|\[Console\]::[A-Za-z0-9_.]+\s*=|chcp\b)/i
 const SOURCE_EDIT_TOOL_SET = new Set(['write_file', 'edit_file', 'delete_file', 'apply_patch', 'multi_edit', 'replace_file_content'])
+const activeAdvisorGroupCalls = new Map()
+const DEFAULT_ADVISOR_QUOTA_WAIT_MS = 12_000
 
 function stripQuotedText(text) {
   return String(text || '')
@@ -238,38 +241,137 @@ function stripQuotedText(text) {
     .replace(/'(?:\\.|[^'\\])*'/g, "''")
 }
 
-function classifyVerifySegment(segment) {
+function splitCommandSegments(cmd) {
+  const src = String(cmd || '')
+  const out = []
+  let cur = ''
+  let opBefore = ''
+  let inSingle = false
+  let inDouble = false
+  const pushCur = nextOp => {
+    const trimmed = cur.trim()
+    if (trimmed) out.push({ text: trimmed, opBefore })
+    cur = ''
+    opBefore = nextOp
+  }
+  for (let i = 0; i < src.length; i++) {
+    const ch = src[i]
+    if (ch === '\\' && inDouble && i + 1 < src.length) {
+      cur += ch + src[i + 1]
+      i++
+      continue
+    }
+    if (ch === '\'' && !inDouble) {
+      inSingle = !inSingle
+      cur += ch
+      continue
+    }
+    if (ch === '"' && !inSingle) {
+      inDouble = !inDouble
+      cur += ch
+      continue
+    }
+    if (!inSingle && !inDouble) {
+      if (ch === '&' && src[i + 1] === '&') {
+        pushCur('&&')
+        i++
+        continue
+      }
+      if (ch === '|' && src[i + 1] === '|') {
+        pushCur('||')
+        i++
+        continue
+      }
+      if (ch === ';') {
+        pushCur(';')
+        continue
+      }
+      if (ch === '\r' || ch === '\n') {
+        pushCur('\n')
+        continue
+      }
+    }
+    cur += ch
+  }
+  const tail = cur.trim()
+  if (tail) out.push({ text: tail, opBefore })
+  return out
+}
+
+function normalizeVerifyTarget(kind, rawSegment) {
+  const clean = String(rawSegment || '')
+    .replace(/^(?:(?:[A-Za-z_][A-Za-z0-9_]*=\S+|\$env:[A-Za-z_][A-Za-z0-9_]*=\S+|set\s+\S+|env)\s+)+/i, '')
+    .replace(/\s+/g, ' ')
+    .trim()
+  const scriptMatch = clean.match(/["']?((?:[A-Za-z]:[/\\])?(?:[^\s"'`]*[/\\])?(?:test|check)[-_.A-Za-z0-9]*\.(?:js|cjs|mjs|py|ps1|sh))["']?/i)
+  if (scriptMatch) {
+    return `${kind}:${scriptMatch[1].replace(/\\/g, '/').toLowerCase()}`
+  }
+  return `${kind}:${clean.toLowerCase().slice(0, 80)}`
+}
+
+function classifyVerifySegmentDetailed(segment) {
   const trimmed = String(segment || '').trim()
   if (!trimmed) return null
   if (VERIFY_NON_EXEC_PREFIX_RE.test(trimmed)) return null
   const unquoted = stripQuotedText(trimmed)
-  // Strip harmless leading env assignments or cd prefixes inside a segment (already split on &&/;/||)
-  const core = unquoted.replace(/^(?:(?:[A-Za-z_][A-Za-z0-9_]*=\S+|set\s+\S+|env)\s+)+/i, '').trim()
+  // Strip harmless leading env assignments inside a segment
+  const core = unquoted.replace(/^(?:(?:[A-Za-z_][A-Za-z0-9_]*=\S+|\$env:[A-Za-z_][A-Za-z0-9_]*=\S+|set\s+\S+|env)\s+)+/i, '').trim()
   if (!core || VERIFY_NON_EXEC_PREFIX_RE.test(core)) return null
-  if (/(?:^|\s)(?:node\s+--test|npm\s+(?:test|run\s+test(?::\S*)?)|pnpm\s+(?:test|run\s+test(?::\S*)?)|yarn\s+(?:test|run\s+test(?::\S*)?)|pytest|python(?:\d+(?:\.\d+)?)?\s+-m\s+(?:unittest|pytest)|cargo\s+test|go\s+test|mvn\s+test|gradle\s+test|vitest|jest|check_config\.py)\b/i.test(core)) {
-    return 'test'
+  const rawCore = trimmed.replace(/^(?:(?:[A-Za-z_][A-Za-z0-9_]*=\S+|\$env:[A-Za-z_][A-Za-z0-9_]*=\S+|set\s+\S+|env)\s+)+/i, '').trim()
+  const isNodeScriptTest = /(?:^|\s)(?:[^\s"'`]*[/\\])?node(?:\.exe)?\s+(?:--[a-z-]+(?:=\S+)?\s+)*["']?(?:[^\s"'`]*[/\\])?(?:tools|scripts|test|tests)[/\\](?:test|check)[-_.a-z0-9]*\.(?:js|cjs|mjs)["']?(?:\s|$)/i.test(rawCore)
+  const isPyScriptTest = /(?:^|\s|&)(?:["']?[^\s"'`]*[/\\])?python(?:\d+(?:\.\d+)?)?(?:\.exe)?["']?\s+(?:-[A-Za-z]+\s+)*(?:-m\s+(?:unittest|pytest)\b|["']?(?:[^\s"'`]*[/\\])?(?:test|check)[-_.a-z0-9]*\.py["']?(?:\s|$))/i.test(rawCore)
+  const isPathPytest = /(?:^|\s|&)(?:["']?[^\s"'`]*[/\\])?pytest(?:\.exe)?["']?(?:\s|$)/i.test(rawCore)
+  if (
+    isNodeScriptTest
+    || isPyScriptTest
+    || isPathPytest
+    || /(?:^|\s)(?:node\s+--test|npm\s+(?:test|run\s+test(?::\S*)?)|pnpm\s+(?:test|run\s+test(?::\S*)?)|yarn\s+(?:test|run\s+test(?::\S*)?)|pytest|python(?:\d+(?:\.\d+)?)?\s+-m\s+(?:unittest|pytest)|cargo\s+test|go\s+test|mvn\s+test|gradle\s+test|vitest|jest|check_config\.py)\b/i.test(core)
+  ) {
+    return { kind: 'test', targetKey: normalizeVerifyTarget('test', rawCore) }
   }
   if (/(?:^|\s)(?:npm\s+run\s+build(?::\S*)?|pnpm\s+(?:build|run\s+build(?::\S*)?)|yarn\s+(?:build|run\s+build(?::\S*)?)|cargo\s+build|vite\s+build|webpack\b|mvn\s+(?:compile|package)|gradle\s+build)\b/i.test(core)) {
-    return 'build'
+    return { kind: 'build', targetKey: normalizeVerifyTarget('build', rawCore) }
   }
   if (/(?:^|\s)(?:npm\s+run\s+lint(?::\S*)?|pnpm\s+(?:lint|run\s+lint(?::\S*)?)|yarn\s+(?:lint|run\s+lint(?::\S*)?)|eslint\b|ruff\b|flake8\b|cargo\s+clippy|biome\s+check)\b/i.test(core)) {
-    return 'lint'
+    return { kind: 'lint', targetKey: normalizeVerifyTarget('lint', rawCore) }
   }
   if (/(?:^|\s)(?:npm\s+run\s+(?:typecheck|check)(?::\S*)?|pnpm\s+(?:typecheck|check|run\s+(?:typecheck|check)(?::\S*)?)|yarn\s+(?:typecheck|check)|tsc\b|mypy\b|pyright\b|cargo\s+check)\b/i.test(core)) {
-    return 'typecheck'
+    return { kind: 'typecheck', targetKey: normalizeVerifyTarget('typecheck', rawCore) }
   }
   return null
+}
+
+function classifyVerifySegment(segment) {
+  return classifyVerifySegmentDetailed(segment)?.kind || null
+}
+
+function normalizeVerifyErrorSig(output = '') {
+  const text = String(output || '').trim()
+  if (!text) return 'empty_error'
+  const lines = text.split(/\r?\n/).map(l => l.trim()).filter(Boolean)
+  const keyLine = lines.find(l => /(?:error|exception|assert|fail|syntaxerror|typeerror|referenceerror|importerror|modulenotfound|enoent|cannot find|traceback|parsererror)/i.test(l))
+    || lines[lines.length - 1]
+    || text.slice(0, 160)
+  return keyLine
+    .replace(/\b\d+(?:\.\d+)?\s*(?:ms|s|sec)\b/gi, '<t>')
+    .replace(/\b\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?Z?\b/g, '<ts>')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 140)
+    .toLowerCase()
 }
 
 export function inferVerificationDetails(toolTrace = []) {
   const trace = Array.isArray(toolTrace) ? toolTrace : []
   let revision = 0
-  const stateByKind = {
-    test: null,
-    build: null,
-    lint: null,
-    typecheck: null,
+  const targetsByKind = {
+    test: new Map(),
+    build: new Map(),
+    lint: new Map(),
+    typecheck: new Map(),
   }
+  let unconfirmedCount = 0
   for (const tr of trace) {
     if (!tr || typeof tr !== 'object') continue
     const tool = String(tr.tool || '')
@@ -280,34 +382,75 @@ export function inferVerificationDetails(toolTrace = []) {
     if (tool !== 'run_command') continue
     const cmd = String(tr.args?.command || tr.args?.cmd || tr.summary || '')
     if (!cmd.trim()) continue
-    const segments = cmd.split(/&&|\|\||;|\r?\n/)
-    const matchedKinds = []
-    for (const seg of segments) {
-      const kind = classifyVerifySegment(seg)
-      if (kind && !matchedKinds.includes(kind)) matchedKinds.push(kind)
+    const segments = splitCommandSegments(cmd)
+    const effective = segments.filter(s => !VERIFY_HARMLESS_PREAMBLE_RE.test(s.text))
+    if (!effective.length) continue
+    const matched = []
+    for (let idx = 0; idx < effective.length; idx++) {
+      const hit = classifyVerifySegmentDetailed(effective[idx].text)
+      if (hit) matched.push({ ...hit, idx, opBefore: effective[idx].opBefore })
     }
-    if (!matchedKinds.length) continue
-    const status = tr.ok === false ? 'failed' : 'passed'
-    for (const kind of matchedKinds) {
-      stateByKind[kind] = { status, revision }
+    if (!matched.length) continue
+    const okKnown = typeof tr.ok === 'boolean'
+    if (!okKnown) {
+      unconfirmedCount += matched.length
+      continue
+    }
+    const hasUncheckedSep = effective.slice(1).some(s => s.opBefore === ';' || s.opBefore === '||' || s.opBefore === '\n')
+    if (!hasUncheckedSep) {
+      // Single command or pure && chain
+      if (tr.ok) {
+        for (const m of matched) {
+          targetsByKind[m.kind].set(m.targetKey, { status: 'passed', revision })
+        }
+      } else {
+        // On && failure, only the first matched check can be conservatively attributed as failed;
+        // subsequent checks after && may never have executed.
+        const first = matched[0]
+        targetsByKind[first.kind].set(first.targetKey, { status: 'failed', revision })
+        if (matched.length > 1) unconfirmedCount += matched.length - 1
+      }
+      continue
+    }
+    // Compound command using ';', '||' or newlines: earlier segments' exit codes are masked by later segments.
+    const lastIdx = effective.length - 1
+    const lastSeg = effective[lastIdx]
+    for (const m of matched) {
+      const isFinalNonOr = m.idx === lastIdx && lastSeg.opBefore !== '||'
+      if (isFinalNonOr) {
+        targetsByKind[m.kind].set(m.targetKey, { status: tr.ok ? 'passed' : 'failed', revision })
+      } else {
+        unconfirmedCount += 1
+      }
     }
   }
 
   const checks = {}
+  const failedTargets = []
   let anyRun = false
   let anyFailed = false
   let anyStale = false
   for (const kind of ['test', 'build', 'lint', 'typecheck']) {
-    const rec = stateByKind[kind]
-    if (!rec) {
+    const map = targetsByKind[kind]
+    if (!map.size) {
       checks[kind] = 'not_run'
       continue
     }
     anyRun = true
-    if (rec.status === 'failed') {
+    let kindFailed = false
+    let kindStale = false
+    for (const [targetKey, rec] of map.entries()) {
+      if (rec.status === 'failed') {
+        kindFailed = true
+        failedTargets.push(targetKey)
+      } else if (rec.revision < revision) {
+        kindStale = true
+      }
+    }
+    if (kindFailed) {
       checks[kind] = 'failed'
       anyFailed = true
-    } else if (rec.revision < revision) {
+    } else if (kindStale) {
       checks[kind] = 'stale'
       anyStale = true
     } else {
@@ -324,6 +467,8 @@ export function inferVerificationDetails(toolTrace = []) {
     checks,
     stale: anyStale,
     overall,
+    ...(unconfirmedCount > 0 ? { unconfirmedCount } : {}),
+    ...(failedTargets.length ? { failedTargets } : {}),
   }
 }
 
@@ -345,8 +490,12 @@ function summarizeAdvisorReviewScope(src) {
   const categories = new Set()
   for (const entry of history) {
     if (!entry || entry.ok !== true) continue
-    if (entry.category) categories.add(String(entry.category))
-    if (Array.isArray(entry.coveredFiles)) {
+    const cat = String(entry.category || '').trim().toLowerCase()
+    if (cat) categories.add(cat)
+    // Only review consultations (or legacy calls with no category) certify file review coverage;
+    // architecture / debugging / decision Q&A must never pollute coveredFiles.
+    const isReviewScope = !cat || cat === 'review'
+    if (isReviewScope && Array.isArray(entry.coveredFiles)) {
       for (const f of entry.coveredFiles) {
         if (typeof f === 'string' && f.trim()) covered.add(f.trim())
       }
@@ -908,6 +1057,9 @@ function persistSession(session, sessionsDir = defaultSessionsDir()) {
       fileDiffs: mergedFileDiffs(session),
       ...(Array.isArray(session.guardrailWarnings) && session.guardrailWarnings.length ? { guardrailWarnings: session.guardrailWarnings } : {}),
       ...(session.advisorRef ? { advisorRef: session.advisorRef } : {}),
+      advisorEnabled: Boolean(session.advisorRef && (session.advisorMaxUses ?? DEFAULT_ADVISOR_MAX_USES) > 0),
+      ...(session.advisorSource ? { advisorSource: session.advisorSource } : {}),
+      ...(session.advisorDisabledReason ? { advisorDisabledReason: session.advisorDisabledReason } : {}),
       ...(session.advisorReasoning ? { advisorReasoning: session.advisorReasoning } : {}),
       ...(typeof session.advisorMaxUses === 'number' ? { advisorMaxUses: session.advisorMaxUses } : {}),
       ...(session.advisorFallbackPolicy ? { advisorFallbackPolicy: session.advisorFallbackPolicy } : {}),
@@ -1060,6 +1212,9 @@ function hydrateSession(sessionId, { sessionsDir = defaultSessionsDir(), provide
     persistedFileDiffs: Array.isArray(raw.fileDiffs) ? raw.fileDiffs : [],
     guardrailWarnings: Array.isArray(raw.guardrailWarnings) ? raw.guardrailWarnings : [],
     advisorRef: String(raw.advisorRef || ''),
+    advisorEnabled: typeof raw.advisorEnabled === 'boolean' ? raw.advisorEnabled : Boolean(raw.advisorRef),
+    advisorSource: String(raw.advisorSource || (raw.advisorRef ? 'explicit' : 'none')),
+    advisorDisabledReason: String(raw.advisorDisabledReason || ''),
     advisorReasoning: String(raw.advisorReasoning || ''),
     advisorMaxUses: Number.isFinite(Number(raw.advisorMaxUses)) ? Math.max(0, Math.min(10, Math.floor(Number(raw.advisorMaxUses)))) : DEFAULT_ADVISOR_MAX_USES,
     advisorFallbackPolicy: ['strict', 'same_provider', 'allowlist', 'auto'].includes(String(raw.advisorFallbackPolicy || '')) ? String(raw.advisorFallbackPolicy) : 'strict',
@@ -1102,7 +1257,7 @@ function hydrateSession(sessionId, { sessionsDir = defaultSessionsDir(), provide
   return session
 }
 
-function resolveAdvisorConfig({
+export function resolveAdvisorConfig({
   advisorRef,
   advisorReasoning = '',
   advisorMaxUses,
@@ -1112,6 +1267,7 @@ function resolveAdvisorConfig({
   selfRef = '',
   mixCfg = {},
   providers = [],
+  healthStore = defaultHealthStore(),
 } = {}) {
   const effectiveEnableAskMain = typeof enableAskMain === 'boolean'
     ? enableAskMain
@@ -1124,33 +1280,122 @@ function resolveAdvisorConfig({
     : Math.max(0, Math.min(10, Math.floor(Number(advisorMaxUses) || 0)))
 
   let rawQuery = ''
+  let advisorSource = 'none'
+  let advisorDisabledReason = ''
+
   if (advisorRef === false || advisorRef === '') {
-    rawQuery = ''
+    advisorSource = 'explicit'
+    advisorDisabledReason = 'explicit_none'
   } else if (advisorRef !== undefined && advisorRef !== null) {
     const s = String(advisorRef).trim()
-    rawQuery = /^(?:none|off|false|disabled)$/i.test(s) ? '' : s
-  } else if (mixCfg?.advisorEnabled !== false) {
+    advisorSource = 'explicit'
+    if (/^(?:none|off|false|disabled)$/i.test(s)) {
+      advisorDisabledReason = 'explicit_none'
+    } else {
+      rawQuery = s
+    }
+  } else if (mixCfg?.advisorEnabled === false) {
+    advisorSource = 'none'
+    advisorDisabledReason = 'global_disabled'
+  } else {
+    const standalone = String(mixCfg?.advisorRef || '').trim()
     const roles = mixCfg?.teamworkRoles && typeof mixCfg.teamworkRoles === 'object' ? mixCfg.teamworkRoles : {}
-    rawQuery = String(mixCfg?.advisorRef || roles['顾问'] || roles.advisor || roles.Advisor || '').trim()
+    const roleVal = String(roles['顾问'] || roles.advisor || roles.Advisor || '').trim()
+    if (standalone) {
+      rawQuery = standalone
+      advisorSource = 'standalone'
+    } else if (roleVal) {
+      rawQuery = roleVal
+      advisorSource = 'role'
+    } else {
+      advisorSource = 'none'
+      advisorDisabledReason = 'no_model_configured'
+    }
   }
 
   let resolvedAdvisorRef = ''
-  if (rawQuery && clampedMaxUses > 0 && Array.isArray(providers) && providers.length > 0) {
-    try {
-      const p = resolveModelRef(rawQuery, providers)
-      const fullRef = `${p.id}::${p.model}`
-      if (fullRef !== selfRef) {
-        resolvedAdvisorRef = fullRef
+  if (rawQuery) {
+    if (clampedMaxUses <= 0) {
+      advisorDisabledReason = 'max_uses_zero'
+    } else if (Array.isArray(providers) && providers.length > 0) {
+      try {
+        const p = resolveModelRef(rawQuery, providers)
+        const fullRef = `${p.id}::${p.model}`
+        if (fullRef === selfRef) {
+          advisorDisabledReason = 'same_as_worker'
+        } else {
+          const selfGroup = inferQuotaGroup(selfRef, { storePath: healthStore, mixConfig: mixCfg })
+          const advGroup = inferQuotaGroup(fullRef, { storePath: healthStore, mixConfig: mixCfg })
+          if (selfGroup && advGroup && selfGroup === advGroup && resolveQuotaGroupConcurrencyLimit(advGroup) === 1) {
+            advisorDisabledReason = 'same_quota_group'
+          } else {
+            resolvedAdvisorRef = fullRef
+          }
+        }
+      } catch {
+        advisorDisabledReason = 'unresolved_model'
       }
-    } catch {}
+    } else {
+      advisorDisabledReason = 'unresolved_model'
+    }
   }
 
+  const advisorEnabled = Boolean(resolvedAdvisorRef && clampedMaxUses > 0)
   return {
     advisorRef: resolvedAdvisorRef,
+    advisorEnabled,
+    advisorSource,
+    advisorDisabledReason: advisorEnabled ? '' : advisorDisabledReason,
     advisorReasoning: String(advisorReasoning || mixCfg?.advisorReasoning || '').trim(),
     advisorMaxUses: clampedMaxUses,
     enableAskMain: effectiveEnableAskMain,
   }
+}
+
+function buildAdvisorReceipt(src) {
+  const maxUses = Number.isFinite(Number(src?.advisorMaxUses)) ? Number(src.advisorMaxUses) : DEFAULT_ADVISOR_MAX_USES
+  const enabled = Boolean(src?.advisorRef && maxUses > 0)
+  const uses = Number(src?.advisorUses) || 0
+  const attempts = Number(src?.advisorAttempts ?? uses) || 0
+  const failed = Number(src?.advisorFailedUses) || 0
+  const source = String(src?.advisorSource || (src?.advisorRef ? 'explicit' : 'none'))
+  const disabledReason = enabled ? '' : String(src?.advisorDisabledReason || (maxUses <= 0 ? 'max_uses_zero' : 'no_model_configured'))
+  return {
+    advisorEnabled: enabled,
+    advisorSource: source,
+    ...(disabledReason ? { advisorDisabledReason: disabledReason } : {}),
+    ...(src?.advisorRef ? { advisorRef: String(src.advisorRef) } : {}),
+    advisorMaxUses: maxUses,
+    advisorAttempts: attempts,
+    advisorEffectiveUses: uses,
+    advisorUses: uses,
+    ...(failed > 0 ? { advisorFailedUses: failed } : {}),
+    ...(src?.advisorFallbackPolicy ? { advisorFallbackPolicy: String(src.advisorFallbackPolicy) } : {}),
+  }
+}
+
+function probeWorktreeEnvHint(worktree) {
+  if (!worktree || !worktree.worktreePath) return ''
+  const wt = worktree.worktreePath
+  const root = worktree.repoRoot || ''
+  const isWin = process.platform === 'win32'
+  const hints = [`shell=${isWin ? 'PowerShell(Windows, 勿用 Bash heredoc <<EOF 或 export)' : 'sh'}`]
+  const pyCandidates = isWin
+    ? ['.venv/Scripts/python.exe', 'venv/Scripts/python.exe']
+    : ['.venv/bin/python', 'venv/bin/python']
+  let foundPy = ''
+  for (const rel of pyCandidates) {
+    if (existsSync(path.join(wt, rel))) { foundPy = path.join(wt, rel); break }
+    if (root && existsSync(path.join(root, rel))) { foundPy = path.join(root, rel); break }
+  }
+  if (foundPy) hints.push(`python=${foundPy}`)
+  const nodeModCandidates = ['node_modules', 'tools/node_modules']
+  for (const rel of nodeModCandidates) {
+    if (!existsSync(path.join(wt, rel)) && root && existsSync(path.join(root, rel))) {
+      hints.push(`主仓已有 ${rel}=${path.join(root, rel)}（worktree 中无副本，无需重装）`)
+    }
+  }
+  return `[Worktree 环境探测] ${hints.join(' | ')}`
 }
 
 function sanitizeProposedSubtasks(raw) {
@@ -1259,7 +1504,7 @@ function formatMainAgentRequestBanner(req) {
   return lines.join('\n')
 }
 
-function buildDefaultSystem({ cwd, hasWorkspace, mode, allowCommands, allowWeb, allowExternalPaths = false, mcpServers = [], role = '', isolated = false, advisorRef = '', advisorMaxUses = DEFAULT_ADVISOR_MAX_USES, enableAskMain = true }) {
+function buildDefaultSystem({ cwd, hasWorkspace, mode, allowCommands, allowWeb, allowExternalPaths = false, mcpServers = [], role = '', isolated = false, worktreeEnvHint = '', advisorRef = '', advisorMaxUses = DEFAULT_ADVISOR_MAX_USES, enableAskMain = true }) {
   const lines = []
   if (role) {
     lines.push(`Assigned role: ${role}.`)
@@ -1268,6 +1513,7 @@ function buildDefaultSystem({ cwd, hasWorkspace, mode, allowCommands, allowWeb, 
     lines.push(`You are a specialized third-party subagent collaborating with Antigravity inside workspace: ${cwd}.`)
     if (isolated) {
       lines.push('You are operating inside an isolated git worktree dedicated to your task; your file edits will be reviewed and merged by the orchestrator.')
+      if (worktreeEnvHint) lines.push(worktreeEnvHint)
     }
     if (mode === 'workspace_write') {
       lines.push(allowCommands
@@ -1889,25 +2135,75 @@ async function executeLoop(session, {
           '你是资深技术顾问（Advisor），负责在执行子代理遇到架构决策、排障卡壳或最终复核时提供高密度、直接可执行的专家建议。',
           '要求：不要寒暄，不要重复背景，直接给出：1) 核心判断/根因；2) 具体可执行方案或修复步骤；3) 关键风险与验证点（控制在 150–450 字内，直击要害）。',
         ].join('\n')
+        const selfQuotaGroup = inferQuotaGroup(session.ref, { storePath: healthStore })
+        const advisorQuotaWaitMs = Number.isFinite(Number(session.advisorQuotaWaitMs))
+          ? Math.max(0, Math.floor(Number(session.advisorQuotaWaitMs)))
+          : DEFAULT_ADVISOR_QUOTA_WAIT_MS
+        const triedRefs = []
+        let lastTriedRef = session.advisorRef
+        let fallbackUsed = false
         const runAdvisorOnce = async targetRef => {
-          const startedAdv = Date.now()
-          const advice = await streamCompletion({
-            ref: targetRef,
-            messages: [{ role: 'user', content: advisorPrompt }],
-            system: advisorSystem,
-            reasoning: session.advisorReasoning || 'high',
-            signal: controller.signal,
-            providers,
-            onDelta: () => emitActivity(),
-            onReasoning: () => emitActivity(),
-          })
-          recordSuccess(targetRef, Date.now() - startedAdv, healthStore)
-          return { advice: String(advice || '').trim(), usedRef: targetRef, ms: Date.now() - startedAdv }
+          lastTriedRef = targetRef
+          triedRefs.push(targetRef)
+          const targetGroup = inferQuotaGroup(targetRef, { storePath: healthStore })
+          const groupLimit = resolveQuotaGroupConcurrencyLimit(targetGroup)
+          if (targetGroup && selfQuotaGroup && targetGroup === selfQuotaGroup && groupLimit === 1) {
+            const err = new Error(`same_quota_group: 顾问 ${targetRef} 与当前工人共享同一限流额度组 (${targetGroup}, 并发=1)，已阻止以防死锁`)
+            err.advisorCode = 'same_quota_group'
+            throw err
+          }
+          const cd = isCoolingDown(targetRef, healthStore)
+          if (cd.cooling) {
+            const err = new Error(`cooling: 顾问 ${targetRef} 正在冷却（${cd.humanRemaining || formatCooldownHuman(cd.until) || '稍后恢复'}）`)
+            err.advisorCode = 'cooling'
+            throw err
+          }
+          if (targetGroup && groupLimit > 0) {
+            const waitDeadline = Date.now() + advisorQuotaWaitMs
+            while (!controller.signal.aborted) {
+              const activeWorkers = listActiveSessionsInQuotaGroup(targetGroup, sessionsDir, session.id, { healthStore }).length
+              const activeAdvisors = activeAdvisorGroupCalls.get(targetGroup) || 0
+              if ((activeWorkers + activeAdvisors) < groupLimit) break
+              if (Date.now() >= waitDeadline) {
+                const err = new Error(`quota_busy: 顾问共享额度组 (${targetGroup}) 当前并发已满，等待 ${Math.round(advisorQuotaWaitMs / 1000)}s 后仍繁忙`)
+                err.advisorCode = 'quota_busy'
+                throw err
+              }
+              await sleepWithAbort(Math.min(250, Math.max(20, waitDeadline - Date.now())), controller.signal)
+            }
+          }
+          if (targetGroup && groupLimit > 0) {
+            activeAdvisorGroupCalls.set(targetGroup, (activeAdvisorGroupCalls.get(targetGroup) || 0) + 1)
+          }
+          try {
+            const startedAdv = Date.now()
+            const advice = await streamCompletion({
+              ref: targetRef,
+              messages: [{ role: 'user', content: advisorPrompt }],
+              system: advisorSystem,
+              reasoning: session.advisorReasoning || 'high',
+              signal: controller.signal,
+              providers,
+              onDelta: () => emitActivity(),
+              onReasoning: () => emitActivity(),
+            })
+            const ms = Date.now() - startedAdv
+            const trimmedAdvice = String(advice || '').trim()
+            if (trimmedAdvice) {
+              recordSuccess(targetRef, ms, healthStore)
+            }
+            return { advice: trimmedAdvice, usedRef: targetRef, ms }
+          } finally {
+            if (targetGroup && groupLimit > 0) {
+              const nextCnt = (activeAdvisorGroupCalls.get(targetGroup) || 1) - 1
+              if (nextCnt <= 0) activeAdvisorGroupCalls.delete(targetGroup)
+              else activeAdvisorGroupCalls.set(targetGroup, nextCnt)
+            }
+          }
         }
         try {
           session.advisorAttempts = (Number(session.advisorAttempts) || 0) + 1
           let advOut
-          let fallbackUsed = false
           const advPolicy = ['strict', 'same_provider', 'allowlist', 'auto'].includes(session.advisorFallbackPolicy)
             ? session.advisorFallbackPolicy
             : 'strict'
@@ -1915,8 +2211,14 @@ async function executeLoop(session, {
             advOut = await runAdvisorOnce(session.advisorRef)
           } catch (advErr) {
             const errMsg = redactText(advErr?.message || advErr, providers)
-            recordFailure(session.advisorRef, errMsg, healthStore)
-            if (!controller.signal.aborted && isAgentFallbackEligible(errMsg) && advPolicy !== 'strict') {
+            const advCode = String(advErr?.advisorCode || '')
+            if (!advCode) {
+              recordFailure(session.advisorRef, errMsg, healthStore)
+            }
+            const canFallback = !controller.signal.aborted
+              && advPolicy !== 'strict'
+              && (advCode === 'cooling' || advCode === 'same_quota_group' || advCode === 'quota_busy' || isAgentFallbackEligible(errMsg))
+            if (canFallback) {
               let candidateProviders = providers
               if (advPolicy === 'same_provider') {
                 const reqPid = String(session.advisorRef || '').split('::')[0]
@@ -1927,8 +2229,19 @@ async function executeLoop(session, {
                   .map(p => ({ ...p, models: (p.models || []).filter(m => allowSet.has(`${p.id}::${m}`) || allowSet.has(m)) }))
                   .filter(p => p.models.length > 0)
               }
+              const excludeRefs = new Set([session.ref, session.advisorRef])
+              if (selfQuotaGroup && resolveQuotaGroupConcurrencyLimit(selfQuotaGroup) === 1) {
+                for (const p of candidateProviders || []) {
+                  for (const m of p.models || []) {
+                    const candRef = `${p.id}::${m}`
+                    if (inferQuotaGroup(candRef, { storePath: healthStore }) === selfQuotaGroup) {
+                      excludeRefs.add(candRef)
+                    }
+                  }
+                }
+              }
               const fb = pickFallbackModel(session.advisorRef, candidateProviders, {
-                excludeRefs: new Set([session.ref, session.advisorRef]),
+                excludeRefs,
                 storePath: healthStore,
               })
               if (fb?.ref) {
@@ -1950,6 +2263,8 @@ async function executeLoop(session, {
               requestedRef: session.advisorRef,
               advisorRef: advOut.usedRef,
               fallbackUsed,
+              triedRefs: [...triedRefs],
+              requestAttempts: triedRefs.length,
               fallbackPolicy: advPolicy,
               category: category || 'general',
               question: question.slice(0, 600),
@@ -1972,6 +2287,8 @@ async function executeLoop(session, {
               requestedRef: session.advisorRef,
               advisorRef: advOut.usedRef,
               fallbackUsed,
+              triedRefs: [...triedRefs],
+              requestAttempts: triedRefs.length,
               fallbackPolicy: advPolicy,
               category: category || 'general',
               question: question.slice(0, 600),
@@ -1990,12 +2307,19 @@ async function executeLoop(session, {
         } catch (advFatal) {
           session.advisorFailedUses = (Number(session.advisorFailedUses) || 0) + 1
           const msg = redactText(advFatal?.message || advFatal, providers)
+          const fatalCode = String(advFatal?.advisorCode || '')
+          if (!fatalCode && fallbackUsed && lastTriedRef && lastTriedRef !== session.advisorRef) {
+            recordFailure(lastTriedRef, msg, healthStore)
+          }
           if (!Array.isArray(session.advisorHistory)) session.advisorHistory = []
           session.advisorHistory.push({
             turn,
             requestedRef: session.advisorRef,
-            advisorRef: session.advisorRef,
-            fallbackUsed: false,
+            advisorRef: lastTriedRef || session.advisorRef,
+            fallbackUsed,
+            triedRefs: [...triedRefs],
+            requestAttempts: triedRefs.length,
+            ...(fatalCode ? { reasonCode: fatalCode } : {}),
             fallbackPolicy: session.advisorFallbackPolicy || 'strict',
             category: category || 'general',
             question: question.slice(0, 600),
@@ -2007,7 +2331,7 @@ async function executeLoop(session, {
           if (session.advisorHistory.length > 12) session.advisorHistory = session.advisorHistory.slice(-12)
           result = {
             ok: false,
-            summary: `顾问调用失败`,
+            summary: fatalCode ? `顾问暂不可用 (${fatalCode})` : '顾问调用失败',
             output: `Error: 顾问模型调用失败（${msg}；切换策略=${session.advisorFallbackPolicy || 'strict'}，未扣有效额度）。请自行继续排查，或如遇硬阻塞可调用 ask_main_agent 求助主代理。`,
           }
         }
@@ -2075,6 +2399,7 @@ async function executeLoop(session, {
   }
 
   let pendingMainAgentRequest = null
+  const verifyFailureTracker = { targetKey: '', errorSig: '', count: 0, nudged: false }
   try {
     const loopLimit = disableTools ? 1 : turnLimit
     for (let turn = 1; (!disableTools && isUnlimited()) || turn <= loopLimit; turn++) {
@@ -2397,6 +2722,7 @@ async function executeLoop(session, {
           toolTrace: session.toolTrace,
           ...(session.metrics ? { metrics: session.metrics } : {}),
           ...(session.guardrailWarnings?.length ? { guardrailWarnings: session.guardrailWarnings } : {}),
+          ...buildAdvisorReceipt(session),
           ...(autoContinueCount > 0 ? { autoContinues: autoContinueCount } : {}),
           ...(session.worktree ? { isolated: true, worktreePath: session.worktree.worktreePath, worktreeStatus: session.worktree.status } : {}),
           ms: runMs,
@@ -2453,6 +2779,40 @@ async function executeLoop(session, {
         }
         if (!toolResult.ok && String(toolResult.output || '').startsWith('Unknown tool:')) {
           unknownToolCount++
+        }
+        if (tc.name === 'run_command') {
+          const cmdStr = String(tc.arguments?.command || tc.arguments?.cmd || '')
+          const effSegs = splitCommandSegments(cmdStr).filter(s => !VERIFY_HARMLESS_PREAMBLE_RE.test(s.text))
+          const verifyHits = effSegs.map(s => classifyVerifySegmentDetailed(s.text)).filter(Boolean)
+          if (verifyHits.length > 0) {
+            const targetKey = verifyHits[0].targetKey
+            if (toolResult.ok) {
+              verifyFailureTracker.targetKey = ''
+              verifyFailureTracker.errorSig = ''
+              verifyFailureTracker.count = 0
+              verifyFailureTracker.nudged = false
+            } else {
+              const errSig = normalizeVerifyErrorSig(toolResult.output)
+              if (verifyFailureTracker.targetKey === targetKey && verifyFailureTracker.errorSig === errSig) {
+                verifyFailureTracker.count += 1
+              } else {
+                verifyFailureTracker.targetKey = targetKey
+                verifyFailureTracker.errorSig = errSig
+                verifyFailureTracker.count = 1
+                verifyFailureTracker.nudged = false
+              }
+              if (verifyFailureTracker.count === 2 && !verifyFailureTracker.nudged) {
+                verifyFailureTracker.nudged = true
+                const maxAdv = Number.isFinite(Number(session.advisorMaxUses)) ? Number(session.advisorMaxUses) : DEFAULT_ADVISOR_MAX_USES
+                const usedAdv = Number(session.advisorUses) || 0
+                const canAskAdv = Boolean(session.advisorRef && maxAdv > 0 && usedAdv < maxAdv)
+                const hint = canAskAdv
+                  ? `\n\n[排障软提醒] 同一验证目标 (${targetKey}) 已连续 2 次报同源错误。建议暂停盲试，优先调用一次 \`ask_advisor\` 携带报错与已尝试方案获取定点思路（剩余 ${maxAdv - usedAdv}/${maxAdv} 次）。`
+                  : `\n\n[排障软提醒] 同一验证目标 (${targetKey}) 已连续 2 次报同源错误。建议停下来重读相关源码与报错根因，勿盲目重复修改；仅在确属需求歧义或硬阻塞时再调用 \`ask_main_agent\`。`
+                toolResult.output = `${String(toolResult.output || '')}${hint}`
+              }
+            }
+          }
         }
         session.lastTool = tc.name
         session.toolTrace.push(entry)
@@ -2898,7 +3258,9 @@ export async function createAgentSession({
     selfRef: resolvedRef,
     mixCfg,
     providers,
+    healthStore,
   })
+  const worktreeEnvHint = (worktree && allowCommands) ? probeWorktreeEnvHint(worktree) : ''
   const explicitAdvisorPinned = Boolean(String(advisorRef || '').trim() && String(advisorRef || '').trim().toLowerCase() !== 'none')
   const effectiveAdvisorFallbackPolicy = ['strict', 'same_provider', 'allowlist', 'auto'].includes(String(advisorFallbackPolicy || '').trim().toLowerCase())
     ? String(advisorFallbackPolicy).trim().toLowerCase()
@@ -2924,6 +3286,9 @@ export async function createAgentSession({
     mcpServers: executor.mcpServers.map(s => s.id),
     reasoning: effectiveReasoning,
     advisorRef: advisorCfg.advisorRef,
+    advisorEnabled: advisorCfg.advisorEnabled,
+    advisorSource: advisorCfg.advisorSource,
+    advisorDisabledReason: advisorCfg.advisorDisabledReason,
     advisorReasoning: advisorCfg.advisorReasoning,
     advisorMaxUses: advisorCfg.advisorMaxUses,
     advisorFallbackPolicy: effectiveAdvisorFallbackPolicy,
@@ -2938,6 +3303,7 @@ export async function createAgentSession({
       ...executor,
       role: cleanRole,
       isolated: Boolean(worktree),
+      worktreeEnvHint,
       advisorRef: advisorCfg.advisorRef,
       advisorMaxUses: advisorCfg.advisorMaxUses,
       enableAskMain: advisorCfg.enableAskMain,
@@ -3195,7 +3561,8 @@ export async function startSupplierAgent({
   const aheadIds = groupLimit > 0
     ? listActiveSessionsInQuotaGroup(quotaGroup, sessionsDir, session.id, { healthStore })
     : []
-  const mustQueueForConcurrency = groupLimit > 0 && aheadIds.length >= groupLimit
+  const activeAdvisorInGroup = groupLimit > 0 ? (activeAdvisorGroupCalls.get(quotaGroup) || 0) : 0
+  const mustQueueForConcurrency = groupLimit > 0 && (aheadIds.length + activeAdvisorInGroup) >= groupLimit
   const mustQueueForCooldown = Boolean(session.queueInfo && session.queueInfo.reason === 'quota_cooldown')
 
   if (mustQueueForConcurrency || mustQueueForCooldown) {
@@ -3206,6 +3573,7 @@ export async function startSupplierAgent({
         quotaGroup,
         concurrencyLimit: groupLimit,
         aheadSessionIds: aheadIds,
+        ...(activeAdvisorInGroup > 0 ? { activeAdvisorCalls: activeAdvisorInGroup } : {}),
         queuedAt: Date.now(),
       }
     }
@@ -3225,7 +3593,8 @@ export async function startSupplierAgent({
           const curAhead = groupLimit > 0
             ? listActiveSessionsInQuotaGroup(quotaGroup, sessionsDir, session.id, { healthStore })
             : []
-          if (!cdNow.cooling && (groupLimit <= 0 || curAhead.length < groupLimit)) {
+          const curAdvisorActive = groupLimit > 0 ? (activeAdvisorGroupCalls.get(quotaGroup) || 0) : 0
+          if (!cdNow.cooling && (groupLimit <= 0 || (curAhead.length + curAdvisorActive) < groupLimit)) {
             break
           }
           if (cdNow.cooling) {
@@ -3244,6 +3613,7 @@ export async function startSupplierAgent({
               quotaGroup,
               concurrencyLimit: groupLimit,
               aheadSessionIds: curAhead,
+              ...(curAdvisorActive > 0 ? { activeAdvisorCalls: curAdvisorActive } : {}),
               queuedAt: session.queueInfo?.queuedAt || Date.now(),
             }
           }
@@ -3302,7 +3672,7 @@ export async function startSupplierAgent({
       cwd: session.cwd,
       mode: session.mode,
       allowExternalPaths: session.allowExternalPaths,
-      ...(session.advisorRef ? { advisorRef: session.advisorRef, advisorMaxUses: session.advisorMaxUses } : {}),
+      ...buildAdvisorReceipt(session),
       enableAskMain: session.enableAskMain !== false,
       ...(session.mcpServers?.length ? { mcpServers: session.mcpServers } : {}),
       isolated: Boolean(session.worktree),
@@ -3773,6 +4143,10 @@ export async function waitSupplierAgents({
         ref: s.ref || '',
         isolated: false,
         filesChanged: s.filesModified,
+        sourceStatus: String(s.status || ''),
+        ...(s.deliveryQuality ? { deliveryQuality: String(s.deliveryQuality) } : {}),
+        partialDelivery: Boolean((s.status && s.status !== 'completed') || s.deliveryQuality === 'incomplete'),
+        needsLeadReview: Boolean((s.status && s.status !== 'completed') || s.deliveryQuality === 'incomplete' || (s.verificationStatus && s.verificationStatus !== 'passed')),
         verificationStatus: s.verificationStatus || 'not_run',
         ...(verId ? { verificationId: verId } : {}),
         ...(verDetails ? { verification: verDetails } : {}),
@@ -3825,15 +4199,7 @@ export async function waitSupplierAgents({
         : { fileDiffs: diffs }),
       ...(s.metrics ? { metrics: s.metrics } : {}),
       ...(s.guardrailWarnings?.length ? { guardrailWarnings: s.guardrailWarnings } : {}),
-      ...(s.advisorRef ? {
-        advisorRef: s.advisorRef,
-        advisorUses: s.advisorUses || 0,
-        advisorEffectiveUses: s.advisorUses || 0,
-        advisorAttempts: s.advisorAttempts || s.advisorUses || 0,
-        ...(s.advisorFailedUses > 0 ? { advisorFailedUses: s.advisorFailedUses } : {}),
-        advisorMaxUses: s.advisorMaxUses ?? DEFAULT_ADVISOR_MAX_USES,
-        ...(s.advisorFallbackPolicy ? { advisorFallbackPolicy: s.advisorFallbackPolicy } : {}),
-      } : {}),
+      ...buildAdvisorReceipt(s),
       ...(s.advisorRequest ? { advisorRequest: s.advisorRequest } : {}),
       ...(s.lastError ? { lastError: s.lastError } : {}),
       isolated: Boolean(s.worktree),
@@ -4361,6 +4727,10 @@ export async function mergeSupplierAgentWorktree(sessionId, {
       ref: String(src.ref || ''),
       baseCommit: String(wt.baseCommit || ''),
       filesChanged: Array.isArray(res.filesChanged) ? res.filesChanged : [],
+      sourceStatus: String(src.status || ''),
+      ...(src.deliveryQuality ? { deliveryQuality: String(src.deliveryQuality) } : {}),
+      partialDelivery: Boolean((src.status && src.status !== 'completed') || src.deliveryQuality === 'incomplete'),
+      needsLeadReview: Boolean((src.status && src.status !== 'completed') || src.deliveryQuality === 'incomplete' || verStatus !== 'passed'),
       verificationStatus: verStatus,
       ...(verId ? { verificationId: verId } : {}),
       ...(verDetails ? { verification: verDetails } : {}),
@@ -4695,14 +5065,7 @@ export function getAgentSession(sessionId, { sessionsDir = defaultSessionsDir(),
       filesModified: mergedFilesModified(mem),
       fileDiffs: mergedFileDiffs(mem),
       ...(mem.guardrailWarnings?.length ? { guardrailWarnings: mem.guardrailWarnings } : {}),
-      ...(mem.advisorRef ? {
-        advisorRef: mem.advisorRef,
-        advisorUses: mem.advisorUses || 0,
-        advisorAttempts: mem.advisorAttempts || mem.advisorUses || 0,
-        advisorFailedUses: mem.advisorFailedUses || 0,
-        advisorMaxUses: mem.advisorMaxUses ?? DEFAULT_ADVISOR_MAX_USES,
-        advisorFallbackPolicy: mem.advisorFallbackPolicy || 'strict',
-      } : {}),
+      ...buildAdvisorReceipt(mem),
       ...(mem.advisorRequest ? { advisorRequest: mem.advisorRequest } : {}),
       ...(Array.isArray(mem.advisorHistory) && mem.advisorHistory.length ? { advisorHistory: mem.advisorHistory } : {}),
       toolTrace: mem.toolTrace,
@@ -4816,14 +5179,7 @@ export function getAgentSession(sessionId, { sessionsDir = defaultSessionsDir(),
     filesModified: Array.isArray(raw.filesModified) ? raw.filesModified : [],
     fileDiffs: Array.isArray(raw.fileDiffs) ? raw.fileDiffs : [],
     ...(Array.isArray(raw.guardrailWarnings) && raw.guardrailWarnings.length ? { guardrailWarnings: raw.guardrailWarnings } : {}),
-    ...(raw.advisorRef ? {
-      advisorRef: String(raw.advisorRef),
-      advisorUses: Number(raw.advisorUses) || 0,
-      advisorAttempts: Number(raw.advisorAttempts ?? raw.advisorUses) || 0,
-      advisorFailedUses: Number(raw.advisorFailedUses) || 0,
-      advisorMaxUses: Number.isFinite(Number(raw.advisorMaxUses)) ? Number(raw.advisorMaxUses) : DEFAULT_ADVISOR_MAX_USES,
-      advisorFallbackPolicy: String(raw.advisorFallbackPolicy || 'strict'),
-    } : {}),
+    ...buildAdvisorReceipt(raw),
     ...(raw.advisorRequest && typeof raw.advisorRequest === 'object' ? { advisorRequest: raw.advisorRequest } : {}),
     ...(Array.isArray(raw.advisorHistory) && raw.advisorHistory.length ? { advisorHistory: raw.advisorHistory } : {}),
     toolTrace: Array.isArray(raw.toolTrace) ? raw.toolTrace : [],

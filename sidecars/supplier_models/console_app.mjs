@@ -615,9 +615,14 @@ function renderAll(d) {
     ? Math.max(0, Math.min(10, Math.floor(Number(mix.advisorMaxUses))))
     : 3
   const advHead = el('div', 'role-head')
+  const advSourceTag = !advEnabled
+    ? '默认关闭'
+    : (mix.advisorRef
+      ? (roleFallbackAdv && mix.advisorRef !== roleFallbackAdv ? '独立覆盖「顾问」角色' : '独立指定')
+      : (roleFallbackAdv ? '跟随「顾问」角色' : '未指认'))
   const advStatusText = effectiveAdvRef && curAdvMax > 0
-    ? ('已启用 · ' + shortModel(effectiveAdvRef) + ' · ≤' + curAdvMax + '次')
-    : (askMainEnabled ? '仅主代理求助' : '已关闭')
+    ? ('已启用 · ' + shortModel(effectiveAdvRef) + '（' + advSourceTag + '）· ≤' + curAdvMax + '次')
+    : (askMainEnabled ? ('仅主代理求助（' + advSourceTag + '）') : '已关闭')
   advHead.append(
     el('div', 'sw-title', '双层顾问策略（子代理主动求助）'),
     el('span', 'conn' + ((effectiveAdvRef && curAdvMax > 0) || askMainEnabled ? ' ok' : ''), advStatusText),
@@ -625,14 +630,17 @@ function renderAll(d) {
   advBox.append(
     advHead,
     el('div', 'muted', '子代理遇架构决策、排障卡壳或交卷复核可先问强第三方顾问，遇硬阻塞/需求歧义可挂起求助主代理'),
-    makeSwitch('启用第三方顾问 (ask_advisor)', '子代理在后台遇到技术难题时可单轮咨询更强的顾问模型（无工具、纯指导）', advEnabled, v => patchMix({ advisorEnabled: v })),
+    makeSwitch('默认启用第三方顾问 (ask_advisor)', '关闭时默认不自动挂载顾问；显式传参仍可按需覆盖', advEnabled, v => patchMix({ advisorEnabled: v })),
   )
 
   const advModelRow = el('div', 'tools-seg')
   const advModelLeft = el('div')
+  const advModelHint = mix.advisorRef && roleFallbackAdv && mix.advisorRef !== roleFallbackAdv
+    ? ('当前为独立覆盖，已优先于上方「顾问」角色（' + shortModel(roleFallbackAdv) + '）；选首项可恢复跟随')
+    : (roleFallbackAdv ? ('留空时自动跟随「顾问」角色（当前：' + shortModel(roleFallbackAdv) + '）') : '留空时自动跟随上方「顾问」角色指认')
   advModelLeft.append(
     el('div', 'sw-title', '默认顾问模型'),
-    el('div', 'muted', roleFallbackAdv ? ('留空时自动跟随「顾问」角色（当前：' + shortModel(roleFallbackAdv) + '）') : '留空时自动跟随上方「顾问」角色指认'),
+    el('div', 'muted', advModelHint),
   )
   const advModelSel = el('select', 'sel advisor-select')
   const advFollowOpt = el('option', '', roleFallbackAdv ? ('跟随「顾问」角色 (' + shortModel(roleFallbackAdv) + ')') : '跟随「顾问」角色（未指认）')

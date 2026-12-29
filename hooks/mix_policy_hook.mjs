@@ -111,6 +111,10 @@ async function main() {
       bp: mix.blindReviewPreferred || [],
       sp: mix.swarmPreferred || [],
       ex: mix.excludeFromAutoMix || [],
+      adv: mix.advisorRef || '',
+      adve: mix.advisorEnabled !== false,
+      advu: mix.advisorMaxUses ?? '',
+      advr: mix.advisorReasoning || '',
       m: catalog.map(p => `${p.id}:${p.models.join(',')}`),
     })
     : 'off'
