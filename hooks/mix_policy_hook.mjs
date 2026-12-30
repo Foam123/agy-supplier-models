@@ -115,6 +115,8 @@ async function main() {
       adve: mix.advisorEnabled !== false,
       advu: mix.advisorMaxUses ?? '',
       advr: mix.advisorReasoning || '',
+      advp: mix.advisorFallbackPolicy || '',
+      advl: Array.isArray(mix.advisorFallbackAllowlist) ? mix.advisorFallbackAllowlist : [],
       m: catalog.map(p => `${p.id}:${p.models.join(',')}`),
     })
     : 'off'

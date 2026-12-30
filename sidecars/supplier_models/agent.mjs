@@ -1,7 +1,7 @@
 import { pluginDataPath } from './data_paths.mjs'
 import { randomUUID } from 'node:crypto'
 import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
-import { homedir } from 'node:os'
+import { homedir, tmpdir } from 'node:os'
 import path from 'node:path'
 import { createToolExecutor } from './agent_tools.mjs'
 import {
@@ -234,6 +234,299 @@ const VERIFY_HARMLESS_PREAMBLE_RE = /^(?:cd|chdir|pushd|popd|set-location|sl|exp
 const SOURCE_EDIT_TOOL_SET = new Set(['write_file', 'edit_file', 'delete_file', 'apply_patch', 'multi_edit', 'replace_file_content'])
 const activeAdvisorGroupCalls = new Map()
 const DEFAULT_ADVISOR_QUOTA_WAIT_MS = 12_000
+const MCP_WRITE_TOOL_NAMES = new Set([
+  'lvai_generate_vi', 'lvai_edit_vi', 'lvai_replace_controls', 'lvai_graft_diagram',
+  'lvai_delete_node', 'lvai_insert_node', 'pylv_rebuild', 'pylv_apply',
+])
+const MCP_DOMAIN_CHECK_TOOL_NAMES = new Set(['lvai_exec_state', 'lvai_check_wiring', 'lvai_error_list'])
+const TMP_DIR_PREFIX = String(tmpdir() || '').replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase()
+
+export function mcpToolLeaf(name) {
+  const s = String(name || '')
+  const i = Math.max(s.lastIndexOf('.'), s.lastIndexOf('/'))
+  return (i >= 0 ? s.slice(i + 1) : s).trim()
+}
+
+export function isMcpWriteToolName(name) {
+  const leaf = mcpToolLeaf(name).toLowerCase()
+  if (!leaf) return false
+  if (MCP_WRITE_TOOL_NAMES.has(leaf)) return true
+  if (/^lvai_set_/.test(leaf) || /^lvai_create_/.test(leaf)) return true
+  return false
+}
+
+export function isMcpDomainCheckToolName(name) {
+  return MCP_DOMAIN_CHECK_TOOL_NAMES.has(mcpToolLeaf(name).toLowerCase())
+}
+
+// Auxiliary analysis/screenshot scripts written to an EXTERNAL Antigravity session scratch or to an
+// OS temp/scratch dir OUTSIDE the workspace must never count as business file modifications (nor bump
+// the verification revision -> would falsely stale tests). Files that resolve INSIDE workspaceRoot are
+// NEVER treated as scratch (protects dev clones living under os.tmpdir() and in-repo scratch-named files).
+export function isScratchArtifactPath(rawPath, workspaceRoot = '') {
+  const raw = String(rawPath || '').trim()
+  if (!raw) return false
+  const s = raw.replace(/\\/g, '/')
+  const wsRaw = String(workspaceRoot || '').trim()
+  if (wsRaw) {
+    const wsNorm = path.posix.normalize(wsRaw.replace(/\\/g, '/')).replace(/\/+$/, '')
+    const joined = (path.isAbsolute(raw) || /^[A-Za-z]:[\\/]/.test(raw))
+      ? s
+      : `${wsNorm}/${s}`
+    const absNorm = path.posix.normalize(joined).replace(/\/+$/, '')
+    const wsCmp = wsNorm.toLowerCase()
+    const absCmp = absNorm.toLowerCase()
+    const inside = absCmp === wsCmp || absCmp.startsWith(`${wsCmp}/`)
+    // Always protect files inside the active workspace (even if the workspace itself lives under
+    // os.tmpdir() or under an Antigravity scratch folder, so relative and absolute paths agree).
+    if (inside) return false
+    // Outside the workspace: explicit Antigravity session scratch or temp/scratch dirs are auxiliary.
+    if (/(?:^|\/)\.gemini\/antigravity\/brain\/[^/]+\/scratch(?:\/|$)/i.test(absNorm)) return true
+    if (TMP_DIR_PREFIX && (absCmp === TMP_DIR_PREFIX || absCmp.startsWith(`${TMP_DIR_PREFIX}/`))) return true
+    if (/(?:^|\/)brain\/[^/]+\/scratch(?:\/|$)/i.test(absNorm)) return true
+    return false
+  }
+  // No workspaceRoot: explicit external Antigravity session scratch or explicit ABSOLUTE brain/<id>/scratch.
+  if (/(?:^|\/)\.gemini\/antigravity\/brain\/[^/]+\/scratch(?:\/|$)/i.test(s)) return true
+  const isAbs = path.isAbsolute(raw) || /^[A-Za-z]:[\\/]/.test(raw) || s.startsWith('/')
+  if (isAbs && /(?:^|\/)brain\/[^/]+\/scratch(?:\/|$)/i.test(s)) return true
+  return false
+}
+
+function coerceNumberOrUndefined(v) {
+  if (v === undefined || v === null || v === '') return undefined
+  const n = Number(v)
+  return Number.isFinite(n) ? n : undefined
+}
+
+// Shared domain verdict used by BOTH the JSON and the plain-text branches. Any explicit non-clean
+// state (execState !== 1 / errors > 0 / broken > 0) is ALWAYS failed; a pass needs an explicit ok:true
+// plus at least one clean signal; anything else is unconfirmed (never silently passed).
+function classifyDomainStatus({ callOk, explicitOk, execState, errors, broken }) {
+  const hasErrorSignal = (execState !== undefined && execState !== 1)
+    || (errors !== undefined && errors > 0)
+    || (broken !== undefined && broken > 0)
+  const hasCleanSignal = execState === 1 || errors === 0 || broken === 0
+  if (callOk === false || explicitOk === false || hasErrorSignal) return 'failed'
+  if (explicitOk === true && hasCleanSignal) return 'passed'
+  return 'unconfirmed'
+}
+
+// Domain validators (LabVIEW etc.): parse the real status from the tool body/JSON. Only an explicit
+// clean state (execState===1 / errors===0 / broken===0 alongside ok:true) counts as passed; never
+// treat an arbitrary MCP ok:true as a domain pass.
+export function parseMcpDomainCheck(toolName, ok, outputText) {
+  const leaf = mcpToolLeaf(toolName).toLowerCase()
+  if (!MCP_DOMAIN_CHECK_TOOL_NAMES.has(leaf)) return null
+  const raw = String(outputText || '')
+  let data = null
+  try { data = JSON.parse(raw) } catch {
+    const m = raw.match(/\{[\s\S]*\}/)
+    if (m) { try { data = JSON.parse(m[0]) } catch {} }
+  }
+  const record = { tool: leaf, status: 'unconfirmed' }
+  let execState
+  let errors
+  let broken
+  let explicitOk
+  if (data && typeof data === 'object' && !Array.isArray(data)) {
+    execState = coerceNumberOrUndefined(data.execState ?? data.exec_state)
+    errors = coerceNumberOrUndefined(data.errors ?? data.errorCount ?? data.error_count)
+    broken = coerceNumberOrUndefined(
+      data.broken ?? data.brokenCount ?? data.broken_count
+      ?? (Array.isArray(data.brokenNodes) ? data.brokenNodes.length : undefined),
+    )
+    // Explicit failure always takes precedence when a wrapper mixes ok:true with success:false (or vice versa).
+    if (data.ok === false || data.success === false) explicitOk = false
+    else if (data.ok === true || data.success === true) explicitOk = true
+  } else {
+    // Text branch: extract structured numbers with FULL digit boundaries (so `execState: 10` is not
+    // mistaken for `1`, and `execState: 0` is correctly treated as failed), then share the verdict.
+    const mExec = raw.match(/\bexec_?state\s*[:=]\s*(-?\d+)\b/i)
+    const mErr = raw.match(/\berrors?(?:_?count)?\s*[:=]\s*(\d+)\b/i)
+    const mBroken = raw.match(/\bbroken(?:_?count)?\s*[:=]\s*(\d+)\b/i)
+    const mOk = raw.match(/\bok\s*[:=]\s*(true|false)\b/i)
+    if (mExec) execState = Number(mExec[1])
+    if (mErr) errors = Number(mErr[1])
+    if (mBroken) broken = Number(mBroken[1])
+    if (mOk) explicitOk = mOk[1].toLowerCase() === 'true'
+  }
+  if (execState !== undefined) record.execState = execState
+  if (errors !== undefined) record.errors = errors
+  if (broken !== undefined) record.broken = broken
+  record.status = classifyDomainStatus({ callOk: ok !== false, explicitOk, execState, errors, broken })
+  return record
+}
+
+function extractFileRefsFromText(text) {
+  const s = String(text || '')
+  const out = new Set()
+  const re = /(?:[A-Za-z]:[\\/])?(?:[^\s"'`<>|,;:()\[\]{}]+[\\/])*[^\s"'`<>|,;:()\[\]{}]+\.(?:mjs|cjs|js|mts|cts|ts|tsx|jsx|py|ps1|sh|json|md|txt|java|cs|go|rs|c|h|cc|cpp|vhd|ctl|vi|gvi|html|css|svg|vue|yaml|yml)(?::\d+(?:-\d+)?)?/gi
+  let m
+  while ((m = re.exec(s))) {
+    const ref = m[0].replace(/:\d+(?:-\d+)?$/, '').trim()
+    if (ref && ref.length <= 300) out.add(ref)
+  }
+  return [...out]
+}
+
+// contextFiles = files the advisor actually received via the question/context (scratch filtered out).
+function extractAdvisorContextFiles(question, contextText, workspaceRoot = '') {
+  const all = new Set([
+    ...extractFileRefsFromText(question),
+    ...extractFileRefsFromText(contextText),
+  ])
+  return [...all].filter(p => !isScratchArtifactPath(p, workspaceRoot)).slice(0, 40)
+}
+
+// True only when the attached context actually carries substantive code / diff material (not prose
+// length alone and not merely a verbal filename mention). Guards reviewedFiles against false coverage.
+function hasSubstantiveReviewEvidence(text) {
+  const t = String(text || '')
+  if (!t.trim()) return false
+  if (/diff --git\s+a\/\S+\s+b\/\S+/i.test(t) && /@@\s*-\d+(?:,\d+)?\s+\+\d+/i.test(t)) return true
+  if (/(?:^|\n)[+-]{3}\s+[ab]\/\S+/.test(t) && /@@\s*-\d+(?:,\d+)?\s+\+\d+/i.test(t)) return true
+  if (/```[\s\S]+?```/.test(t)) return true
+  if (/(?:^|\n)\s*\d+\s*[:|]\s*\S/.test(t)) return true
+  return false
+}
+
+// Extract ONLY files that actually have attached diff hunks or explicitly bound code blocks —
+// NEVER sweep filenames from prose or from import statements inside another file's diff body.
+function extractReviewEvidenceFiles(text, workspaceRoot = '') {
+  const t = String(text || '')
+  const out = new Set()
+  const addClean = raw => {
+    const cleaned = String(raw || '').trim().replace(/^["'`]|["'`]$/g, '').replace(/^[ab]\//, '')
+    if (cleaned && cleaned !== '/dev/null' && !isScratchArtifactPath(cleaned, workspaceRoot)) {
+      out.add(cleaned)
+    }
+  }
+
+  // 1. Unified diff sections: only headers whose diff block actually carries a hunk (@@)
+  const diffSections = t.split(/(?=^diff --git\s+a\/\S+\s+b\/\S+)/m)
+  let foundUnifiedDiff = false
+  for (const sec of diffSections) {
+    const hdr = sec.match(/^diff --git\s+a\/(\S+)\s+b\/(\S+)/i)
+    if (!hdr) continue
+    foundUnifiedDiff = true
+    if (/@@\s*-\d+(?:,\d+)?\s+\+\d+/i.test(sec)) {
+      addClean(hdr[2] || hdr[1])
+    }
+  }
+  if (!foundUnifiedDiff && /@@\s*-\d+(?:,\d+)?\s+\+\d+/i.test(t)) {
+    for (const m of t.matchAll(/(?:^|\n)\+\+\+\s+(?:b\/)?(\S+)/g)) {
+      addClean(m[1])
+    }
+  }
+
+  // 2. Fenced code blocks: only bind a file path declared on the fence info line or immediately
+  //    preceding heading/label line (not filenames imported inside the code body).
+  const lines = t.split(/\r?\n/)
+  let inFence = false
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i]
+    if (!inFence && /^\s*```/.test(line)) {
+      inFence = true
+      const fenceRefs = extractFileRefsFromText(line)
+      if (fenceRefs.length === 1) {
+        addClean(fenceRefs[0])
+      } else if (i > 0) {
+        const prevLine = lines[i - 1].trim()
+        if (prevLine && prevLine.length <= 160) {
+          const prevRefs = extractFileRefsFromText(prevLine)
+          if (prevRefs.length === 1) addClean(prevRefs[0])
+        }
+      }
+    } else if (inFence && /^\s*```\s*$/.test(line)) {
+      inFence = false
+    }
+  }
+
+  // 3. Numbered code listing with an explicit single-file header line immediately above it
+  if (!out.size && /(?:^|\n)\s*\d+\s*[:|]\s*\S/.test(t)) {
+    for (let i = 1; i < lines.length; i++) {
+      if (/^\s*\d+\s*[:|]\s*\S/.test(lines[i]) && !/^\s*\d+\s*[:|]\s*\S/.test(lines[i - 1])) {
+        const prevRefs = extractFileRefsFromText(lines[i - 1])
+        if (prevRefs.length === 1) addClean(prevRefs[0])
+      }
+    }
+  }
+
+  return [...out].slice(0, 40)
+}
+
+function isWeakModelName(model) {
+  const m = String(model || '').toLowerCase()
+  if (!m) return false
+  return /(?:^|[._/-])(?:flash|lite|mini|nano|tiny|small|haiku|cheap|budget|economy|spare|junior)(?:$|[._/-])/.test(m)
+}
+
+function isWeakWorkerRole(role) {
+  return /(低|普通|一般|初级|廉价|便宜|备用|次要|打杂|杂工|junior|intern|cheap|budget|backup|spare|flash|fast|lite|mini)/i.test(String(role || ''))
+}
+
+function isSeniorAdvisorRole(role) {
+  return /(高级|顾问|架构|专家|总工|senior|advisor|architect|lead|principal)/i.test(String(role || ''))
+}
+
+// A strong-advisor candidate must not be a user-manual-only model, a weak/low-tier model, or a model
+// assigned to an obviously low/ordinary worker role. This blocks downgrading an advanced worker to a
+// cheap model (e.g. glm-5.3-flash) acting as its senior advisor, while honoring explicit senior/advisor roles.
+function isWeakAdvisorRef(ref, mixCfg) {
+  const s = String(ref || '')
+  if (!s) return false
+  const excluded = Array.isArray(mixCfg?.excludeFromAutoMix) ? mixCfg.excludeFromAutoMix.map(String) : []
+  if (excluded.includes(s)) return true
+  const roles = mixCfg?.teamworkRoles && typeof mixCfg.teamworkRoles === 'object' ? mixCfg.teamworkRoles : {}
+  let hasSeniorRole = false
+  for (const [role, r] of Object.entries(roles)) {
+    if (String(r) !== s) continue
+    if (isWeakWorkerRole(role)) return true
+    if (isSeniorAdvisorRole(role)) hasSeniorRole = true
+  }
+  if (hasSeniorRole) return false
+  const model = s.includes('::') ? s.slice(s.indexOf('::') + 2) : s
+  if (isWeakModelName(model)) return true
+  return false
+}
+
+function isStrongModelFamily(model) {
+  const m = String(model || '').toLowerCase()
+  if (!m) return false
+  if (/^codex\//.test(m) || /(?:^|\/)codex[-_/]/.test(m)) return true
+  if (/gpt-?[5-9](?:$|[._-])/.test(m) || /gpt-?[5-9]\b/.test(m)) return true
+  if (/claude-(?:opus|sonnet)\b/.test(m)) return true
+  if (/gemini[-_].*pro\b/.test(m) || /\bneon\b/.test(m)) return true
+  if (/deepseek-r/.test(m) || /deepseek-v[4-9]/.test(m)) return true
+  if (/(?:^|[._/-])smart(?:$|[._/-])/.test(m)) return true
+  return false
+}
+
+// Positive qualification for auto / same_provider advisor fallback: a candidate must not be weak AND
+// must positively qualify as a strong/senior advisor (explicit allowlist, senior advisor role, or a
+// known strong model family). Unqualified/ordinary/unknown models (e.g. `general-model`) are filtered.
+function isQualifiedStrongAdvisorRef(ref, mixCfg) {
+  const s = String(ref || '')
+  if (!s) return false
+  if (isWeakAdvisorRef(s, mixCfg)) return false
+  const allow = Array.isArray(mixCfg?.advisorFallbackAllowlist) ? mixCfg.advisorFallbackAllowlist.map(String) : []
+  if (allow.includes(s)) return true
+  const roles = mixCfg?.teamworkRoles && typeof mixCfg.teamworkRoles === 'object' ? mixCfg.teamworkRoles : {}
+  for (const [role, r] of Object.entries(roles)) {
+    if (String(r) === s && isSeniorAdvisorRole(role)) return true
+  }
+  const model = s.includes('::') ? s.slice(s.indexOf('::') + 2) : s
+  if (isStrongModelFamily(model)) return true
+  return false
+}
+
+function makeAdvisorUnavailableErr(reason) {
+  const e = new Error(`advisor_unavailable: ${reason}`)
+  e.advisorCode = 'advisor_unavailable'
+  return e
+}
+
 
 function stripQuotedText(text) {
   return String(text || '')
@@ -362,8 +655,9 @@ function normalizeVerifyErrorSig(output = '') {
     .toLowerCase()
 }
 
-export function inferVerificationDetails(toolTrace = []) {
+export function inferVerificationDetails(toolTrace = [], options = {}) {
   const trace = Array.isArray(toolTrace) ? toolTrace : []
+  const workspaceRoot = String(options?.workspaceRoot || '')
   let revision = 0
   const targetsByKind = {
     test: new Map(),
@@ -372,11 +666,40 @@ export function inferVerificationDetails(toolTrace = []) {
     typecheck: new Map(),
   }
   let unconfirmedCount = 0
+  const domainLatest = new Map()
   for (const tr of trace) {
     if (!tr || typeof tr !== 'object') continue
     const tool = String(tr.tool || '')
     if (SOURCE_EDIT_TOOL_SET.has(tool) && tr.ok !== false) {
-      revision += 1
+      // Scratch/temporary analysis scripts must NOT bump the business verification revision.
+      const editedPath = tr.args?.path || tr.args?.file || tr.args?.target || tr.args?.filePath || ''
+      if (!isScratchArtifactPath(editedPath, workspaceRoot)) revision += 1
+      continue
+    }
+    if (tool === 'mcp_call_tool') {
+      const mcpToolName = tr.args?.tool || tr.args?.name || ''
+      // MCP write operations that mutate business artifacts (LabVIEW etc.) invalidate prior verification.
+      if (isMcpWriteToolName(mcpToolName) && tr.ok !== false) {
+        revision += 1
+        continue
+      }
+      // MCP domain validators contribute checks.domain / domainChecks with their real parsed status.
+      // Keyed by tool+target so the LATEST check per target supersedes earlier ones (fail -> fix -> pass).
+      if (isMcpDomainCheckToolName(mcpToolName)) {
+        const dc = tr.domainCheck || parseMcpDomainCheck(mcpToolName, tr.ok, tr.output || tr.outputText || '')
+        if (dc) {
+          const target = String(tr.args?.viPath || tr.args?.path || tr.args?.vi || dc.target || '')
+          const key = `${dc.tool}::${target}`
+          const prev = domainLatest.get(key)
+          // Same-target same-revision explicit failure can ONLY be cleared by an explicit pass (or
+          // a newer business revision); an unconfirmed check must NEVER overwrite a known failure.
+          if (prev && prev.revision === revision && prev.status === 'failed' && dc.status === 'unconfirmed') {
+            continue
+          }
+          domainLatest.set(key, { ...dc, target, revision })
+        }
+        continue
+      }
       continue
     }
     if (tool !== 'run_command') continue
@@ -458,17 +781,50 @@ export function inferVerificationDetails(toolTrace = []) {
     }
   }
 
-  const overall = anyFailed
-    ? 'failed'
-    : (!anyRun ? 'not_run' : (anyStale ? 'stale' : 'passed'))
+  let domainChecks
+  let domainFailed = false
+  let domainStale = false
+  let domainUnconfirmed = false
+  let domainPassed = false
+  if (domainLatest.size) {
+    domainChecks = [...domainLatest.values()].map(d => {
+      let status = d.status
+      if (status === 'passed' && d.revision < revision) status = 'stale'
+      if (status === 'failed') domainFailed = true
+      else if (status === 'stale') domainStale = true
+      else if (status === 'passed') domainPassed = true
+      else domainUnconfirmed = true
+      return {
+        tool: d.tool,
+        status,
+        ...(d.target ? { target: d.target } : {}),
+        ...(d.execState !== undefined ? { execState: d.execState } : {}),
+        ...(d.errors !== undefined ? { errors: d.errors } : {}),
+        ...(d.broken !== undefined ? { broken: d.broken } : {}),
+      }
+    })
+    checks.domain = domainFailed ? 'failed' : (domainStale ? 'stale' : (domainUnconfirmed ? 'unconfirmed' : 'passed'))
+  }
+
+  // Domain checks participate in overall / stale: failed always wins, then stale, then an explicit
+  // pass; an unconfirmed-only domain check is never reported as passed.
+  const anyFailedAll = anyFailed || domainFailed
+  const anyStaleAll = anyStale || domainStale
+  let overall
+  if (anyFailedAll) overall = 'failed'
+  else if (anyStaleAll) overall = 'stale'
+  else if (anyRun || domainPassed) overall = 'passed'
+  else if (domainChecks) overall = 'unconfirmed'
+  else overall = 'not_run'
 
   return {
     revision,
     checks,
-    stale: anyStale,
+    stale: anyStaleAll,
     overall,
     ...(unconfirmedCount > 0 ? { unconfirmedCount } : {}),
     ...(failedTargets.length ? { failedTargets } : {}),
+    ...(domainChecks ? { domainChecks } : {}),
   }
 }
 
@@ -480,24 +836,42 @@ export function buildVerificationId(sessionId, details) {
   return `ver:${sid}:r${rev}:${overall}`
 }
 
-export function inferVerificationStatus(toolTrace = []) {
-  return inferVerificationDetails(toolTrace).overall
+export function inferVerificationStatus(toolTrace = [], options = {}) {
+  return inferVerificationDetails(toolTrace, options).overall
 }
 
-function summarizeAdvisorReviewScope(src) {
+function getCurrentBusinessRevision(src) {
+  const vd = src?.verificationDetails
+  if (vd && Number.isFinite(Number(vd.revision))) return Number(vd.revision)
+  return inferVerificationDetails(Array.isArray(src?.toolTrace) ? src.toolTrace : [], { workspaceRoot: src?.cwd || '' }).revision
+}
+
+export function summarizeAdvisorReviewScope(src) {
   const history = Array.isArray(src?.advisorHistory) ? src.advisorHistory : []
   const covered = new Set()
   const categories = new Set()
+  const currentRevision = getCurrentBusinessRevision(src)
+  const workspaceRoot = String(src?.cwd || '')
   for (const entry of history) {
     if (!entry || entry.ok !== true) continue
     const cat = String(entry.category || '').trim().toLowerCase()
     if (cat) categories.add(cat)
     // Only review consultations (or legacy calls with no category) certify file review coverage;
     // architecture / debugging / decision Q&A must never pollute coveredFiles.
-    const isReviewScope = !cat || cat === 'review'
-    if (isReviewScope && Array.isArray(entry.coveredFiles)) {
+    if (cat && cat !== 'review') continue
+    if (Array.isArray(entry.reviewedFiles)) {
+      for (const rf of entry.reviewedFiles) {
+        const p = typeof rf === 'string' ? rf : rf?.path
+        if (typeof p !== 'string' || !p.trim() || isScratchArtifactPath(p, workspaceRoot)) continue
+        const rev = (rf && typeof rf === 'object' && Number.isFinite(Number(rf.revision))) ? Number(rf.revision) : Number.NaN
+        // A file only stays certified if it was not modified again after the review (revision match).
+        if (Number.isFinite(rev) && rev !== currentRevision) continue
+        covered.add(p.trim())
+      }
+    } else if (Array.isArray(entry.coveredFiles)) {
+      // Legacy entries (pre-v1.9.4) only carried coveredFiles.
       for (const f of entry.coveredFiles) {
-        if (typeof f === 'string' && f.trim()) covered.add(f.trim())
+        if (typeof f === 'string' && f.trim() && !isScratchArtifactPath(f, workspaceRoot)) covered.add(f.trim())
       }
     }
   }
@@ -988,13 +1362,16 @@ function sessionFilePath(sessionsDir, sessionId) {
 }
 
 function mergedFilesModified(session) {
+  const workspaceRoot = String(session?.cwd || '')
   return [...new Set([...(session.persistedFilesModified || []), ...session.executor.getModifiedFiles()])]
+    .filter(p => !isScratchArtifactPath(p, workspaceRoot))
 }
 
 function mergedFileDiffs(session) {
+  const workspaceRoot = String(session?.cwd || '')
   const map = new Map()
-  for (const d of session.persistedFileDiffs || []) map.set(d.path, d)
-  for (const d of session.executor.getFileDiffs()) map.set(d.path, d)
+  for (const d of session.persistedFileDiffs || []) { if (d && !isScratchArtifactPath(d.path, workspaceRoot)) map.set(d.path, d) }
+  for (const d of session.executor.getFileDiffs()) { if (d && !isScratchArtifactPath(d.path, workspaceRoot)) map.set(d.path, d) }
   return [...map.values()].slice(0, 10)
 }
 
@@ -2142,6 +2519,18 @@ async function executeLoop(session, {
         const triedRefs = []
         let lastTriedRef = session.advisorRef
         let fallbackUsed = false
+        let actualRequestAttempts = 0
+        let fallbackReason = ''
+        const skippedRefs = []
+        const normCat = String(category || '').trim().toLowerCase()
+        const contextFiles = extractAdvisorContextFiles(question, ctxText, session.cwd)
+        const reviewRevision = inferVerificationDetails(session.toolTrace, { workspaceRoot: session.cwd }).revision
+        // reviewedFiles only count when the review actually received substantive code/diff evidence AND
+        // the file genuinely appears in that evidence — never from a bare filename mentioned in the question.
+        const reviewHasEvidence = normCat === 'review' && hasSubstantiveReviewEvidence(ctxText)
+        const reviewedFiles = reviewHasEvidence
+          ? extractReviewEvidenceFiles(ctxText, session.cwd).map(f => ({ path: f, revision: reviewRevision }))
+          : []
         const runAdvisorOnce = async targetRef => {
           lastTriedRef = targetRef
           triedRefs.push(targetRef)
@@ -2176,6 +2565,7 @@ async function executeLoop(session, {
             activeAdvisorGroupCalls.set(targetGroup, (activeAdvisorGroupCalls.get(targetGroup) || 0) + 1)
           }
           try {
+            actualRequestAttempts += 1
             const startedAdv = Date.now()
             const advice = await streamCompletion({
               ref: targetRef,
@@ -2207,31 +2597,79 @@ async function executeLoop(session, {
           const advPolicy = ['strict', 'same_provider', 'allowlist', 'auto'].includes(session.advisorFallbackPolicy)
             ? session.advisorFallbackPolicy
             : 'strict'
+          let advMixCfg = {}
+          try { advMixCfg = loadMixConfig() } catch {}
           try {
             advOut = await runAdvisorOnce(session.advisorRef)
           } catch (advErr) {
             const errMsg = redactText(advErr?.message || advErr, providers)
             const advCode = String(advErr?.advisorCode || '')
+            fallbackReason = advCode || 'error'
             if (!advCode) {
               recordFailure(session.advisorRef, errMsg, healthStore)
             }
             const canFallback = !controller.signal.aborted
               && advPolicy !== 'strict'
               && (advCode === 'cooling' || advCode === 'same_quota_group' || advCode === 'quota_busy' || isAgentFallbackEligible(errMsg))
-            if (canFallback) {
+            if (!canFallback) throw advErr
+            if (advPolicy === 'allowlist') {
+              // Strict ordered degradation: try allowlist entries IN USER-SPECIFIED ORDER, never reordering
+              // via latency; skip & record any unhealthy / same-model / same-exclusive-quota-group candidate.
+              const allowOrder = Array.isArray(session.advisorFallbackAllowlist) ? session.advisorFallbackAllowlist.map(String).filter(Boolean) : []
+              let lastFbErr = null
+              for (const rawCand of allowOrder) {
+                if (controller.signal.aborted) break
+                let fullCand = ''
+                try {
+                  const r = resolveModelRef(rawCand, providers)
+                  fullCand = `${r.id}::${r.model}`
+                } catch {
+                  skippedRefs.push({ ref: rawCand, reason: 'unresolved' })
+                  continue
+                }
+                if (fullCand === session.advisorRef) { skippedRefs.push({ ref: fullCand, reason: 'same_as_advisor' }); continue }
+                if (fullCand === session.ref) { skippedRefs.push({ ref: fullCand, reason: 'same_as_worker' }); continue }
+                const cdCand = isCoolingDown(fullCand, healthStore)
+                if (cdCand.cooling) { skippedRefs.push({ ref: fullCand, reason: 'cooling' }); continue }
+                const candGroup = inferQuotaGroup(fullCand, { storePath: healthStore })
+                if (candGroup && selfQuotaGroup && candGroup === selfQuotaGroup && resolveQuotaGroupConcurrencyLimit(selfQuotaGroup) === 1) {
+                  skippedRefs.push({ ref: fullCand, reason: 'same_quota_group' })
+                  continue
+                }
+                if (isWeakAdvisorRef(fullCand, advMixCfg)) { skippedRefs.push({ ref: fullCand, reason: 'weak_worker_role' }); continue }
+                try {
+                  fallbackUsed = true
+                  advOut = await runAdvisorOnce(fullCand)
+                  lastFbErr = null
+                  break
+                } catch (fbErr) {
+                  const fbCode = String(fbErr?.advisorCode || '')
+                  skippedRefs.push({ ref: fullCand, reason: fbCode || 'error' })
+                  lastFbErr = fbErr
+                  if (controller.signal.aborted) throw fbErr
+                }
+              }
+              if (!advOut) {
+                if (lastFbErr && !skippedRefs.length) throw lastFbErr
+                throw makeAdvisorUnavailableErr(allowOrder.length ? 'no_qualified_allowlist_candidate' : 'allowlist_empty')
+              }
+            } else {
+              // auto / same_provider: never downgrade to excluded / weak / low-role models; if no qualified
+              // strong candidate exists, fail with advisor_unavailable instead of letting a cheap worker advise.
               let candidateProviders = providers
               if (advPolicy === 'same_provider') {
                 const reqPid = String(session.advisorRef || '').split('::')[0]
                 candidateProviders = (providers || []).filter(p => p.id === reqPid)
-              } else if (advPolicy === 'allowlist') {
-                const allowSet = new Set((session.advisorFallbackAllowlist || []).map(String))
-                candidateProviders = (providers || [])
-                  .map(p => ({ ...p, models: (p.models || []).filter(m => allowSet.has(`${p.id}::${m}`) || allowSet.has(m)) }))
-                  .filter(p => p.models.length > 0)
               }
+              const filteredProviders = (candidateProviders || [])
+                .map(p => ({
+                  ...p,
+                  models: (p.models || []).filter(m => isQualifiedStrongAdvisorRef(`${p.id}::${m}`, advMixCfg)),
+                }))
+                .filter(p => p.models.length > 0)
               const excludeRefs = new Set([session.ref, session.advisorRef])
               if (selfQuotaGroup && resolveQuotaGroupConcurrencyLimit(selfQuotaGroup) === 1) {
-                for (const p of candidateProviders || []) {
+                for (const p of filteredProviders || []) {
                   for (const m of p.models || []) {
                     const candRef = `${p.id}::${m}`
                     if (inferQuotaGroup(candRef, { storePath: healthStore }) === selfQuotaGroup) {
@@ -2240,18 +2678,22 @@ async function executeLoop(session, {
                   }
                 }
               }
-              const fb = pickFallbackModel(session.advisorRef, candidateProviders, {
+              const fb = pickFallbackModel(session.advisorRef, filteredProviders, {
                 excludeRefs,
                 storePath: healthStore,
               })
               if (fb?.ref) {
                 fallbackUsed = true
-                advOut = await runAdvisorOnce(fb.ref)
+                try {
+                  advOut = await runAdvisorOnce(fb.ref)
+                } catch (fbErr) {
+                  const fbCode = String(fbErr?.advisorCode || '')
+                  skippedRefs.push({ ref: fb.ref, reason: fbCode || 'error' })
+                  throw fbErr
+                }
               } else {
-                throw advErr
+                throw makeAdvisorUnavailableErr('no_qualified_strong_candidate')
               }
-            } else {
-              throw advErr
             }
           }
           const shortAdv = String(advOut.usedRef).split('::').pop()
@@ -2269,6 +2711,11 @@ async function executeLoop(session, {
               category: category || 'general',
               question: question.slice(0, 600),
               advice: '',
+              contextFiles,
+              reviewedFiles,
+              actualRequestAttempts,
+              ...(skippedRefs.length ? { skippedRefs } : {}),
+              fallbackReason,
               emptyReply: true,
               error: '顾问模型未返回正文建议（可能仅输出思考过程）',
               ms: advOut.ms,
@@ -2293,7 +2740,11 @@ async function executeLoop(session, {
               category: category || 'general',
               question: question.slice(0, 600),
               advice: advOut.advice.slice(0, 2000),
-              coveredFiles: mergedFilesModified(session).slice(0, 40),
+              contextFiles,
+              reviewedFiles,
+              actualRequestAttempts,
+              ...(skippedRefs.length ? { skippedRefs } : {}),
+              fallbackReason,
               ms: advOut.ms,
               ok: true,
             })
@@ -2320,6 +2771,11 @@ async function executeLoop(session, {
             triedRefs: [...triedRefs],
             requestAttempts: triedRefs.length,
             ...(fatalCode ? { reasonCode: fatalCode } : {}),
+            fallbackReason: fallbackReason || fatalCode || 'error',
+            actualRequestAttempts,
+            ...(skippedRefs.length ? { skippedRefs } : {}),
+            contextFiles,
+            reviewedFiles,
             fallbackPolicy: session.advisorFallbackPolicy || 'strict',
             category: category || 'general',
             question: question.slice(0, 600),
@@ -2331,8 +2787,10 @@ async function executeLoop(session, {
           if (session.advisorHistory.length > 12) session.advisorHistory = session.advisorHistory.slice(-12)
           result = {
             ok: false,
-            summary: fatalCode ? `顾问暂不可用 (${fatalCode})` : '顾问调用失败',
-            output: `Error: 顾问模型调用失败（${msg}；切换策略=${session.advisorFallbackPolicy || 'strict'}，未扣有效额度）。请自行继续排查，或如遇硬阻塞可调用 ask_main_agent 求助主代理。`,
+            summary: fatalCode === 'advisor_unavailable' ? '顾问暂不可用 (advisor_unavailable)' : (fatalCode ? `顾问暂不可用 (${fatalCode})` : '顾问调用失败'),
+            output: fatalCode === 'advisor_unavailable'
+              ? `Error: advisor_unavailable —— 未找到符合条件的强顾问备选（策略=${session.advisorFallbackPolicy || 'strict'}；已拒绝降级到低级/普通工人模型以防越级指导；跳过候选：${skippedRefs.map(s => `${s.ref}(${s.reason})`).join(', ') || '无'}）。请基于自身能力继续，或改派同级以上强模型；如确属硬阻塞可调用 ask_main_agent。`
+              : `Error: 顾问模型调用失败（${msg}；切换策略=${session.advisorFallbackPolicy || 'strict'}，未扣有效额度）。请自行继续排查，或如遇硬阻塞可调用 ask_main_agent 求助主代理。`,
           }
         }
       }
@@ -2393,6 +2851,15 @@ async function executeLoop(session, {
         ok: result.ok,
         ms: elapsedMs,
         summary: result.summary,
+        // Attach parsed domain-validator status for MCP validators so verification can record checks.domain.
+        ...(tc.name === 'mcp_call_tool'
+          ? (() => {
+            const mcpToolName = tc.arguments?.tool || tc.arguments?.name || ''
+            if (!isMcpDomainCheckToolName(mcpToolName)) return {}
+            const dc = parseMcpDomainCheck(mcpToolName, result.ok, result.output)
+            return dc ? { domainCheck: dc } : {}
+          })()
+          : {}),
       },
       toolResult: { id: tc.id, name: tc.name, ok: result.ok, output: result.output },
     }
@@ -2531,6 +2998,19 @@ async function executeLoop(session, {
               session.fallbackFrom = session.ref
               session.provider = fb
               session.ref = fb.ref
+              // Worker model switched via autoFallback: re-check advisor conflicts against the NEW worker.
+              if (session.advisorRef) {
+                const newSelfGroup = inferQuotaGroup(session.ref, { storePath: healthStore })
+                const advGroup = inferQuotaGroup(session.advisorRef, { storePath: healthStore })
+                let advisorConflict = ''
+                if (session.advisorRef === session.ref) advisorConflict = 'same_as_worker'
+                else if (newSelfGroup && advGroup && newSelfGroup === advGroup && resolveQuotaGroupConcurrencyLimit(advGroup) === 1) advisorConflict = 'same_quota_group'
+                if (advisorConflict) {
+                  session.advisorEnabled = false
+                  session.advisorDisabledReason = advisorConflict
+                  session.advisorRef = ''
+                }
+              }
               if (session.protocol !== fb.protocol) {
                 session.protocol = fb.protocol
                 session.protocolMessages = []
@@ -2671,7 +3151,7 @@ async function executeLoop(session, {
           }
         }
         await runWorkspaceAudit()
-        const verificationDetails = inferVerificationDetails(session.toolTrace)
+        const verificationDetails = inferVerificationDetails(session.toolTrace, { workspaceRoot: session.cwd })
         const verificationStatus = verificationDetails.overall
         const verificationId = buildVerificationId(session.id, verificationDetails)
         session.verificationDetails = verificationDetails
@@ -2952,6 +3432,61 @@ async function executeLoop(session, {
           appendAssistantFinal(session, wrapRes)
         } else {
           wrapUpError = check.detail
+          // Bounded single automatic retry: a blank/raw-markup wrap-up is frequently a transient single
+          // packet failure. Retry ONCE with tools disabled + a concise prompt before declaring incomplete.
+          try {
+            beginModelCall()
+            const retryRes = await streamTurnWithTools({
+              ref: session.provider,
+              messages: session.protocolMessages,
+              system: `${session.system}\n\n[最终收尾补交：严禁调用任何工具或输出原始工具标记，仅用纯正文简洁给出已完成工作、修改文件、验证结果与剩余事项。]`,
+              reasoning: pickSummaryReasoning(effectiveReasoning, session.provider?.reasoningEfforts),
+              tools: [],
+              signal: controller.signal,
+              idleTimeoutMs: Math.min(effectiveIdleMs > 0 ? effectiveIdleMs : 60_000, 60_000),
+              providers,
+              onDelta: chunk => {
+                if (chunk && session.live) {
+                  markFirstToken()
+                  session.live.phase = 'responding'
+                  if (session.live.text.length < 32_000) session.live.text += chunk
+                  scheduleLivePersist()
+                } else {
+                  emitActivity()
+                }
+              },
+              onReasoning: chunk => {
+                if (chunk && session.live) {
+                  markFirstToken()
+                  session.live.phase = 'thinking'
+                  if (session.live.thinking.length < 16_000) session.live.thinking += chunk
+                  scheduleLivePersist()
+                } else {
+                  emitActivity()
+                }
+              },
+              onKeepalive: () => emitActivity(),
+              onUsage: recordUsage,
+            })
+            endModelCall()
+            if (retryRes?.reasoning) {
+              session.turnReasonings.push(String(retryRes.reasoning).slice(0, 16_000))
+              reasoningParts.push(retryRes.reasoning)
+            }
+            const retryCheck = detectMalformedFinalAnswer(retryRes?.text || '')
+            if (!retryCheck.malformed) {
+              wrapUpAnswer = retryRes.text
+              wrapUpSucceeded = true
+              wrapUpError = ''
+              appendAssistantFinal(session, retryRes)
+            } else {
+              wrapUpError = retryCheck.detail || wrapUpError
+            }
+          } catch (retryErr) {
+            endModelCall()
+            if (controller.signal.aborted) throw retryErr
+            wrapUpError = redactText(retryErr?.message || retryErr || '收尾补交失败', providers)
+          }
         }
       } catch (wrapErr) {
         endModelCall()
@@ -2961,7 +3496,7 @@ async function executeLoop(session, {
     }
 
     await runWorkspaceAudit()
-    const verificationDetails = inferVerificationDetails(session.toolTrace)
+    const verificationDetails = inferVerificationDetails(session.toolTrace, { workspaceRoot: session.cwd })
     const verificationStatus = verificationDetails.overall
     const verificationId = buildVerificationId(session.id, verificationDetails)
     session.verificationDetails = verificationDetails
@@ -3713,7 +4248,7 @@ export async function startSupplierAgent({
     cwd: session.cwd,
     mode: session.mode,
     allowExternalPaths: session.allowExternalPaths,
-    ...(session.advisorRef ? { advisorRef: session.advisorRef, advisorMaxUses: session.advisorMaxUses } : {}),
+    ...buildAdvisorReceipt(session),
     enableAskMain: session.enableAskMain !== false,
     ...(session.mcpServers?.length ? { mcpServers: session.mcpServers } : {}),
     isolated: Boolean(session.worktree),
@@ -4043,6 +4578,7 @@ export async function waitSupplierAgents({
       return {
         sessionId: s.sessionId,
         ...(s.role ? { role: s.role } : {}),
+        ...buildAdvisorReceipt(s),
         ref: s.ref,
         status: s.status,
         modelTurns,
@@ -4080,6 +4616,7 @@ export async function waitSupplierAgents({
       return {
         sessionId: s.sessionId,
         ...(s.role ? { role: s.role } : {}),
+        ...buildAdvisorReceipt(s),
         ref: s.ref,
         status: s.status,
         modelTurns,

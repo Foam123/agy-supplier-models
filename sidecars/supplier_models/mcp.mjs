@@ -818,9 +818,12 @@ async function callTool(name, args = {}, { onProgress, conversationId: metaConve
       wakeOnAdvisor: args.wakeOnAdvisor !== false,
       timeoutMs: safeWaitMs,
     })
+    // Collect ALL pending action categories and merge them into a single nextAction instead of
+    // early-returning on the first (e.g. waiting_advisor) and dropping incomplete/stillRunning hints.
     const actionHints = []
+    let delegateIds = []
     if (res.waitingAdvisorIds?.length) {
-      const delegateIds = (res.results || [])
+      delegateIds = (res.results || [])
         .filter(r => r.status === 'waiting_advisor' && (r.advisorRequest?.urgency === 'delegate' || (Array.isArray(r.advisorRequest?.proposedSubtasks) && r.advisorRequest.proposedSubtasks.length > 0)))
         .map(r => r.sessionId)
       const normalIds = res.waitingAdvisorIds.filter(id => !delegateIds.includes(id))
@@ -829,12 +832,6 @@ async function callTool(name, args = {}, { onProgress, conversationId: metaConve
       }
       if (normalIds.length) {
         actionHints.push(`有 ${normalIds.length} 个子 Agent（${normalIds.join(', ')}）主动发起求助进入 waiting_advisor 状态；请查看结果中的 advisorRequest，然后调用 supplier_agent_continue（传入你的指导意见，批量可用 async: true）恢复其执行。`)
-      }
-      return {
-        ...res,
-        ...(delegateIds.length ? { delegateRequestIds: delegateIds } : {}),
-        waitedMsCap: safeWaitMs,
-        nextAction: actionHints.join(' '),
       }
     }
     if (res.incompleteIds?.length) {
@@ -846,6 +843,7 @@ async function callTool(name, args = {}, { onProgress, conversationId: metaConve
     if (actionHints.length) {
       return {
         ...res,
+        ...(delegateIds.length ? { delegateRequestIds: delegateIds } : {}),
         waitedMsCap: safeWaitMs,
         nextAction: actionHints.join(' '),
       }

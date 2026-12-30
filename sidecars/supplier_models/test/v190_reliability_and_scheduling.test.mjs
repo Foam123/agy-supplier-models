@@ -757,7 +757,7 @@ describe('v1.9.0 reliability, token optimization, in-flight messaging, and quota
           res.end(JSON.stringify({ error: { message: 'rate limit on preferred' } }))
           return
         }
-        if (body.model === 'same-prov-alt' || body.model === 'other-prov-alt') {
+        if (body.model === 'gpt-6.2-sol' || body.model === 'other-prov-alt') {
           sseReply(res, { content: `fallback advice from ${body.model}` })
           return
         }
@@ -783,7 +783,7 @@ describe('v1.9.0 reliability, token optimization, in-flight messaging, and quota
     cleanups.push(() => new Promise(r => server.close(r)))
     const baseUrl = `http://127.0.0.1:${server.address().port}/v1`
     const providers = [
-      { id: 'pA', name: 'A', protocol: 'openai', baseUrl, apiKey: 'kA', models: ['worker', 'preferred', 'same-prov-alt'] },
+      { id: 'pA', name: 'A', protocol: 'openai', baseUrl, apiKey: 'kA', models: ['worker', 'preferred', 'gpt-6.2-sol'] },
       { id: 'pB', name: 'B', protocol: 'openai', baseUrl, apiKey: 'kB', models: ['other-prov-alt'] },
     ]
 
@@ -863,9 +863,9 @@ describe('v1.9.0 reliability, token optimization, in-flight messaging, and quota
       maxAutoContinues: 0,
     })
     const sSameProv = getAgentSession(rSameProv.sessionId, { sessionsDir: env.sessionsDir })
-    assert.deepEqual(modelCalls, ['worker', 'same-prov-alt', 'worker'], 'cooling preferred advisor skips wasted 429 and falls back within same provider')
+    assert.deepEqual(modelCalls, ['worker', 'gpt-6.2-sol', 'worker'], 'cooling preferred advisor skips wasted 429 and falls back within same provider')
     assert.equal(sSameProv.advisorUses, 1)
-    assert.equal(sSameProv.advisorHistory[0].advisorRef, 'pA::same-prov-alt')
+    assert.equal(sSameProv.advisorHistory[0].advisorRef, 'pA::gpt-6.2-sol')
     assert.equal(sSameProv.advisorHistory[0].fallbackUsed, true)
 
     // 4. advisorFallbackPolicy='allowlist' falls back ONLY to allowlisted ref

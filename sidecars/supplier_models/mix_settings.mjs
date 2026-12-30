@@ -358,6 +358,8 @@ export function pickMixConfigPatch(data) {
     ...(typeof data.advisorRef === 'string' ? { advisorRef: data.advisorRef } : {}),
     ...(typeof data.advisorReasoning === 'string' ? { advisorReasoning: data.advisorReasoning } : {}),
     ...(data.advisorMaxUses !== undefined ? { advisorMaxUses: data.advisorMaxUses } : {}),
+    ...(typeof data.advisorFallbackPolicy === 'string' ? { advisorFallbackPolicy: data.advisorFallbackPolicy } : {}),
+    ...(Array.isArray(data.advisorFallbackAllowlist) ? { advisorFallbackAllowlist: data.advisorFallbackAllowlist } : {}),
     ...(typeof data.enableAskMain === 'boolean' ? { enableAskMain: data.enableAskMain } : {}),
     ...(data.contextWindows && typeof data.contextWindows === 'object' && !Array.isArray(data.contextWindows) ? { contextWindows: data.contextWindows } : {}),
     ...(data.chatToolsMode ? { chatToolsMode: String(data.chatToolsMode) } : {}),
@@ -435,6 +437,10 @@ export function normalizeMixConfig(raw) {
   const advisorRef = typeof raw?.advisorRef === 'string' ? raw.advisorRef.trim().slice(0, 160) : ''
   const advisorReasoning = normalizeExecutorReasoning(raw?.advisorReasoning)
   const advisorMaxUses = clampAdvisorMaxUses(raw?.advisorMaxUses)
+  const advisorFallbackPolicy = ['strict', 'same_provider', 'allowlist', 'auto'].includes(String(raw?.advisorFallbackPolicy || '').trim().toLowerCase())
+    ? String(raw?.advisorFallbackPolicy).trim().toLowerCase()
+    : ''
+  const advisorFallbackAllowlist = cleanRefList(raw?.advisorFallbackAllowlist)
   const excludeFromAutoMix = cleanRefList(raw?.excludeFromAutoMix)
   const mcpServers = cleanRefList(raw?.mcpServers)
   const maxChatToolTurns = clampChatToolTurns(raw?.maxChatToolTurns)
@@ -461,6 +467,8 @@ export function normalizeMixConfig(raw) {
     ...(advisorRef ? { advisorRef } : {}),
     ...(advisorReasoning ? { advisorReasoning } : {}),
     ...(advisorMaxUses !== undefined ? { advisorMaxUses } : {}),
+    ...(advisorFallbackPolicy ? { advisorFallbackPolicy } : {}),
+    ...(advisorFallbackAllowlist.length ? { advisorFallbackAllowlist } : {}),
     ...(typeof raw?.enableAskMain === 'boolean' ? { enableAskMain: raw.enableAskMain } : {}),
     ...(Object.keys(contextWindows).length ? { contextWindows } : {}),
     ...(maxChatToolTurns ? { maxChatToolTurns } : {}),
@@ -667,7 +675,13 @@ export function buildMixPolicyMessage(mixConfig, catalog = loadCatalog(), health
   const effAdvRef = cfg.advisorEnabled === false ? '' : (cfg.advisorRef || roleAdvRef)
   const effAdvSrc = cfg.advisorEnabled === false ? '已关闭' : (cfg.advisorRef ? '独立覆盖' : (roleAdvRef ? '继承「顾问」角色' : '未配置'))
   const effAdvUses = Number.isFinite(Number(cfg.advisorMaxUses)) ? Number(cfg.advisorMaxUses) : 3
-  lines.push(`工人内置顾问（ask_advisor）：${effAdvRef && effAdvUses > 0 ? `${effAdvRef}（来源：${effAdvSrc}，上限 ${effAdvUses} 次，思考=${cfg.advisorReasoning || 'high'}）` : `未启用（${effAdvSrc}）`}。派发复杂/写代码工人时默认省略 \`advisorRef\` 以继承用户配置，无明确理由切勿批量传 \`"none"\`。`)
+  const effAdvPolicy = ['strict', 'same_provider', 'allowlist', 'auto'].includes(String(cfg.advisorFallbackPolicy || ''))
+    ? cfg.advisorFallbackPolicy
+    : 'strict（继承/默认）'
+  const advAllowText = Array.isArray(cfg.advisorFallbackAllowlist) && cfg.advisorFallbackAllowlist.length
+    ? `，有序降级白名单=${cfg.advisorFallbackAllowlist.join(' → ')}`
+    : ''
+  lines.push(`工人内置顾问（ask_advisor）：${effAdvRef && effAdvUses > 0 ? `${effAdvRef}（来源：${effAdvSrc}，上限 ${effAdvUses} 次，思考=${cfg.advisorReasoning || 'high'}，顾问降级策略=${effAdvPolicy}${advAllowText}）` : `未启用（${effAdvSrc}）`}。派发复杂/写代码工人时默认省略 \`advisorRef\` 以继承用户配置，无明确理由切勿批量传 \`"none"\`。`)
   lines.push('MCP 调用护栏：调用 `supplier_*` 工具必须通过 `call_mcp_tool`（ServerName=`"agy-supplier-models_supplier_models"`）；多文件审查/开发请用 `supplier_agent_start` 并省略 `timeoutMs` 与 `maxTurns`（默认 30 分钟+180s 活跃滑动超时+软收尾，切勿传 180000 短超时）；纯代码只读审计或无需外部 MCP 时务必显式传 `mcpServers: []` 以减轻上下文负担；同一时间最多运行 1 个 `codex/*` 重型工人（同额度组超出并发会自动进入 `queued` 排队），显式指定模型传 `autoFallback: false` 时绝不静默切换；`supplier_agent_wait` 默认采用 `detail="compact"` 轻量回包（运行中不重复传 `fileDiffs`，已完成/求助返回完整交付，排障按需调 `supplier_agent_status` 或 `detail="full"`），且默认启用 `wakeOnAdvisor: true` 遇 `waiting_advisor` 立即唤醒；若返回 `incompleteIds` / `status: "incomplete"` 表示收尾报告缺失或含原始标记（已保留完整上下文与工作树），请调 `supplier_agent_continue({ disableTools: true })` 补交报告；运行中需纠偏、加需求或提醒停止调研收尾，请优先调 `supplier_agent_message`（`priority="high"` 或 `"wrap_up"`）无需取消；若 `timedOut=true` 仅代表 150s 分片心跳、不代表卡死——健康推进请继续 wait；仅长期停滞（`idleSec≥120s`）或明显跑偏时再调 `supplier_agent_cancel({ requestSummary: true, async: true })`；批量续跑多个工人务必传 `supplier_agent_continue({ ..., async: true })` 后统一 wait。')
   lines.push('防套娃约束：若当前你本身已处于单轮受委派子任务或无 MCP 工具的精简环境，请直接完成本职工作，勿做无意义递归调用。')
   return lines.join('\n')

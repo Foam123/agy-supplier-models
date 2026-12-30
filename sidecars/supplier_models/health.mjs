@@ -478,7 +478,7 @@ export function pickFallbackModel(failedRef, providers, { excludeRefs = new Set(
     failedGroup
     && (
       (store[QUOTA_GROUPS_KEY]?.[failedGroup]?.cooldownUntil || 0) > now
-      || store[failedRef]?.cooldownKind === 'quota_exhausted'
+      || (store[failedRef]?.cooldownKind === 'quota_exhausted' && (store[failedRef]?.cooldownUntil || 0) > now)
     ),
   )
 
